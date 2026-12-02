@@ -10,13 +10,17 @@
 //!
 //! The prover follows the fastest variant we know for a Boolean source:
 //!
-//! 1. Gather, for each position `t < n / 8`, the 8-bit pattern of the
-//!    source bits `s[u n / 8 + t]` over the top three address bits `u`.
+//! 1. Gather, for each position `t < n / 2^k`, the `2^k`-bit pattern of
+//!    the source bits `s[u n / 2^k + t]` over the top `k` address bits `u`
+//!    (`k` is 3 or 4).
 //! 2. Weight the patterns by `eq` over the remaining bits into a
 //!    histogram. `x (x - 1)` is unchanged under `x -> 1 - x`, so a pattern
-//!    and its complement share one of 128 bins.
-//! 3. Answer the first three rounds from the histogram, then turn each
-//!    pattern into its folded value with one lookup in a 256-entry table.
+//!    and its complement share one bin: 128 bins for `k = 3`, 32,768 for
+//!    `k = 4`.
+//! 3. Answer the first `k` rounds from the histogram, after summing it
+//!    down to the endpoint patterns each round reads, then turn each
+//!    pattern into its folded value with one lookup in a `2^(2^k)`-entry
+//!    table.
 //! 4. Run the remaining rounds densely with split `eq` tables. The linear
 //!    coefficient of `q` follows from the running claim, so each pair costs
 //!    two products instead of three.
@@ -28,11 +32,15 @@ use crate::Error;
 use fastbool_field::{Field, Prime};
 use fastbool_kernels::{bits, field};
 
-/// Rounds answered from the pattern histogram.
+/// Rounds answered from the pattern histogram in the default prover.
 pub const PATTERN_ROUNDS: usize = 3;
 
 /// Address bits covered by the inner `eq` table of the dense rounds.
 const LOW_BITS: usize = 12;
+
+/// Address bits covered by the inner `eq` table of a histogram with
+/// 32,768 bins: blocks long enough that few bins repeat per block.
+const WIDE_LOW_BITS: usize = 16;
 
 /// The baseline messages, without the commitment opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +51,31 @@ pub struct BaselineProof<P: Prime> {
     pub terminal: P::E,
 }
 
+/// The bits of `2^k` source slices at one position: `u8` for `k = 3`,
+/// `u16` for `k = 4`.
+pub trait Pattern: Copy + Send + Sync + Into<usize> {
+    /// Rounds the pattern covers.
+    const ROUNDS: usize;
+    /// The smaller of the pattern and its complement.
+    fn class(self) -> usize;
+}
+
+impl Pattern for u8 {
+    const ROUNDS: usize = 3;
+    #[inline(always)]
+    fn class(self) -> usize {
+        usize::from(self.min(!self))
+    }
+}
+
+impl Pattern for u16 {
+    const ROUNDS: usize = 4;
+    #[inline(always)]
+    fn class(self) -> usize {
+        usize::from(self.min(!self))
+    }
+}
+
 /// `(1 - t)(1 - r) + t r`.
 fn eq1<E: Field>(t: E, r: E) -> E {
     let tr = t * r;
@@ -51,76 +84,134 @@ fn eq1<E: Field>(t: E, r: E) -> E {
 
 /// `eq(tau, .)` split into a high and a low table, so that
 /// `eq(tau, i) = high[i / low.len()] * low[i % low.len()]`, with at most
-/// `2^LOW_BITS` low entries.
-fn split_eq<E: Field>(tau: &[E]) -> (Vec<E>, Vec<E>) {
-    let k = tau.len() - LOW_BITS.min(tau.len());
+/// `2^low_bits` low entries.
+fn split_eq<E: Field>(tau: &[E], low_bits: usize) -> (Vec<E>, Vec<E>) {
+    let k = tau.len() - low_bits.min(tau.len());
     (eq_table(&tau[..k]), eq_table(&tau[k..]))
 }
 
 /// The `eq`-weighted pattern histogram: bin `min(p, !p)` holds the sum of
 /// `eq(tau_tail, t)` over the positions `t` with pattern `p`.
-fn histogram<E: Field>(patterns: &[u8], tau_tail: &[E]) -> Vec<E> {
-    let (high, low) = split_eq(tau_tail);
-    let mut h = vec![E::ZERO; 128];
-    let mut local = [E::Wide::default(); 128];
+fn histogram<E: Field, Pt: Pattern>(patterns: &[Pt], tau_tail: &[E]) -> Vec<E> {
+    let bins = 1usize << ((1 << Pt::ROUNDS) - 1);
+    let mut h = vec![E::ZERO; bins];
+    if bins <= 128 {
+        let (high, low) = split_eq(tau_tail, LOW_BITS);
+        let mut local = vec![E::Wide::default(); bins];
+        for (block, &outer) in patterns.chunks_exact(low.len()).zip(&high) {
+            local.fill(E::Wide::default());
+            for (&p, &w) in block.iter().zip(&low) {
+                E::wide_add(&mut local[p.class()], w);
+            }
+            for (bin, &sum) in h.iter_mut().zip(&local) {
+                *bin += outer * E::wide_value(sum);
+            }
+        }
+        return h;
+    }
+    // Many bins: sum each block into the bins it touches, then scale only
+    // those by the block's outer weight.
+    let (high, low) = split_eq(tau_tail, WIDE_LOW_BITS);
+    let mut local = vec![E::Wide::default(); bins];
+    let mut seen = vec![false; bins];
+    let mut touched = Vec::with_capacity(bins.min(low.len()));
     for (block, &outer) in patterns.chunks_exact(low.len()).zip(&high) {
-        local.fill(E::Wide::default());
         for (&p, &w) in block.iter().zip(&low) {
-            E::wide_add(&mut local[usize::from(p.min(!p))], w);
+            let c = p.class();
+            if !seen[c] {
+                seen[c] = true;
+                touched.push(c);
+            }
+            E::wide_add(&mut local[c], w);
         }
-        for (bin, &sum) in h.iter_mut().zip(&local) {
-            *bin += outer * E::wide_value(sum);
+        for &c in &touched {
+            h[c] += outer * E::wide_value(local[c]);
+            local[c] = E::Wide::default();
+            seen[c] = false;
         }
+        touched.clear();
     }
     h
 }
 
-/// `(q0, q1, q2)` for pattern round `j < 3`, given the bound challenges
-/// `r` (length `j`) and the weights `tau_mid = tau[j + 1..3]`.
-fn histogram_q<E: Field>(h: &[E], r: &[E], tau_mid: &[E]) -> [E; 3] {
-    let after = 1usize << (PATTERN_ROUNDS - 1 - r.len());
-    let eq_r = eq_table(r);
-    let eq_mid = eq_table(tau_mid);
-    let one = E::ONE;
+/// `(q0, q1, q2)` for pattern round `j = r.len() < k`, given the bound
+/// challenges `r` and the weights `tau_mid = tau[j + 1..k]`.
+///
+/// At round `j` one position of the remaining bits reads only `2^(j + 1)`
+/// of the `2^k` slices: the bound prefix and the current bit. So first sum
+/// the histogram down to those endpoint patterns, weighted by `eq(tau_mid)`
+/// (complementing both endpoints keeps `x (x - 1)`), and only then do field
+/// multiplications.
+fn histogram_q<E: Field>(h: &[E], rounds: usize, r: &[E], tau_mid: &[E]) -> [E; 3] {
+    debug_assert_eq!(r.len() + 1 + tau_mid.len(), rounds);
+    let prefix_weights = eq_table(r);
+    let mid_weights = eq_table(tau_mid);
+    let prefix_len = prefix_weights.len();
+    let after = mid_weights.len();
+    let endpoint_bits = 2 * prefix_len;
+    let mask = (1usize << endpoint_bits) - 1;
+    let bins = 1usize << (endpoint_bits - 1);
+    let combined;
+    let endpoints: &[E] = if after == 1 {
+        // In the last pattern round the slice order already is
+        // [prefix][current bit].
+        h
+    } else {
+        let mut sum = vec![E::ZERO; bins];
+        let mut local = vec![E::Wide::default(); bins];
+        for (a, &wa) in mid_weights.iter().enumerate() {
+            local.fill(E::Wide::default());
+            for (p, &weight) in h.iter().enumerate() {
+                let mut e = 0;
+                for u in 0..endpoint_bits {
+                    e |= ((p >> (u * after + a)) & 1) << u;
+                }
+                E::wide_add(&mut local[e.min(e ^ mask)], weight);
+            }
+            for (total, &w) in sum.iter_mut().zip(&local) {
+                *total += wa * E::wide_value(w);
+            }
+        }
+        combined = sum;
+        &combined
+    };
+    if prefix_len == 1 {
+        // Classes (0, 0) and (1, 0): only the mismatch contributes.
+        let mismatch = endpoints[1];
+        return [E::ZERO, -mismatch, mismatch];
+    }
+    let mut values = vec![E::ZERO; 1 << prefix_len];
+    for p in 1..values.len() {
+        values[p] = values[p & (p - 1)] + prefix_weights[p.trailing_zeros() as usize];
+    }
     let mut q = [E::ZERO; 3];
-    for (p, &weight) in h.iter().enumerate() {
+    for (e, &weight) in endpoints.iter().enumerate() {
         if weight.is_zero() {
             continue;
         }
-        // Slice index is [bound prefix][current bit][remaining bits].
-        let bit = |slice: usize| (p >> slice) & 1 == 1;
-        let mut inner = [E::ZERO; 3];
-        for (a, &wa) in eq_mid.iter().enumerate() {
-            let (mut x0, mut x1) = (E::ZERO, E::ZERO);
-            for (u, &e) in eq_r.iter().enumerate() {
-                if bit(u * 2 * after + a) {
-                    x0 += e;
-                }
-                if bit(u * 2 * after + after + a) {
-                    x1 += e;
-                }
-            }
-            let d = x1 - x0;
-            inner[0] += wa * x0 * (x0 - one);
-            inner[1] += wa * d * (x0 + x0 - one);
-            inner[2] += wa * d * d;
+        let (mut xp, mut yp) = (0, 0);
+        for u in 0..prefix_len {
+            xp |= ((e >> (2 * u)) & 1) << u;
+            yp |= ((e >> (2 * u + 1)) & 1) << u;
         }
-        for (a, b) in q.iter_mut().zip(inner) {
-            *a += weight * b;
-        }
+        let x = values[xp];
+        let d = values[yp] - x;
+        q[0] += weight * (x.square() - x);
+        q[1] += weight * d * (x + x - E::ONE);
+        q[2] += weight * d.square();
     }
     q
 }
 
 /// The folded source after the pattern rounds: `xs[t] = sum_u eq(r, u)
-/// bit u of patterns[t]`, through a 256-entry subset-sum table.
-fn materialize<E: Field>(patterns: &[u8], r: &[E]) -> Vec<E> {
+/// bit u of patterns[t]`, through a subset-sum table over all patterns.
+fn materialize<E: Field, Pt: Pattern>(patterns: &[Pt], r: &[E]) -> Vec<E> {
     let weights = eq_table(r);
-    let mut table = [E::ZERO; 256];
-    for p in 1..256 {
+    let mut table = vec![E::ZERO; 1 << weights.len()];
+    for p in 1..table.len() {
         table[p] = table[p & (p - 1)] + weights[p.trailing_zeros() as usize];
     }
-    patterns.iter().map(|&p| table[usize::from(p)]).collect()
+    patterns.iter().map(|&p| table[p.into()]).collect()
 }
 
 /// Cubic coefficients of `prefix * eq1(t, z) * q(z)`.
@@ -180,7 +271,7 @@ impl<E: Field> Rounds<'_, E> {
         while xs.len() > 1 {
             let j = self.point.len();
             let t = self.tau[j];
-            let (high, low) = split_eq(&self.tau[j + 1..]);
+            let (high, low) = split_eq(&self.tau[j + 1..], LOW_BITS);
             // claim = prefix (q0 + t (q1 + q2)): recover q1 unless prefix t = 0.
             let inverse = (self.prefix * t).inverse();
             let mut q = field::eq_weighted_defect(&xs, &high, &low, inverse.is_none());
@@ -194,36 +285,50 @@ impl<E: Field> Rounds<'_, E> {
     }
 }
 
-/// Gather the 8-bit patterns of a byte-per-bit source (see
-/// [`fastbool_kernels::bits::gather_patterns`]). Benchmarks time this as
-/// part of the startup.
-pub fn patterns_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let n = bytes.len();
-    if !n.is_power_of_two() || n < 512 {
-        return Err(Error::Input(
-            "the pattern startup needs a power-of-two length of at least 512".into(),
-        ));
+fn check_length(n: usize, rounds: usize) -> Result<(), Error> {
+    // Each of the 2^rounds slices must hold whole 64-bit words.
+    if !n.is_power_of_two() || n < 64 << rounds {
+        return Err(Error::Input(format!(
+            "a {rounds}-round pattern startup needs a power-of-two length of at least {}",
+            64 << rounds
+        )));
     }
+    Ok(())
+}
+
+/// Gather the 8-bit patterns of a byte-per-bit source for the 3-round
+/// startup (see [`fastbool_kernels::bits::gather_patterns`]).
+pub fn patterns_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    check_length(bytes.len(), 3)?;
     bits::gather_patterns(bytes).ok_or_else(|| Error::Input("an entry is not a bit".into()))
+}
+
+/// Gather the 16-bit patterns of a byte-per-bit source for the 4-round
+/// startup (see [`fastbool_kernels::bits::gather_patterns16`]).
+pub fn patterns16_from_bytes(bytes: &[u8]) -> Result<Vec<u16>, Error> {
+    check_length(bytes.len(), 4)?;
+    bits::gather_patterns16(bytes).ok_or_else(|| Error::Input("an entry is not a bit".into()))
 }
 
 /// Prove the zero-check for a source of length `2^log_n` given by its
 /// patterns, recording `startup` (histogram, pattern rounds and table
 /// lookups) and `dense` (the remaining rounds) in `timings`.
-pub fn prove_patterns_timed<P: Prime>(
-    patterns: Vec<u8>,
+pub fn prove_patterns_timed<P: Prime, Pt: Pattern>(
+    patterns: Vec<Pt>,
     log_n: usize,
     commitment: &[u8],
     transcript: &mut Transcript,
     timings: &mut Timings,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
-    if log_n < 9 || patterns.len() != 1 << (log_n - PATTERN_ROUNDS) {
+    let k = Pt::ROUNDS;
+    check_length(1 << log_n, k)?;
+    if patterns.len() != 1 << (log_n - k) {
         return Err(Error::Input("patterns do not match the length".into()));
     }
     let (mut state, xs) = timings.time("startup", || {
         begin(log_n, commitment, transcript);
         let tau = transcript.challenge_vector::<P::F, P::E>(b"baseline-tau", log_n);
-        let h = histogram(&patterns, &tau[PATTERN_ROUNDS..]);
+        let h = histogram(&patterns, &tau[k..]);
         let mut state = Rounds {
             tau,
             point: Vec::with_capacity(log_n),
@@ -232,10 +337,11 @@ pub fn prove_patterns_timed<P: Prime>(
             claim: P::E::ZERO,
             transcript,
         };
-        for j in 0..PATTERN_ROUNDS {
-            let q = histogram_q(&h, &state.point, &state.tau[j + 1..PATTERN_ROUNDS]);
+        for j in 0..k {
+            let q = histogram_q(&h, k, &state.point, &state.tau[j + 1..k]);
             state.send::<P::F>(q);
         }
+        drop(h);
         let xs = materialize(&patterns, &state.point);
         drop(patterns);
         (state, xs)
@@ -244,17 +350,28 @@ pub fn prove_patterns_timed<P: Prime>(
     Ok(finish(state, terminal))
 }
 
-/// Gather patterns from a byte-per-bit source and prove; see
-/// [`prove_patterns_timed`]. The gather counts as `startup`.
+/// Gather patterns for a `rounds`-round startup (3 or 4) from a
+/// byte-per-bit source and prove; see [`prove_patterns_timed`]. The gather
+/// counts as `startup`.
 pub fn prove_bytes_timed<P: Prime>(
     bytes: &[u8],
+    rounds: usize,
     commitment: &[u8],
     transcript: &mut Transcript,
     timings: &mut Timings,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
-    let patterns = timings.time("startup", || patterns_from_bytes(bytes))?;
     let log_n = bytes.len().trailing_zeros() as usize;
-    prove_patterns_timed::<P>(patterns, log_n, commitment, transcript, timings)
+    match rounds {
+        3 => {
+            let patterns = timings.time("startup", || patterns_from_bytes(bytes))?;
+            prove_patterns_timed::<P, u8>(patterns, log_n, commitment, transcript, timings)
+        }
+        4 => {
+            let patterns = timings.time("startup", || patterns16_from_bytes(bytes))?;
+            prove_patterns_timed::<P, u16>(patterns, log_n, commitment, transcript, timings)
+        }
+        _ => Err(Error::Input("the pattern startup has 3 or 4 rounds".into())),
+    }
 }
 
 fn finish<P: Prime>(
@@ -274,11 +391,23 @@ fn finish<P: Prime>(
 }
 
 /// Prove the baseline zero-check for a committed witness of length
-/// `2^log_n`. A Boolean witness of length at least 512 uses the pattern
-/// startup; any other witness runs densely from the first round. Both give
-/// the same messages.
+/// `2^log_n`, with a [`PATTERN_ROUNDS`]-round startup for a Boolean witness
+/// long enough for it; see [`prove_reduction_with`].
 pub fn prove_reduction<P: Prime>(
     witness: &Witness<P::F>,
+    commitment: &[u8],
+    transcript: &mut Transcript,
+) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
+    prove_reduction_with::<P>(witness, PATTERN_ROUNDS, commitment, transcript)
+}
+
+/// Prove the baseline zero-check with a `rounds`-round pattern startup (3
+/// or 4) when the witness is Boolean and has at least `64 * 2^rounds`
+/// entries. Any other witness runs densely from the first round. Every
+/// path gives the same messages.
+pub fn prove_reduction_with<P: Prime>(
+    witness: &Witness<P::F>,
+    rounds: usize,
     commitment: &[u8],
     transcript: &mut Transcript,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
@@ -288,15 +417,23 @@ pub fn prove_reduction<P: Prime>(
     }
     let log_n = n.trailing_zeros() as usize;
     if let Witness::Bits(b) = witness {
-        if log_n >= 9 {
-            let patterns = bits::gather_patterns_packed(b.words(), n);
-            return prove_patterns_timed::<P>(
-                patterns,
-                log_n,
-                commitment,
-                transcript,
-                &mut Timings::default(),
-            );
+        if check_length(n, rounds).is_ok() {
+            let timings = &mut Timings::default();
+            match rounds {
+                3 => {
+                    let patterns = bits::gather_patterns_packed(b.words(), n);
+                    return prove_patterns_timed::<P, u8>(
+                        patterns, log_n, commitment, transcript, timings,
+                    );
+                }
+                4 => {
+                    let patterns = bits::gather_patterns16_packed(b.words(), n);
+                    return prove_patterns_timed::<P, u16>(
+                        patterns, log_n, commitment, transcript, timings,
+                    );
+                }
+                _ => return Err(Error::Input("the pattern startup has 3 or 4 rounds".into())),
+            }
         }
     }
     prove_dense::<P>(witness, commitment, transcript)

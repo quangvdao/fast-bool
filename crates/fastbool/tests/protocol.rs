@@ -298,17 +298,19 @@ fn shipped_parameters_reject_the_wrong_prime() {
     .is_err());
 }
 
-fn baseline_from_bytes<P: Prime>(log_n: usize) {
+fn baseline_from_bytes<P: Prime>(log_n: usize, rounds: usize) {
     let bits = random_bits(log_n, 41);
     let bytes = to_bytes(&bits);
     let mut timings = fastbool::Timings::default();
     let (from_bytes, claim) =
-        baseline::prove_bytes_timed::<P>(&bytes, b"c", &mut transcript(), &mut timings).unwrap();
+        baseline::prove_bytes_timed::<P>(&bytes, rounds, b"c", &mut transcript(), &mut timings)
+            .unwrap();
     let witness = Witness::<P::F>::Bits(bits);
-    let (from_bits, _) = baseline::prove_reduction::<P>(&witness, b"c", &mut transcript()).unwrap();
+    let (from_bits, _) =
+        baseline::prove_reduction_with::<P>(&witness, rounds, b"c", &mut transcript()).unwrap();
     let (dense, _) = baseline::prove_dense::<P>(&witness, b"c", &mut transcript()).unwrap();
-    assert_eq!(from_bytes, from_bits);
-    assert_eq!(from_bytes, dense);
+    assert_eq!(from_bytes, from_bits, "rounds {rounds}");
+    assert_eq!(from_bytes, dense, "rounds {rounds}");
     let checked =
         baseline::verify_reduction::<P>(log_n, b"c", &from_bytes, &mut transcript()).unwrap();
     assert_eq!(claim, checked);
@@ -317,10 +319,12 @@ fn baseline_from_bytes<P: Prime>(log_n: usize) {
 
 #[test]
 fn baseline_inputs_give_the_same_proof() {
-    for log_n in [9, 12, 15, 17] {
-        baseline_from_bytes::<P64>(log_n);
-        baseline_from_bytes::<P128>(log_n);
+    for (log_n, rounds) in [(9, 3), (12, 3), (15, 3), (17, 3), (10, 4), (13, 4), (18, 4)] {
+        baseline_from_bytes::<P64>(log_n, rounds);
+        baseline_from_bytes::<P128>(log_n, rounds);
     }
+    // Long enough that the 4-round histogram spans several outer blocks.
+    baseline_from_bytes::<P64>(21, 4);
 }
 
 #[test]
@@ -329,6 +333,7 @@ fn byte_sources_must_be_boolean() {
     bytes[777] = 2;
     assert!(BitVec::from_bytes(&bytes).is_err());
     assert!(baseline::patterns_from_bytes(&bytes).is_err());
+    assert!(baseline::patterns16_from_bytes(&bytes).is_err());
     let params = Parameters::balanced(12).unwrap();
     let mut timings = fastbool::Timings::default();
     assert!(sumcheck::prove_bytes_timed::<P64>(
