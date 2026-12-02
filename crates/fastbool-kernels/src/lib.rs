@@ -1,9 +1,18 @@
 //! FastBool hot loops.
 //!
-//! [`reference`] defines each kernel in portable Rust. [`dispatch`] picks a
-//! backend at run time; protocol code calls the `dispatch` functions.
+//! [`reference`] defines each kernel in plain portable Rust. [`dispatch`]
+//! picks a backend at run time; protocol code calls the `dispatch`
+//! functions and the generic field kernels in [`field`].
+pub mod bits;
 pub mod dispatch;
+pub mod field;
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+pub mod neon;
+pub mod planes;
 pub mod reference;
+#[allow(unsafe_code)]
+pub mod sme;
 
 pub use dispatch::{backend, force_backend, Backend};
 
@@ -93,5 +102,177 @@ mod tests {
             }
             assert_eq!(hamming_round::<Fp64, Ext2>(&tables[j], &weights), (c0, c2));
         }
+    }
+
+    /// Run `f` once per available backend, restoring the default after.
+    fn each_backend(mut f: impl FnMut(crate::Backend)) {
+        for b in crate::Backend::ALL {
+            if b.available() {
+                crate::force_backend(Some(b));
+                f(b);
+            }
+        }
+        crate::force_backend(None);
+    }
+
+    fn selector_bytes(len: usize, seed: u64) -> Vec<u8> {
+        words(64 * (len.div_ceil(8) + 1), seed)
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .take(len)
+            .collect()
+    }
+
+    fn ext(i: u64) -> Ext2 {
+        Ext2::new(
+            Fp64::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            Fp64::from_u64(i.wrapping_mul(0xd134_2543_de82_ef95) | 1),
+        )
+    }
+
+    // A single test owns the process-wide backend override, so parallel
+    // tests never observe each other's choice.
+    #[test]
+    fn every_backend_matches_the_reference() {
+        use crate::dispatch;
+        use crate::planes::{selectors_to_coeffs, TernaryPlanes};
+        // Packing.
+        let bytes: Vec<u8> = selector_bytes(5000, 1).iter().map(|b| b & 1).collect();
+        let packed = pack_bytes(&bytes).unwrap();
+        // First layer through planes, with odd row and block counts and
+        // radices on both sides of the SME threshold.
+        for (log_n, radix, groups, c_out) in [(12, 64usize, 2usize, 3usize), (14, 512, 3, 7), (16, 1024, 4, 43)] {
+            let n = 1usize << log_n;
+            let w = words(n, log_n as u64);
+            let blocks = c_out.div_ceil(4);
+            let sel = selector_bytes(groups * blocks * radix, radix as u64);
+            let coeffs = selectors_to_coeffs(&sel, groups, c_out, 1, radix);
+            let mut expected = vec![0; groups * c_out * n / radix];
+            first_layer(&w, n, radix, &coeffs, &mut expected);
+            let planes = TernaryPlanes::from_selectors(&sel, groups, c_out, radix);
+            each_backend(|b| {
+                let mut out = vec![7; expected.len()];
+                dispatch::first_layer_planes(&planes, &w, &mut out);
+                assert_eq!(out, expected, "{} radix {radix}", b.name());
+                // An all-zero source gives zero rows.
+                let zeros = vec![0u64; w.len()];
+                dispatch::first_layer_planes(&planes, &zeros, &mut out);
+                assert!(out.iter().all(|&x| x == 0), "{}", b.name());
+            });
+        }
+        // Hamming tables at SME-eligible and ineligible block sizes.
+        for (log_n, startup) in [(12, 3), (20, 7), (21, 5)] {
+            let n = 1usize << log_n;
+            let w = words(n, 11 + log_n as u64);
+            let expected = hamming_tables(&w, n, startup);
+            each_backend(|b| {
+                assert_eq!(dispatch::hamming_tables(&w, n, startup), expected, "{}", b.name());
+            });
+        }
+        // Materialize, including fewer than eight weights.
+        for (log_n, count) in [(10, 2), (12, 8), (14, 128)] {
+            let n = 1usize << log_n;
+            let w = words(n, 5);
+            let weights: Vec<Ext2> = (0..count as u64).map(ext).collect();
+            let expected = materialize(&w, n, &weights);
+            each_backend(|b| {
+                assert_eq!(dispatch::materialize(&w, n, &weights), expected, "{}", b.name());
+            });
+        }
+        // Dense integer layers, in the i32 range and beyond it.
+        for scale in [1i64, 1 << 40] {
+            let (groups, c_in, c_out, radix, next) = (2, 5, 3, 8, 6);
+            let input: Vec<i64> = words(groups * c_in * radix * next * 64, 3)
+                .iter()
+                .take(groups * c_in * radix * next)
+                .map(|&x| (x % 2001) as i64 - 1000)
+                .map(|x| x * scale)
+                .collect();
+            let coeffs = ternary(groups * c_out * c_in * radix, 4);
+            let mut expected = vec![0; groups * c_out * next];
+            dense_layer(groups, c_in, c_out, radix, &coeffs, &input, &mut expected);
+            each_backend(|b| {
+                let mut out = vec![0; expected.len()];
+                dispatch::dense_layer_i64(groups, c_in, c_out, radix, &coeffs, &input, &mut out);
+                assert_eq!(out, expected, "{}", b.name());
+                assert_eq!(dispatch::pack_bytes(&bytes).unwrap(), packed);
+            });
+        }
+    }
+
+    #[test]
+    fn field_kernels_match_plain_arithmetic() {
+        use crate::field::*;
+        use crate::planes::selectors_to_coeffs;
+        let xs: Vec<Ext2> = (0..64).map(ext).collect();
+        let half = 32;
+        let (mut c0, mut c2) = (Ext2::ZERO, Ext2::ZERO);
+        for i in 0..half {
+            c0 += xs[i] * (xs[i] - Ext2::ONE);
+            c2 += (xs[i + half] - xs[i]) * (xs[i + half] - xs[i]);
+        }
+        assert_eq!(defect_coefficients(&xs), (c0, c2));
+        let r = ext(999);
+        let mut folded = xs.clone();
+        let mut fused = xs.clone();
+        fold(&mut folded, r);
+        let next = fused_check(&mut fused, r);
+        assert_eq!(folded, fused);
+        assert_eq!(next, defect_coefficients(&folded));
+        let c: Vec<Ext2> = (100..164).map(ext).collect();
+        let (mut w0, mut w2) = (Ext2::ZERO, Ext2::ZERO);
+        for a in 0..half {
+            let (x, dx, dc) = (xs[a], xs[a + half] - xs[a], c[a + half] - c[a]);
+            w0 += x * (x - Ext2::ONE + c[a]);
+            w2 += dx * (dx + dc);
+        }
+        assert_eq!(weighted_defect_coefficients(&xs, &c), (w0, w2));
+        // Contraction through selector bytes against i8 coefficients.
+        let (groups, c_out, c_in, radix) = (3usize, 7usize, 2usize, 600usize);
+        let sel = selector_bytes(groups * c_out.div_ceil(4) * c_in * radix, 8);
+        let coeffs = selectors_to_coeffs(&sel, groups, c_out, c_in, radix);
+        let boundary: Vec<Ext2> = (0..(groups * c_out) as u64).map(ext).collect();
+        let mut expected = vec![Ext2::ZERO; groups * c_in * radix];
+        for g in 0..groups {
+            for o in 0..c_out {
+                for i in 0..c_in {
+                    for a in 0..radix {
+                        let c = coeffs[((g * c_out + o) * c_in + i) * radix + a];
+                        expected[(g * c_in + i) * radix + a] +=
+                            boundary[g * c_out + o] * Ext2::from_i64(c.into());
+                    }
+                }
+            }
+        }
+        let got = contract_selectors(&sel, groups, c_out, c_in, radix, &boundary, false);
+        assert_eq!(got, expected);
+        let summed = contract_selectors(&sel, groups, c_out, c_in, radix, &boundary, true);
+        for (k, &v) in summed.iter().enumerate() {
+            let total = (0..groups).fold(Ext2::ZERO, |acc, g| acc + expected[g * c_in * radix + k]);
+            assert_eq!(v, total);
+        }
+        // Prefix contraction with large signed integers.
+        let (channels, tail, radix) = (3, 16, 4);
+        let prefix: Vec<i64> = words(channels * tail * radix * 64, 2)
+            .iter()
+            .take(channels * tail * radix)
+            .map(|&x| x as i64 >> 2)
+            .collect();
+        let weights: Vec<Ext2> = (0..tail as u64).map(ext).collect();
+        let h = prefix_contract::<Fp64, Ext2>(&prefix, channels, radix, &weights);
+        for ch in 0..channels {
+            for a in 0..radix {
+                let mut v = Ext2::ZERO;
+                for t in 0..tail {
+                    v += weights[t] * Ext2::from_i64(prefix[(ch * tail + t) * radix + a]);
+                }
+                assert_eq!(h[ch * radix + a], v);
+            }
+        }
+        assert_eq!(dot(&xs, &c), xs.iter().zip(&c).fold(Ext2::ZERO, |s, (&a, &b)| s + a * b));
+    }
+
+    fn fused_check(xs: &mut Vec<Ext2>, r: Ext2) -> (Ext2, Ext2) {
+        crate::field::fold_defect(xs, r)
     }
 }

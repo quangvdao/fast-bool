@@ -47,6 +47,19 @@ fn ternary_masks(row: &[i8]) -> (Vec<u64>, Vec<u64>) {
     (positive, negative)
 }
 
+/// Pack a byte-per-bit source into words (bit `i` is byte `i`), or `None`
+/// if a byte is not 0 or 1.
+pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
+    let mut words = vec![0u64; bytes.len().div_ceil(64)];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b > 1 {
+            return None;
+        }
+        words[i / 64] |= u64::from(b) << (i % 64);
+    }
+    Some(words)
+}
+
 /// First projection layer: a binary source times ternary rows.
 ///
 /// The source has `n` bits split into `n / radix` blocks of `radix`
@@ -169,6 +182,16 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
 /// Each block must be a whole number of words: `n / 2^startup` must be a
 /// multiple of 64.
 pub fn hamming_tables(words: &[u64], n: usize, startup: usize) -> Vec<Vec<u64>> {
+    hamming_tables_with(words, n, startup, xor_gram)
+}
+
+/// [`hamming_tables`] with the deepest table from `gram`.
+pub fn hamming_tables_with(
+    words: &[u64],
+    n: usize,
+    startup: usize,
+    gram: impl Fn(&[&[u64]]) -> Vec<u64>,
+) -> Vec<Vec<u64>> {
     if startup == 0 {
         return Vec::new();
     }
@@ -176,7 +199,7 @@ pub fn hamming_tables(words: &[u64], n: usize, startup: usize) -> Vec<Vec<u64>> 
     assert!(n % (64 * slices) == 0, "startup blocks must be whole words");
     let block_words = n / slices / 64;
     let blocks: Vec<&[u64]> = words[..n / 64].chunks(block_words).collect();
-    let mut tables = vec![xor_gram(&blocks)];
+    let mut tables = vec![gram(&blocks)];
     let mut size = slices;
     while size > 2 {
         let child = tables.last().expect("deepest table");
