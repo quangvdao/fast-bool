@@ -319,6 +319,7 @@ mod tests {
             radices: vec![8, 1, 8],
             cap: 1 << 40,
             certificate: crate::params::BALANCED_CERTIFICATE,
+            source: None,
         };
         let pi = Projection::sample(&p, [1; 32]).unwrap();
         let n = pi.n();

@@ -1,11 +1,20 @@
 //! Public parameters: projection geometry, norm cap and the constants of the
 //! soundness certificate.
 //!
-//! For now [`Parameters::balanced`] builds the balanced 160-output family
-//! from the Aerie engine's table. [`Parameters::validate`] rechecks, with
-//! exact integers, every inequality of the certificate that involves `n`, the
-//! cap or the modulus. The analytic lower-tail bound behind the projection
-//! failure probability is imported, not rechecked here.
+//! Parameters come from the `fastbool-params` crate in one of three ways:
+//!
+//! - [`Parameters::from_json`] loads a `params/<prime>/n<k>.json` file, rechecks
+//!   its certificate and every sizing inequality exactly, and keeps the file's
+//!   SHA-256 for the transcript ([`Parameters::file_hash`]);
+//! - [`Parameters::sized`] sizes a certificate for `F` and `n` at runtime;
+//! - [`Parameters::balanced`] builds the balanced 160-output family from the
+//!   Aerie engine's table, which `fastbool-params` reproduces exactly for
+//!   `log_n` in `20..=32`.
+//!
+//! [`Parameters::validate`] rechecks, with exact integers, every inequality
+//! that involves `n`, the cap or the modulus, including the per-stage
+//! no-overflow bound. The certificate's lower-tail bound is checked where the
+//! certificate is loaded (`fastbool_params::Certificate::check`).
 use crate::Error;
 use fastbool_field::PrimeField;
 use num_bigint::BigUint;
@@ -73,6 +82,16 @@ pub struct Parameters {
     pub cap: u128,
     /// Certificate constants for [`Parameters::validate`].
     pub certificate: Certificate,
+    /// SHA-256 of the params file these parameters came from, if any.
+    pub source: Option<[u8; 32]>,
+}
+
+fn param_error(e: impl std::fmt::Display) -> Error {
+    Error::Parameters(e.to_string())
+}
+
+fn to_u32(x: usize) -> Result<u32, Error> {
+    u32::try_from(x).map_err(param_error)
 }
 
 impl Parameters {
@@ -103,9 +122,61 @@ impl Parameters {
             radices: exponents.iter().map(|&e| 1usize << e).collect(),
             cap: row.1,
             certificate: BALANCED_CERTIFICATE,
+            source: None,
         };
         parameters.check_shape()?;
         Ok(parameters)
+    }
+
+    /// Convert parameters sized by `fastbool-params`.
+    pub fn from_sized(p: &fastbool_params::Parameters) -> Result<Self, Error> {
+        let cap = u128::try_from(&p.cap).map_err(|_| param_error("cap exceeds 128 bits"))?;
+        let parameters = Self {
+            log_n: p.log_n as usize,
+            groups: p.topology.groups as usize,
+            widths: p.topology.widths.iter().map(|&c| c as usize).collect(),
+            radices: p.radix_exponents.iter().map(|&e| 1usize << e).collect(),
+            cap,
+            certificate: Certificate {
+                moment_order: p.honest_moment_order,
+                honest_abort_bits: p.honest_abort_bits,
+                rho_grid_exponent: p.rho_grid_exponent,
+            },
+            source: None,
+        };
+        parameters.check_shape()?;
+        Ok(parameters)
+    }
+
+    /// Size a certificate for the field `F` and `n = 2^log_n` at runtime
+    /// (radices minimize `V + S` under the no-overflow bound).
+    pub fn sized<F: PrimeField>(log_n: usize, cert: &fastbool_params::Certificate) -> Result<Self, Error> {
+        cert.check().map_err(param_error)?;
+        let q = BigUint::from(F::MODULUS);
+        let p = fastbool_params::size(&q, to_u32(log_n)?, cert).map_err(|e| param_error(format!("infeasible: {}", e.name())))?;
+        let parameters = Self::from_sized(&p)?;
+        parameters.validate::<F>()?;
+        Ok(parameters)
+    }
+
+    /// Load the selected parameters of a `fastbool-params` JSON file for the
+    /// field `F`. The file's prime must be `F`'s modulus; its certificate and
+    /// every inequality are rechecked exactly.
+    pub fn from_json<F: PrimeField>(bytes: &[u8]) -> Result<Self, Error> {
+        let (file, hash) = fastbool_params::ParamsFile::load(bytes).map_err(param_error)?;
+        if file.q != BigUint::from(F::MODULUS) {
+            return Err(param_error(format!("params file is for {}, not this field", file.prime)));
+        }
+        file.check().map_err(param_error)?;
+        let mut parameters = Self::from_sized(&file.selected.parameters)?;
+        parameters.validate::<F>()?;
+        parameters.source = Some(hash);
+        Ok(parameters)
+    }
+
+    /// SHA-256 of the source params file, bound into [`Parameters::encode`].
+    pub fn file_hash(&self) -> Option<[u8; 32]> {
+        self.source
     }
 
     /// `n`.
@@ -172,7 +243,9 @@ impl Parameters {
     ///    `9 Q peak <= q^2`, where `peak` is the largest prefix product of
     ///    `121 c / 500` (and at least 1);
     /// 4. `Q < q`;
-    /// 5. the canonical defect cannot wrap: `n Q < (q - Q)^2`.
+    /// 5. the canonical defect cannot wrap: `n Q < (q - Q)^2`;
+    /// 6. no stage overflows: `c_{i-1} d_i (tau_i - 1) <= (q - 1)/2` with
+    ///    `tau_i = 2^(L-i) (2 isqrt(cap) + 1)` (`fastbool_params::radix::no_overflow`).
     pub fn validate<F: PrimeField>(&self) -> Result<(), Error> {
         self.check_shape()?;
         let big = |x: u128| BigUint::from(x);
@@ -242,6 +315,13 @@ impl Parameters {
         if &n * &q_num * &q_den >= &gap * &gap {
             return fail("canonical defect no-wrap bound");
         }
+
+        // 6.
+        let widths: Vec<u32> = self.widths.iter().map(|&c| to_u32(c)).collect::<Result<_, _>>()?;
+        let exps: Vec<u32> = self.radices.iter().map(|d| d.trailing_zeros()).collect();
+        if let Err(stage) = fastbool_params::radix::no_overflow(&q, &cap, &widths, &exps) {
+            return fail(&format!("no-overflow bound at stage {}", stage + 1));
+        }
         Ok(())
     }
 
@@ -261,6 +341,10 @@ impl Parameters {
         push(u64::from(self.certificate.rho_grid_exponent));
         out.extend_from_slice(&self.cap.to_le_bytes());
         out.extend_from_slice(SAMPLER_VERSION.as_bytes());
+        if let Some(hash) = &self.source {
+            out.extend_from_slice(b"params-file-sha256");
+            out.extend_from_slice(hash);
+        }
         out
     }
 }
@@ -289,6 +373,36 @@ mod tests {
         p.cap = 1u128 << 100;
         assert!(p.validate::<Fp64>().is_err());
         assert!(p.validate::<Fp128>().is_ok());
+    }
+
+    const P64_N27: &[u8] = include_bytes!("../../../params/p64/n27.json");
+    const P128_N34: &[u8] = include_bytes!("../../../params/p128/n34.json");
+
+    #[test]
+    fn params_files_load_and_match_the_balanced_table() {
+        let p = Parameters::from_json::<Fp64>(P64_N27).unwrap();
+        let hash = p.file_hash().unwrap();
+        assert_eq!(Parameters { source: None, ..p.clone() }, Parameters::balanced(27).unwrap());
+        assert!(p.encode().ends_with(&hash));
+        // The prime must match the field.
+        assert!(Parameters::from_json::<Fp128>(P64_N27).is_err());
+        let p = Parameters::from_json::<Fp128>(P128_N34).unwrap();
+        assert_eq!((p.log_n, p.outputs()), (34, 160));
+        // A tampered cap fails the exact recheck.
+        let mut v: serde_json::Value = serde_json::from_slice(P64_N27).unwrap();
+        let cap: u128 = v["selected"]["parameters"]["cap"].as_str().unwrap().parse().unwrap();
+        v["selected"]["parameters"]["cap"] = (cap - 1).to_string().into();
+        assert!(Parameters::from_json::<Fp64>(&serde_json::to_vec(&v).unwrap()).is_err());
+    }
+
+    #[test]
+    fn runtime_sizing_reproduces_the_balanced_table() {
+        let file = fastbool_params::ParamsFile::load(P64_N27).unwrap().0;
+        let cert = &file.selected.certificate;
+        for log_n in 20..=32 {
+            assert_eq!(Parameters::sized::<Fp64>(log_n, cert).unwrap(), Parameters::balanced(log_n).unwrap());
+        }
+        assert!(Parameters::sized::<Fp128>(34, cert).is_ok());
     }
 
     #[test]

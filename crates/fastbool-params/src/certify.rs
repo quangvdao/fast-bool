@@ -441,34 +441,64 @@ impl Certificate {
 // ---------------------------------------------------------------------------
 // Scalar self-checks (ported from tail_bounds.py and dense160_search.py).
 
-fn exp_neg_upper(x: &Fraction, terms: u32) -> Fraction {
-    let mut term = Fraction::small(1, 1);
-    let mut total = term.clone();
-    for k in 1..=terms {
-        term = term.mul(x).div(&Fraction::small(u64::from(k), 1));
-        total = add(&total, &term);
+/// An unreduced nonnegative fraction `(numerator, denominator)`. The self
+/// check works with these and compares by cross-multiplication, because
+/// reducing Taylor sums with `gcd` at every step is slow.
+type Ratio = (BigUint, BigUint);
+
+fn ratio(n: u64, d: u64) -> Ratio {
+    (BigUint::from(n), BigUint::from(d))
+}
+
+fn r_add(x: &Ratio, y: &Ratio) -> Ratio {
+    (&x.0 * &y.1 + &y.0 * &x.1, &x.1 * &y.1)
+}
+
+/// `x - y`; requires `x >= y`.
+fn r_sub(x: &Ratio, y: &Ratio) -> Ratio {
+    (&x.0 * &y.1 - &y.0 * &x.1, &x.1 * &y.1)
+}
+
+fn r_mul(x: &Ratio, y: &Ratio) -> Ratio {
+    (&x.0 * &y.0, &x.1 * &y.1)
+}
+
+fn r_div(x: &Ratio, y: &Ratio) -> Ratio {
+    (&x.0 * &y.1, &x.1 * &y.0)
+}
+
+fn r_lt(x: &Ratio, y: &Ratio) -> bool {
+    &x.0 * &y.1 < &y.0 * &x.1
+}
+
+/// `sum_{k <= terms} x^k / k!` by Horner's rule.
+fn taylor(x: &Ratio, terms: u32) -> Ratio {
+    let mut acc = ratio(1, 1);
+    for k in (1..=terms).rev() {
+        // acc <- 1 + x acc / k
+        let step = r_mul(x, &acc);
+        acc = (&step.1 * k + &step.0, step.1 * k);
     }
-    Fraction::small(1, 1).div(&total)
+    acc
 }
 
-fn exp_upper(x: &Fraction, terms: u32) -> Fraction {
-    let mut term = Fraction::small(1, 1);
-    let mut total = term.clone();
-    for k in 1..=terms {
-        term = term.mul(x).div(&Fraction::small(u64::from(k), 1));
-        total = add(&total, &term);
+/// Upper bound on `exp(-x)`: `1 / sum_{k <= terms} x^k/k!`.
+fn exp_neg_upper(x: &Ratio, terms: u32) -> Ratio {
+    let t = taylor(x, terms);
+    (t.1, t.0)
+}
+
+/// Upper bound on `exp(x)` for `0 <= x < terms + 2`: the Taylor sum plus
+/// `x^(terms+1)/(terms+1)! / (1 - x/(terms+2))`.
+fn exp_upper(x: &Ratio, terms: u32) -> Ratio {
+    let total = taylor(x, terms);
+    let mut omitted = ratio(1, 1);
+    for k in 1..=terms + 1 {
+        omitted = (&omitted.0 * &x.0, &omitted.1 * &x.1 * k);
     }
-    let first_omitted = term.mul(x).div(&Fraction::small(u64::from(terms + 1), 1));
-    let shrink = sub(&Fraction::small(1, 1), &x.div(&Fraction::small(u64::from(terms + 2), 1)));
-    add(&total, &first_omitted.div(&shrink))
-}
-
-fn add(x: &Fraction, y: &Fraction) -> Fraction {
-    Fraction::new(x.numer() * y.denom() + y.numer() * x.denom(), x.denom() * y.denom())
-}
-
-fn sub(x: &Fraction, y: &Fraction) -> Fraction {
-    Fraction::new(x.numer() * y.denom() - y.numer() * x.denom(), x.denom() * y.denom())
+    let m2 = terms + 2;
+    let shrink = (&x.1 * m2 - &x.0, &x.1 * m2);
+    r_add(&total, &r_div(&omitted, &shrink))
 }
 
 /// Exact checks on the scalar constants: the singleton envelope is below `K`,
@@ -476,30 +506,23 @@ fn sub(x: &Fraction, y: &Fraction) -> Fraction {
 /// exact Taylor bound at three grid points.
 fn scalar_self_check(c: &Certifier) -> Result<(), CertifyError> {
     let s = &c.scalar;
-    let t = Fraction::small(s.t.0, s.t.1);
-    let k = s.k_frac();
-    let e0 = exp_neg_upper(&t.mul(&Fraction::small(9, 1)), 128);
-    let e1 = exp_neg_upper(&Fraction::small(49, 50).pow(2).mul(&t), 128);
-    let e2 = exp_neg_upper(&Fraction::small(101, 50).pow(2).mul(&t), 128);
-    let one = Fraction::small(1, 1);
-    let upper = add(&add(&add(&one, &e0), &e1), &e2)
-        .div(&Fraction::small(2, 1).mul(&sub(&one, &e0)));
-    let x = t.mul(&s.b_upper_frac());
-    let mut lower = Fraction::small(0, 1);
-    let mut term = one.clone();
-    for j in 0..20u64 {
-        if j > 0 {
-            term = term.mul(&x).div(&Fraction::small(j, 1));
-        }
-        lower = add(&lower, &term);
-    }
-    let ok = t >= Fraction::small(1250, 2401)
-        && upper < k
-        && k.mul(&lower) > one
+    let t = ratio(s.t.0, s.t.1);
+    let k = ratio(s.k.0, s.k.1);
+    let one = ratio(1, 1);
+    let e0 = exp_neg_upper(&r_mul(&t, &ratio(9, 1)), 128);
+    let e1 = exp_neg_upper(&r_mul(&ratio(49 * 49, 50 * 50), &t), 128);
+    let e2 = exp_neg_upper(&r_mul(&ratio(101 * 101, 50 * 50), &t), 128);
+    let upper = r_div(
+        &r_add(&r_add(&r_add(&one, &e0), &e1), &e2),
+        &r_mul(&ratio(2, 1), &r_sub(&one, &e0)),
+    );
+    let lower = taylor(&r_mul(&t, &ratio(s.b_upper.0, s.b_upper.1)), 19);
+    let ok = !r_lt(&t, &ratio(1250, 2401))
+        && r_lt(&upper, &k)
+        && r_lt(&one, &r_mul(&k, &lower))
         && [0usize, 100, 250].iter().all(|&j| {
-            let table = Fraction::new((*c.exp_grid_upper(j)).clone(), BigUint::one() << s.work_bits);
-            let (a, b) = c.grid_x(j);
-            table >= exp_upper(&Fraction::new(a, b), 128)
+            let table = ((*c.exp_grid_upper(j)).clone(), BigUint::one() << s.work_bits);
+            !r_lt(&table, &exp_upper(&c.grid_x(j), 128))
         });
     if ok {
         Ok(())

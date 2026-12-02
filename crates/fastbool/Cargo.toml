@@ -18,6 +18,10 @@ aes.workspace = true
 ctr.workspace = true
 sha3.workspace = true
 num-bigint.workspace = true
+fastbool-params.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -49,8 +49,6 @@ pub struct FrontierRow {
     /// Per-group cap.
     #[serde(with = "decimal")]
     pub cap_per_group: BigUint,
-    /// `Q0`.
-    pub source_threshold: Fraction,
     /// `log2 Q0`, for display.
     pub source_threshold_log2_approx: f64,
     /// Smallest no-overflow margin in bits, for display.

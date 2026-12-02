@@ -490,7 +490,6 @@ fn size_pool(pool: &[Certificate], q: &BigUint, prime: &'static str, log_n: u32)
                         thetas: g.thetas.clone(),
                         costs: g.costs,
                         cap_per_group: s.checks.cap.cap.clone(),
-                        source_threshold: s.checks.source_threshold.clone(),
                         source_threshold_log2_approx: s.checks.source_threshold.log2_approx(),
                         overflow_margin_bits: g.overflow_margin_bits,
                     },
@@ -680,6 +679,13 @@ fn screen_json(s: &ScreenResult, log_ns: &[u32]) -> Value {
     })
 }
 
+/// `[label, certificate hash, radix exponents, R1, V, S, W, log2 Q0]`.
+fn compact_row(r: &ExactRow) -> Value {
+    let c = &r.row.costs;
+    json!([r.row.label, r.row.certificate_hash, r.row.radix_exponents, c.r1, c.v, c.s, c.w,
+           (r.row.source_threshold_log2_approx * 1e4).round() / 1e4])
+}
+
 fn exact_json(out: &SearchOutput) -> Value {
     let keys: Vec<Value> = out
         .exact
@@ -693,8 +699,8 @@ fn exact_json(out: &SearchOutput) -> Value {
             }
             json!({
                 "prime": k.prime, "log_n": k.log_n,
-                "frontier": k.frontier[1].iter().map(|r| &r.row).collect::<Vec<_>>(),
-                "frontier_without_overflow_check": k.frontier[0].iter().map(|r| &r.row).collect::<Vec<_>>(),
+                "frontier": k.frontier[1].iter().map(compact_row).collect::<Vec<_>>(),
+                "frontier_without_overflow_check": k.frontier[0].iter().map(compact_row).collect::<Vec<_>>(),
                 "feasible": k.feasible[1].iter().filter(|x| **x).count(),
                 "feasible_without_overflow_check": k.feasible[0].iter().filter(|x| **x).count(),
                 "infeasible_by_reason": reasons,
@@ -702,6 +708,7 @@ fn exact_json(out: &SearchOutput) -> Value {
         })
         .collect();
     json!({
+        "row_fields": ["topology", "certificate_hash", "radix_exponents", "R1", "V", "S", "W", "log2_Q0"],
         "certified_pool": out.pool.len(),
         "uncertified_candidates": out.uncertified.iter().map(|(t, why)| json!({"topology": t.label(), "why": why})).collect::<Vec<_>>(),
         "keys": keys,

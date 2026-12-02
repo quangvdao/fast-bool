@@ -371,22 +371,37 @@ pub fn render(out: &SearchOutput) -> String {
     }
 
     // 6. Exact p128-only.
+    let only = crate::search::exact_only(out);
     l.extend([
-        "## 6. Certified topologies feasible under p128 but not p64 (exact, no-overflow enforced)".to_string(),
+        "## 6. Certified topologies feasible under p128 but not p64 (exact)".to_string(),
         String::new(),
-        "| n | topology | p64 failures | best p128 geometry gap vs p64 frontier |".into(),
-        "|--:|---|---|--:|".into(),
+        "Counts per n and mode, then every such topology with a geometry on the exact p128 frontier at the n values \
+         shown above (no-overflow enforced). results/exact-frontiers.json lists all of them."
+            .into(),
+        String::new(),
+        "| n | mode | p128-only certified topologies | on p128 frontier | escape p64 frontier | max gap |".into(),
+        "|--:|---|--:|--:|--:|--:|".into(),
     ]);
-    for v in crate::search::exact_only(out) {
-        if v["mode"] != "overflow" {
+    for &n in &all_n {
+        for mode in ["overflow", "free"] {
+            let rows: Vec<&serde_json::Value> = only.iter().filter(|v| v["log_n"] == n && v["mode"] == mode).collect();
+            let on = rows.iter().filter(|v| v["on_p128_frontier"] == true).count();
+            let gaps: Vec<f64> = rows.iter().filter_map(|v| v["best_gap_vs_p64_frontier"].as_f64()).collect();
+            let esc = gaps.iter().filter(|g| **g > 1.0).count();
+            let mg = gaps.iter().copied().fold(1.0, f64::max);
+            l.push(format!("| {n} | {mode} | {} | {on} | {esc} | {mg:.4} |", rows.len()));
+        }
+    }
+    l.push(String::new());
+    l.push("| n | topology | p64 failures | best gap vs p64 frontier |".into());
+    l.push("|--:|---|---|--:|".into());
+    for v in &only {
+        if v["mode"] != "overflow" || v["on_p128_frontier"] != true || !show.iter().any(|&n| v["log_n"] == n) {
             continue;
         }
-        let fails: Vec<String> = v["p64_failed"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
-        let g = match v["best_gap_vs_p64_frontier"].as_f64() {
-            Some(g) => format!("{g:.4}"),
-            None => "not on p128 frontier".into(),
-        };
-        l.push(format!("| {} | {} | {} | {g} |", v["log_n"], v["topology"].as_str().unwrap(), fails.join(", ")));
+        let fails: Vec<&str> = v["p64_failed"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+        let g = v["best_gap_vs_p64_frontier"].as_f64().unwrap_or(f64::NAN);
+        l.push(format!("| {} | {} | {} | {g:.4} |", v["log_n"], v["topology"].as_str().unwrap(), fails.join(", ")));
     }
     l.push(String::new());
 
