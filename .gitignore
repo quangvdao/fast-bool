@@ -3,3 +3,6 @@
 .DS_Store
 .lake/
 /bench-results/raw/
+__pycache__/
+*.pyc
+/results/*.log
