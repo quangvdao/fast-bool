@@ -69,19 +69,42 @@ pub fn supports_first_layer(radix: usize) -> bool {
     available() && radix >= 512 && radix % 512 == 0
 }
 
+/// The first layer's planes, prepared once for the SME2 kernel.
+pub struct FirstLayer {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    inner: arm::FirstLayer,
+}
+
+impl FirstLayer {
+    /// Prepare `planes`. Needs [`supports_first_layer`].
+    pub fn new(planes: &TernaryPlanes) -> Self {
+        assert!(supports_first_layer(planes.words * 64));
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            Self {
+                inner: arm::FirstLayer::new(planes),
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        unreachable!("SME first layer selected without SME2")
+    }
+
+    /// See [`crate::planes::first_layer_planes`], for the prepared planes.
+    pub fn run(&self, source: &[u64], out: &mut [i64]) {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        self.inner.run(source, out);
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            let _ = (source, out);
+            unreachable!("SME first layer selected without SME2");
+        }
+    }
+}
+
 /// See [`crate::planes::first_layer_planes`]. Needs
 /// [`supports_first_layer`].
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    {
-        assert!(supports_first_layer(planes.words * 64));
-        arm::first_layer(planes, source, out);
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-    {
-        let _ = (planes, source, out);
-        unreachable!("SME first layer selected without SME2");
-    }
+    FirstLayer::new(planes).run(source, out);
 }
 
 /// Pairwise Hamming distances, or `None` when SME2 is missing or the rows
@@ -378,25 +401,14 @@ mod arm {
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct Rows(*const u32);
-    // SAFETY: rows are only read.
-    unsafe impl Send for Rows {}
-    unsafe impl Sync for Rows {}
-
     pub(super) fn xor_gram(rows: &[&[u64]], words64: usize) -> Vec<u64> {
         const STRIP: usize = 256;
         let count = rows.len();
         let tiles = count.div_ceil(LANES);
         let k32 = 2 * words64;
         let strips = k32 / STRIP;
-        #[cfg(feature = "parallel")]
-        let parts = (2 * rayon::current_num_threads()).clamp(1, strips);
-        #[cfg(not(feature = "parallel"))]
-        let parts = 1usize;
-        let per = strips.div_ceil(parts);
-        let pointers: Vec<Rows> = (0..tiles * LANES)
-            .map(|r| Rows(rows[r.min(count - 1)].as_ptr().cast::<u32>()))
+        let pointers: Vec<*const u32> = (0..tiles * LANES)
+            .map(|r| rows[r.min(count - 1)].as_ptr().cast::<u32>())
             .collect();
         let mut pairs = Vec::new();
         for a in 0..tiles {
@@ -404,13 +416,13 @@ mod arm {
                 pairs.push((a, b0));
             }
         }
-        let part = |p: usize| -> Vec<i32> {
+        let acc = {
             let mut acc = vec![0i32; (tiles * tiles + 1) * LANES * LANES];
             let mut buffer = vec![0u32; tiles * STRIP * LANES];
             let scratch = tiles * tiles * LANES * LANES;
-            for strip in p * per..((p + 1) * per).min(strips) {
+            for strip in 0..strips {
                 for t in 0..tiles {
-                    let ptrs: [*const u32; 16] = std::array::from_fn(|i| pointers[t * LANES + i].0);
+                    let ptrs: [*const u32; 16] = std::array::from_fn(|i| pointers[t * LANES + i]);
                     // SAFETY: every row has k32 words and strip*STRIP+STRIP <= k32.
                     unsafe {
                         transpose_rows(
@@ -439,13 +451,6 @@ mod arm {
             }
             acc
         };
-        #[cfg(feature = "parallel")]
-        let partials: Vec<Vec<i32>> = {
-            use rayon::prelude::*;
-            (0..parts).into_par_iter().map(part).collect()
-        };
-        #[cfg(not(feature = "parallel"))]
-        let partials: Vec<Vec<i32>> = (0..parts).map(part).collect();
         let bits = 32 * k32 as u64;
         let mut out = vec![0u64; count * count];
         for a in 0..tiles {
@@ -457,7 +462,7 @@ mod arm {
                             continue;
                         }
                         let cell = (a * tiles + b) * LANES * LANES + i * LANES + l;
-                        let xnor: u64 = partials.iter().map(|p| p[cell] as u32 as u64).sum();
+                        let xnor = u64::from(acc[cell] as u32);
                         let distance = bits - xnor;
                         out[u * count + v] = distance;
                         out[v * count + u] = distance;
@@ -480,130 +485,123 @@ mod arm {
         out
     }
 
-    #[derive(Clone, Copy)]
-    struct Shared(*mut i64);
-    // SAFETY: tasks write disjoint (row, source) cells of the output.
-    unsafe impl Send for Shared {}
-    unsafe impl Sync for Shared {}
-    impl Shared {
-        // A method call captures the whole wrapper (Send + Sync), not the raw field.
-        fn ptr(&self) -> *mut i64 {
-            self.0
-        }
+    /// The planes of a first layer in tile layout, with each row's bias.
+    pub(super) struct FirstLayer {
+        rows: usize,
+        words64: usize,
+        ps: Vec<u32>,
+        qs: Vec<u32>,
+        bias: Vec<i64>,
     }
 
-    pub(super) fn first_layer(planes: &TernaryPlanes, source: &[u64], dst: &mut [i64]) {
-        let rows = planes.rows;
-        let words64 = planes.words;
-        let k = 2 * words64;
-        let next = source.len() / words64;
-        let row_pairs = rows.div_ceil(2 * LANES);
-        let tiles = 2 * row_pairs;
-        assert_eq!(source.len(), next * words64);
-        assert_eq!(dst.len(), rows * next);
-        let positive = planes.positive();
-        let negative = &planes.negative;
-        let to_u32 = |plane: &[u64]| -> Vec<u32> {
-            plane
-                .iter()
-                .flat_map(|&w| [w as u32, (w >> 32) as u32])
-                .collect()
-        };
-        let bias: Vec<i64> = (0..rows)
-            .map(|r| {
-                let count = |plane: &[u64]| -> i64 {
-                    plane[r * words64..(r + 1) * words64]
-                        .iter()
-                        .map(|w| i64::from(w.count_ones()))
-                        .sum()
-                };
-                count(&positive) - count(negative)
-            })
-            .collect();
-        let ps = interleave(&to_u32(&positive), rows, k, tiles);
-        let qs = interleave(&to_u32(negative), rows, k, tiles);
-        // SAFETY: a u64 slice reinterpreted as twice as many u32 words in
-        // little-endian order, matching `to_u32` above.
-        let src32: &[u32] =
-            unsafe { std::slice::from_raw_parts(source.as_ptr().cast::<u32>(), source.len() * 2) };
-        let blocks = next.div_ceil(2 * LANES);
-        let shared = Shared(dst.as_mut_ptr());
-        let task = |b: usize| {
-            let first = b * 2 * LANES;
-            let count = (next - first).min(2 * LANES);
-            let span = &source[first * words64..(first + count) * words64];
-            if span.iter().all(|&w| w == 0) {
-                // Every row dotted with an all-zero block is zero.
-                for row in 0..rows {
-                    for s in 0..count {
-                        let value = 0;
-                        // SAFETY: row < rows and first + s < next; blocks
-                        // own disjoint source columns.
-                        unsafe { *shared.ptr().add(row * next + first + s) = value };
-                    }
-                }
-                return;
-            }
-            let mut xs = vec![0u32; 2 * LANES * k];
-            let mut padded;
-            let base: &[u32] = if count == 2 * LANES {
-                &src32[first * k..(first + count) * k]
-            } else {
-                padded = vec![0u32; 2 * LANES * k];
-                padded[..count * k].copy_from_slice(&src32[first * k..(first + count) * k]);
-                &padded
+    impl FirstLayer {
+        pub(super) fn new(planes: &TernaryPlanes) -> Self {
+            let rows = planes.rows;
+            let words64 = planes.words;
+            let k = 2 * words64;
+            let tiles = 2 * rows.div_ceil(2 * LANES);
+            let positive = planes.positive();
+            let negative = &planes.negative;
+            let to_u32 = |plane: &[u64]| -> Vec<u32> {
+                plane
+                    .iter()
+                    .flat_map(|&w| [w as u32, (w >> 32) as u32])
+                    .collect()
             };
-            // SAFETY: `base` holds 32 rows of k words; `xs` holds 32*k words.
-            unsafe {
-                transpose_tile(base.as_ptr(), xs.as_mut_ptr(), k);
-                transpose_tile(
-                    base.as_ptr().add(LANES * k),
-                    xs.as_mut_ptr().add(LANES * k),
-                    k,
-                );
+            let bias = (0..rows)
+                .map(|r| {
+                    let count = |plane: &[u64]| -> i64 {
+                        plane[r * words64..(r + 1) * words64]
+                            .iter()
+                            .map(|w| i64::from(w.count_ones()))
+                            .sum()
+                    };
+                    count(&positive) - count(negative)
+                })
+                .collect();
+            Self {
+                rows,
+                words64,
+                ps: interleave(&to_u32(&positive), rows, k, tiles),
+                qs: interleave(&to_u32(negative), rows, k, tiles),
+                bias,
             }
-            let mut tile = [0i32; 4 * LANES * LANES];
-            for rp in 0..row_pairs {
-                // SAFETY: every pointer addresses a full [k][16] tile.
+        }
+
+        pub(super) fn run(&self, source: &[u64], dst: &mut [i64]) {
+            let (rows, words64) = (self.rows, self.words64);
+            let k = 2 * words64;
+            let next = source.len() / words64;
+            let row_pairs = rows.div_ceil(2 * LANES);
+            assert_eq!(source.len(), next * words64);
+            assert_eq!(dst.len(), rows * next);
+            let (ps, qs, bias) = (&self.ps, &self.qs, &self.bias);
+            // SAFETY: a u64 slice reinterpreted as twice as many u32 words in
+            // little-endian order, matching `to_u32` in `new`.
+            let src32: &[u32] = unsafe {
+                std::slice::from_raw_parts(source.as_ptr().cast::<u32>(), source.len() * 2)
+            };
+            let mut xs = vec![0u32; 2 * LANES * k];
+            let mut padded = vec![0u32; 2 * LANES * k];
+            for b in 0..next.div_ceil(2 * LANES) {
+                let first = b * 2 * LANES;
+                let count = (next - first).min(2 * LANES);
+                let span = &source[first * words64..(first + count) * words64];
+                if span.iter().all(|&w| w == 0) {
+                    // Every row dotted with an all-zero block is zero.
+                    for row in 0..rows {
+                        dst[row * next + first..][..count].fill(0);
+                    }
+                    continue;
+                }
+                let base: &[u32] = if count == 2 * LANES {
+                    &src32[first * k..(first + count) * k]
+                } else {
+                    padded.fill(0);
+                    padded[..count * k].copy_from_slice(&src32[first * k..(first + count) * k]);
+                    &padded
+                };
+                // SAFETY: `base` holds 32 rows of k words; `xs` holds 32*k words.
                 unsafe {
-                    block(
-                        ps.as_ptr().add(2 * rp * k * LANES),
-                        ps.as_ptr().add((2 * rp + 1) * k * LANES),
-                        qs.as_ptr().add(2 * rp * k * LANES),
-                        qs.as_ptr().add((2 * rp + 1) * k * LANES),
-                        xs.as_ptr(),
-                        xs.as_ptr().add(k * LANES),
-                        tile.as_mut_ptr(),
+                    transpose_tile(base.as_ptr(), xs.as_mut_ptr(), k);
+                    transpose_tile(
+                        base.as_ptr().add(LANES * k),
+                        xs.as_mut_ptr().add(LANES * k),
                         k,
                     );
                 }
-                for (t, cells) in tile.chunks_exact(LANES * LANES).enumerate() {
-                    let row_base = (2 * rp + t / 2) * LANES;
-                    let src_base = (t % 2) * LANES;
-                    for lane in 0..LANES {
-                        let row = row_base + lane;
-                        if row >= rows {
-                            break;
-                        }
-                        let n = count.saturating_sub(src_base).min(LANES);
-                        for s in 0..n {
-                            let value = (i64::from(cells[lane * LANES + s]) + bias[row]) / 2;
-                            // SAFETY: row < rows and first+src_base+s < next;
-                            // blocks own disjoint source columns.
-                            unsafe {
-                                *shared.ptr().add(row * next + first + src_base + s) = value;
+                let mut tile = [0i32; 4 * LANES * LANES];
+                for rp in 0..row_pairs {
+                    // SAFETY: every pointer addresses a full [k][16] tile.
+                    unsafe {
+                        block(
+                            ps.as_ptr().add(2 * rp * k * LANES),
+                            ps.as_ptr().add((2 * rp + 1) * k * LANES),
+                            qs.as_ptr().add(2 * rp * k * LANES),
+                            qs.as_ptr().add((2 * rp + 1) * k * LANES),
+                            xs.as_ptr(),
+                            xs.as_ptr().add(k * LANES),
+                            tile.as_mut_ptr(),
+                            k,
+                        );
+                    }
+                    for (t, cells) in tile.chunks_exact(LANES * LANES).enumerate() {
+                        let row_base = (2 * rp + t / 2) * LANES;
+                        let src_base = (t % 2) * LANES;
+                        for lane in 0..LANES {
+                            let row = row_base + lane;
+                            if row >= rows {
+                                break;
+                            }
+                            let n = count.saturating_sub(src_base).min(LANES);
+                            for s in 0..n {
+                                dst[row * next + first + src_base + s] =
+                                    (i64::from(cells[lane * LANES + s]) + bias[row]) / 2;
                             }
                         }
                     }
                 }
             }
-        };
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::*;
-            (0..blocks).into_par_iter().for_each(task);
         }
-        #[cfg(not(feature = "parallel"))]
-        (0..blocks).for_each(task);
     }
 }

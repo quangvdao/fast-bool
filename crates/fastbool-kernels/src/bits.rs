@@ -2,6 +2,8 @@
 //!
 //! These run on every backend: the multiply-and-shift packing and the
 //! delta-swap transpose are already branch free and fast on AArch64.
+use crate::par;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Pack a byte-per-bit source into words: bit `i` of the result is byte
 /// `i`. Returns `None` when a byte is not 0 or 1.
@@ -13,33 +15,35 @@
 pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
     const MAGIC: u64 = 0x0102_0408_1020_4080;
     const HIGH: u64 = 0xFEFE_FEFE_FEFE_FEFE;
-    let mut words = Vec::with_capacity(bytes.len().div_ceil(64));
-    let mut chunks = bytes.chunks_exact(64);
-    for chunk in &mut chunks {
-        let mut word = 0u64;
-        let mut bad = 0u64;
-        for (k, eight) in chunk.chunks_exact(8).enumerate() {
-            let x = u64::from_le_bytes(eight.try_into().expect("eight bytes"));
-            bad |= x & HIGH;
-            word |= (x.wrapping_mul(MAGIC) >> 56) << (8 * k);
-        }
-        if bad != 0 {
-            return None;
-        }
-        words.push(word);
-    }
-    let rest = chunks.remainder();
-    if !rest.is_empty() {
-        let mut word = 0u64;
-        for (i, &b) in rest.iter().enumerate() {
-            if b > 1 {
-                return None;
+    let len = bytes.len().div_ceil(64);
+    let bad = AtomicBool::new(false);
+    let words = par::collect(len, par::chunk_len(len, 1 << 12, 1), |range, words| {
+        let src = &bytes[range.start * 64..bytes.len().min(range.end * 64)];
+        let mut chunks = src.chunks_exact(64);
+        let mut high = 0u64;
+        for chunk in &mut chunks {
+            let mut word = 0u64;
+            for (k, eight) in chunk.chunks_exact(8).enumerate() {
+                let x = u64::from_le_bytes(eight.try_into().expect("eight bytes"));
+                high |= x & HIGH;
+                word |= (x.wrapping_mul(MAGIC) >> 56) << (8 * k);
             }
-            word |= u64::from(b) << i;
+            words.push(word);
         }
-        words.push(word);
-    }
-    Some(words)
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = 0u64;
+            for (i, &b) in rest.iter().enumerate() {
+                high |= u64::from(b & 0xFE);
+                word |= u64::from(b & 1) << i;
+            }
+            words.push(word);
+        }
+        if high != 0 {
+            bad.store(true, Ordering::Relaxed);
+        }
+    });
+    (!bad.into_inner()).then_some(words)
 }
 
 /// Transpose an 8x8 bit matrix: bit `j` of byte `i` moves to bit `i` of
@@ -177,13 +181,27 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
     let tail = bytes.len() / 16;
     assert_eq!(tail % 8, 0, "slices must hold whole 8-byte lanes");
     let mut out = vec![0u16; tail];
-    let mut bad = 0u64;
+    let bad = par::chunks_mut(
+        &mut out,
+        par::chunk_len(tail, 1 << 14, 8),
+        || 0,
+        |start, out| gather16_range(bytes, tail, start, out),
+        |a, b| a | b,
+    );
+    (bad & 0xFEFE_FEFE_FEFE_FEFE == 0).then_some(out)
+}
+
+/// The patterns `start..start + out.len()` of [`gather_patterns16`], and
+/// the OR of the bytes read. A plain function rather than a closure, so
+/// that the compiler keeps `bytes` in registers.
+fn gather16_range(bytes: &[u8], tail: usize, start: usize, out: &mut [u16]) -> u64 {
     let lane = |slice: usize, t: usize| {
         let at = slice * tail + t;
         u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
     };
+    let mut bad = 0u64;
     for (t, chunk) in out.chunks_exact_mut(8).enumerate() {
-        let t = 8 * t;
+        let t = start + 8 * t;
         let (mut lo, mut hi) = (0u64, 0u64);
         for u in 0..8 {
             let (x, y) = (lane(u, t), lane(u + 8, t));
@@ -195,21 +213,30 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
             *p = u16::from((lo >> (8 * k)) as u8) | (u16::from((hi >> (8 * k)) as u8) << 8);
         }
     }
-    (bad & 0xFEFE_FEFE_FEFE_FEFE == 0).then_some(out)
+    bad
 }
 
 /// [`gather_patterns16`] from packed bits. `n / 16` must be a multiple of 64.
 pub fn gather_patterns16_packed(words: &[u64], n: usize) -> Vec<u16> {
     let tail_words = n / 16 / 64;
     let mut out = vec![0u16; n / 16];
-    for wi in 0..tail_words {
-        let low: [u64; 8] = std::array::from_fn(|u| words[u * tail_words + wi]);
-        let high: [u64; 8] = std::array::from_fn(|u| words[(u + 8) * tail_words + wi]);
-        let (low, high) = (byte_columns(&low), byte_columns(&high));
-        for (k, p) in out[wi * 64..][..64].iter_mut().enumerate() {
-            *p = u16::from(low[k]) | (u16::from(high[k]) << 8);
-        }
-    }
+    par::chunks_mut(
+        &mut out,
+        par::chunk_len(n / 16, 1 << 14, 64),
+        || (),
+        |start, out| {
+            for (j, out) in out.chunks_exact_mut(64).enumerate() {
+                let wi = start / 64 + j;
+                let low: [u64; 8] = std::array::from_fn(|u| words[u * tail_words + wi]);
+                let high: [u64; 8] = std::array::from_fn(|u| words[(u + 8) * tail_words + wi]);
+                let (low, high) = (byte_columns(&low), byte_columns(&high));
+                for (k, p) in out.iter_mut().enumerate() {
+                    *p = u16::from(low[k]) | (u16::from(high[k]) << 8);
+                }
+            }
+        },
+        |(), ()| (),
+    );
     out
 }
 

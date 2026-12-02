@@ -10,8 +10,17 @@
 //!
 //! Selection order: a backend forced with [`force_backend`], then the
 //! `FASTBOOL_BACKEND` environment variable, then the best available one.
+//!
+//! # Threads
+//!
+//! The first layer and the XOR Gram split their work into chunks with
+//! [`crate::par`], and under [`Backend::Sme2`] every chunk runs on SME2. On
+//! an M4 Max, this was faster at every thread count from 2 to 16 than
+//! sending some chunks to NEON: a NEON chunk takes 7 to 14 times as long,
+//! and macOS does not let a thread choose its core cluster, so a fixed
+//! number of SME2 threads may share one cluster's SME2 unit.
 use crate::planes::TernaryPlanes;
-use crate::{bits, field, reference};
+use crate::{bits, field, par, reference};
 use fastbool_field::{ExtensionField, Field, PrimeField};
 use std::ops::{AddAssign, SubAssign};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -132,20 +141,56 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
 }
 
 /// See [`reference::first_layer`]; the caller supplies the rows as planes.
+///
+/// With several threads, each chunk of source blocks writes its outputs
+/// to a local buffer, which it then copies into its columns of `out`.
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     match backend() {
         Backend::Reference | Backend::Portable => {
-            crate::planes::first_layer_planes(planes, source, out)
+            first_layer_chunks(planes, source, out, &|s, o| {
+                crate::planes::first_layer_planes(planes, s, o)
+            })
         }
         #[cfg(target_arch = "aarch64")]
         Backend::Sme2 if crate::sme::supports_first_layer(planes.words * 64) => {
-            crate::sme::first_layer_planes(planes, source, out)
+            let sme = crate::sme::FirstLayer::new(planes);
+            first_layer_chunks(planes, source, out, &|s, o| sme.run(s, o))
         }
         #[cfg(target_arch = "aarch64")]
-        Backend::Neon | Backend::Sme2 => crate::neon::first_layer_planes(planes, source, out),
+        Backend::Neon | Backend::Sme2 => first_layer_chunks(planes, source, out, &|s, o| {
+            crate::neon::first_layer_planes(planes, s, o)
+        }),
         #[cfg(not(target_arch = "aarch64"))]
-        _ => crate::planes::first_layer_planes(planes, source, out),
+        _ => first_layer_chunks(planes, source, out, &|s, o| {
+            crate::planes::first_layer_planes(planes, s, o)
+        }),
     }
+}
+
+/// Run `kernel` on chunks of source blocks. With several threads, each
+/// chunk writes its outputs to a local buffer and then copies them into its
+/// columns of `out`.
+fn first_layer_chunks(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    out: &mut [i64],
+    kernel: &(dyn Fn(&[u64], &mut [i64]) + Sync),
+) {
+    let words = planes.words;
+    assert!(words > 0 && source.len() % words == 0);
+    let blocks = source.len() / words;
+    let chunk = par::chunk_len(blocks, 32, 32);
+    if chunk >= blocks {
+        return kernel(source, out);
+    }
+    par::column_chunks(out, planes.rows, blocks, chunk, |range, columns| {
+        let len = range.len();
+        let mut local = vec![0i64; planes.rows * len];
+        kernel(&source[range.start * words..range.end * words], &mut local);
+        for (row, values) in local.chunks_exact(len).enumerate() {
+            columns.row(row).copy_from_slice(values);
+        }
+    });
 }
 
 /// See [`reference::first_layer`].
@@ -194,19 +239,44 @@ pub fn dense_layer_i64(
 }
 
 /// See [`reference::xor_gram`].
+///
+/// With several threads, each chunk of words computes the distances
+/// between the rows restricted to those words, and the chunks' tables add
+/// up to the result.
 pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
-    match backend() {
-        Backend::Reference => reference::xor_gram(blocks),
-        Backend::Portable => bits::xor_gram(blocks),
+    let gram: &(dyn Fn(&[&[u64]]) -> Vec<u64> + Sync) = match backend() {
+        Backend::Reference => return reference::xor_gram(blocks),
+        Backend::Portable => &bits::xor_gram,
         #[cfg(target_arch = "aarch64")]
         Backend::Sme2 => {
-            crate::sme::xor_gram(blocks).unwrap_or_else(|| crate::neon::xor_gram(blocks))
+            &|rows| crate::sme::xor_gram(rows).unwrap_or_else(|| crate::neon::xor_gram(rows))
         }
         #[cfg(target_arch = "aarch64")]
-        Backend::Neon => crate::neon::xor_gram(blocks),
+        Backend::Neon => &crate::neon::xor_gram,
         #[cfg(not(target_arch = "aarch64"))]
-        _ => bits::xor_gram(blocks),
+        _ => &bits::xor_gram,
+    };
+    let (count, words) = (blocks.len(), blocks.first().map_or(0, |b| b.len()));
+    // The SME2 kernel takes whole strips of 128 words.
+    let chunk = par::chunk_len(words, 128, 128);
+    if chunk >= words {
+        return gram(blocks);
     }
+    par::map_reduce(
+        words,
+        chunk,
+        || vec![0u64; count * count],
+        |range| {
+            let rows: Vec<&[u64]> = blocks.iter().map(|b| &b[range.clone()]).collect();
+            gram(&rows)
+        },
+        |mut a, b| {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+            a
+        },
+    )
 }
 
 /// See [`reference::hamming_tables`]; the deepest table comes from

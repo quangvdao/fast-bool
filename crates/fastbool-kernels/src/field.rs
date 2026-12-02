@@ -3,10 +3,13 @@
 //! These keep long sums unreduced through [`Field::Wide`] and
 //! [`Field::Acc`] and reduce once per output. They are portable Rust and
 //! serve every backend; [`crate::reference`] holds the plain definitions
-//! they are tested against.
+//! they are tested against. The loops over long tables split them into
+//! chunks with [`crate::par`].
 use crate::bits::byte_columns;
+use crate::par;
 use crate::planes::selector_coefficient;
 use fastbool_field::{ExtensionField, Field, PrimeField};
+use std::ops::Range;
 
 /// See [`crate::reference::materialize`]. Splits the weights into groups of
 /// eight, tabulates the 256 subset sums of each group, and builds each
@@ -19,14 +22,12 @@ use fastbool_field::{ExtensionField, Field, PrimeField};
 /// A tile first transposes 64 words of every group's rows, reading each row
 /// sequentially, and then sums group by group.
 pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
-    const TILE_WORDS: usize = 64;
     let count = weights.len();
     assert!(count > 0 && n % count == 0);
     let tail = n / count;
     assert!(tail % 64 == 0, "materialize needs whole-word blocks");
     assert!(words.len() * 64 >= n);
     let tail_words = tail / 64;
-    let groups = count.div_ceil(8);
     let tables: Vec<[[u32; 4]; 256]> = weights
         .chunks(8)
         .map(|w| {
@@ -37,12 +38,37 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
             sums.map(E::to_limbs)
         })
         .collect();
-    let mut xs = Vec::with_capacity(tail);
+    let chunk = par::chunk_len(tail, 64 * MATERIALIZE_TILE, 64 * MATERIALIZE_TILE);
+    par::collect(tail, chunk, |range, xs| {
+        let range = range.start / 64..range.end / 64;
+        materialize_words(words, tail_words, count, &tables, range, xs);
+    })
+}
+
+/// Words per tile of [`materialize`].
+const MATERIALIZE_TILE: usize = 64;
+
+/// The outputs of [`materialize`] for the source words `range` of each row.
+///
+/// Each tile's outputs go to a small local buffer first and then to `xs`.
+/// Written straight to `xs`, they kept the compiler from optimizing the
+/// limb sums: 26 ms instead of 17 ms at `n = 2^28` on one M4 Max core.
+fn materialize_words<E: Field>(
+    words: &[u64],
+    tail_words: usize,
+    count: usize,
+    tables: &[[[u32; 4]; 256]],
+    range: Range<usize>,
+    xs: &mut par::Sink<'_, E>,
+) {
+    const TILE_WORDS: usize = MATERIALIZE_TILE;
+    let groups = tables.len();
     let mut masks = vec![[0u8; 64]; groups * TILE_WORDS];
     let mut nonzero = vec![false; groups * TILE_WORDS];
     let mut live = Vec::with_capacity(groups);
-    for first in (0..tail_words).step_by(TILE_WORDS) {
-        let tile_words = TILE_WORDS.min(tail_words - first);
+    let mut tile = Vec::with_capacity(64 * TILE_WORDS);
+    for first in range.clone().step_by(TILE_WORDS) {
+        let tile_words = TILE_WORDS.min(range.end - first);
         for g in 0..groups {
             let row_count = (count - 8 * g).min(8);
             for lw in 0..tile_words {
@@ -74,11 +100,11 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
                         }
                     }
                 }
-                xs.extend(sums.into_iter().map(E::from_limb_sums));
+                tile.extend(sums.into_iter().map(E::from_limb_sums));
             }
         }
+        xs.extend(tile.drain(..));
     }
-    xs
 }
 
 /// `(c0, c2)` of the defect `sum_i x_i (x_i - 1)` in the top variable:
@@ -86,27 +112,55 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
 pub fn defect_coefficients<E: Field>(xs: &[E]) -> (E, E) {
     let half = xs.len() / 2;
     let (lo, hi) = xs.split_at(half);
-    let mut squares = E::Acc::default();
-    let mut linear = E::Wide::default();
-    let mut deltas = E::Acc::default();
-    for (&x, &y) in lo.iter().zip(hi) {
-        E::acc_square(&mut squares, x);
-        E::wide_add(&mut linear, x);
-        E::acc_square(&mut deltas, y - x);
-    }
-    (
-        E::acc_value(squares) - E::wide_value(linear),
-        E::acc_value(deltas),
+    par::map_reduce(
+        half,
+        par::chunk_len(half, MIN_CHUNK, 1),
+        zero_pair,
+        |range| {
+            let mut squares = E::Acc::default();
+            let mut linear = E::Wide::default();
+            let mut deltas = E::Acc::default();
+            for (&x, &y) in lo[range.clone()].iter().zip(&hi[range]) {
+                E::acc_square(&mut squares, x);
+                E::wide_add(&mut linear, x);
+                E::acc_square(&mut deltas, y - x);
+            }
+            (
+                E::acc_value(squares) - E::wide_value(linear),
+                E::acc_value(deltas),
+            )
+        },
+        add_pair,
     )
+}
+
+/// Pieces of a table that one thread folds or sums at a time.
+const MIN_CHUNK: usize = 1 << 14;
+
+fn zero_pair<E: Field>() -> (E, E) {
+    (E::ZERO, E::ZERO)
+}
+
+fn add_pair<E: Field>(a: (E, E), b: (E, E)) -> (E, E) {
+    (a.0 + b.0, a.1 + b.1)
 }
 
 /// Bind the top variable: `xs[i] <- xs[i] + r (xs[i + half] - xs[i])`.
 pub fn fold<E: Field>(xs: &mut Vec<E>, r: E) {
     let half = xs.len() / 2;
     let (lo, hi) = xs.split_at_mut(half);
-    for (x, &y) in lo.iter_mut().zip(hi.iter()) {
-        *x = E::fold_pair(*x, y, r);
-    }
+    let hi = &*hi;
+    par::chunks_mut(
+        lo,
+        par::chunk_len(half, MIN_CHUNK, 1),
+        || (),
+        |start, piece| {
+            for (x, &y) in piece.iter_mut().zip(&hi[start..]) {
+                *x = E::fold_pair(*x, y, r);
+            }
+        },
+        |(), ()| (),
+    );
     xs.truncate(half);
 }
 
@@ -124,23 +178,36 @@ pub fn fold_defect<E: Field>(xs: &mut Vec<E>, r: E) -> (E, E) {
     let (low, high) = xs.split_at_mut(2 * quarter);
     let (a, b) = low.split_at_mut(quarter);
     let (c, d) = high.split_at(quarter);
-    let mut squares = E::Acc::default();
-    let mut linear = E::Wide::default();
-    let mut deltas = E::Acc::default();
-    for i in 0..quarter {
-        let left = E::fold_pair(a[i], c[i], r);
-        let right = E::fold_pair(b[i], d[i], r);
-        a[i] = left;
-        b[i] = right;
-        E::acc_square(&mut squares, left);
-        E::wide_add(&mut linear, left);
-        E::acc_square(&mut deltas, right - left);
-    }
+    let coefficients = par::zip_chunks_mut(
+        a,
+        b,
+        par::chunk_len(quarter, MIN_CHUNK, 1),
+        zero_pair,
+        |start, a, b| {
+            // Equal lengths let the compiler drop the bounds checks.
+            let n = a.len();
+            let (b, c, d) = (&mut b[..n], &c[start..][..n], &d[start..][..n]);
+            let mut squares = E::Acc::default();
+            let mut linear = E::Wide::default();
+            let mut deltas = E::Acc::default();
+            for i in 0..n {
+                let left = E::fold_pair(a[i], c[i], r);
+                let right = E::fold_pair(b[i], d[i], r);
+                a[i] = left;
+                b[i] = right;
+                E::acc_square(&mut squares, left);
+                E::wide_add(&mut linear, left);
+                E::acc_square(&mut deltas, right - left);
+            }
+            (
+                E::acc_value(squares) - E::wide_value(linear),
+                E::acc_value(deltas),
+            )
+        },
+        add_pair,
+    );
     xs.truncate(2 * quarter);
-    (
-        E::acc_value(squares) - E::wide_value(linear),
-        E::acc_value(deltas),
-    )
+    coefficients
 }
 
 /// `(q0, q1, q2)` of `q(z) = sum_i eq(i) x_i(z) (x_i(z) - 1)` in the top
@@ -153,30 +220,37 @@ pub fn eq_weighted_defect<E: Field>(xs: &[E], high: &[E], low: &[E], linear: boo
     let half = xs.len() / 2;
     assert_eq!(high.len() * low.len(), half);
     let (lo, hi) = xs.split_at(half);
-    let mut q = [E::ZERO; 3];
-    for ((xs_lo, xs_hi), &outer) in lo
-        .chunks_exact(low.len())
-        .zip(hi.chunks_exact(low.len()))
-        .zip(high)
-    {
-        let mut a0 = E::Acc::default();
-        let mut a1 = E::Acc::default();
-        let mut a2 = E::Acc::default();
-        for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
-            let d = y - x;
-            E::acc_product(&mut a0, w, x.square() - x);
-            E::acc_product(&mut a2, w, d.square());
-            if linear {
-                E::acc_product(&mut a1, w, d * (x + x - E::ONE));
+    let block = low.len();
+    par::map_reduce(
+        high.len(),
+        par::chunk_len(high.len(), MIN_CHUNK.div_ceil(block), 1),
+        || [E::ZERO; 3],
+        |range| {
+            let mut q = [E::ZERO; 3];
+            for u in range {
+                let (xs_lo, xs_hi) = (&lo[u * block..][..block], &hi[u * block..][..block]);
+                let mut a0 = E::Acc::default();
+                let mut a1 = E::Acc::default();
+                let mut a2 = E::Acc::default();
+                for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
+                    let d = y - x;
+                    E::acc_product(&mut a0, w, x.square() - x);
+                    E::acc_product(&mut a2, w, d.square());
+                    if linear {
+                        E::acc_product(&mut a1, w, d * (x + x - E::ONE));
+                    }
+                }
+                let outer = high[u];
+                q[0] += outer * E::acc_value(a0);
+                q[2] += outer * E::acc_value(a2);
+                if linear {
+                    q[1] += outer * E::acc_value(a1);
+                }
             }
-        }
-        q[0] += outer * E::acc_value(a0);
-        q[2] += outer * E::acc_value(a2);
-        if linear {
-            q[1] += outer * E::acc_value(a1);
-        }
-    }
-    q
+            q
+        },
+        |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+    )
 }
 
 /// `(c0, c2)` of `sum_a x_a (x_a - 1 + c_a)` in the top variable, for the
@@ -184,20 +258,28 @@ pub fn eq_weighted_defect<E: Field>(xs: &[E], high: &[E], low: &[E], linear: boo
 pub fn weighted_defect_coefficients<E: Field>(xs: &[E], c: &[E]) -> (E, E) {
     assert_eq!(xs.len(), c.len());
     let half = xs.len() / 2;
-    let mut c0 = E::Acc::default();
-    let mut linear = E::Wide::default();
-    let mut c2 = E::Acc::default();
-    for a in 0..half {
-        let x = xs[a];
-        let dx = xs[a + half] - x;
-        let dc = c[a + half] - c[a];
-        E::acc_square(&mut c0, x);
-        E::acc_product(&mut c0, x, c[a]);
-        E::wide_add(&mut linear, x);
-        E::acc_square(&mut c2, dx);
-        E::acc_product(&mut c2, dx, dc);
-    }
-    (E::acc_value(c0) - E::wide_value(linear), E::acc_value(c2))
+    par::map_reduce(
+        half,
+        par::chunk_len(half, MIN_CHUNK, 1),
+        zero_pair,
+        |range| {
+            let mut c0 = E::Acc::default();
+            let mut linear = E::Wide::default();
+            let mut c2 = E::Acc::default();
+            for a in range {
+                let x = xs[a];
+                let dx = xs[a + half] - x;
+                let dc = c[a + half] - c[a];
+                E::acc_square(&mut c0, x);
+                E::acc_product(&mut c0, x, c[a]);
+                E::wide_add(&mut linear, x);
+                E::acc_square(&mut c2, dx);
+                E::acc_product(&mut c2, dx, dc);
+            }
+            (E::acc_value(c0) - E::wide_value(linear), E::acc_value(c2))
+        },
+        add_pair,
+    )
 }
 
 /// `sum_i a_i b_i` for the rounds' linear terms.
@@ -304,19 +386,22 @@ pub fn prefix_contract<F: PrimeField, E: ExtensionField<F>>(
 ) -> Vec<E> {
     let tail = weights.len();
     assert_eq!(prefix.len(), channels * tail * radix);
-    let mut h = Vec::with_capacity(channels * radix);
-    let mut acc = vec![E::Acc::default(); radix];
-    for ch in 0..channels {
-        acc.fill(E::Acc::default());
-        for (t, &w) in weights.iter().enumerate() {
-            let row = &prefix[(ch * tail + t) * radix..][..radix];
-            for (x, &p) in acc.iter_mut().zip(row) {
-                E::acc_scaled(x, w, p);
+    // Chunks of whole channels, each reading at least MIN_CHUNK inputs.
+    let min = MIN_CHUNK.div_ceil(tail * radix).max(1);
+    let chunk = par::chunk_len(channels, min, 1) * radix;
+    par::collect(channels * radix, chunk, |range, h| {
+        let mut acc = vec![E::Acc::default(); radix];
+        for ch in range.start / radix..range.end / radix {
+            acc.fill(E::Acc::default());
+            for (t, &w) in weights.iter().enumerate() {
+                let row = &prefix[(ch * tail + t) * radix..][..radix];
+                for (x, &p) in acc.iter_mut().zip(row) {
+                    E::acc_scaled(x, w, p);
+                }
             }
+            h.extend(acc.iter().map(|&x| E::acc_value(x)));
         }
-        h.extend(acc.iter().map(|&x| E::acc_value(x)));
-    }
-    h
+    })
 }
 
 /// See [`crate::reference::dense_layer`] on `i64`. When every partial sum
@@ -333,7 +418,13 @@ pub fn dense_layer_i64(
     out: &mut [i64],
 ) {
     let k = c_in * radix;
-    let bound = input.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+    let bound = par::map_reduce(
+        input.len(),
+        par::chunk_len(input.len(), MIN_CHUNK, 1),
+        || 0,
+        |range| input[range].iter().map(|x| x.unsigned_abs()).max().unwrap_or(0),
+        u64::max,
+    );
     if (bound as u128) * (k as u128) >= 1 << 31 {
         return crate::reference::dense_layer(groups, c_in, c_out, radix, coeffs, input, out);
     }
@@ -343,20 +434,23 @@ pub fn dense_layer_i64(
     let next = remaining / radix;
     assert_eq!(out.len(), groups * c_out * next);
     let wide: Vec<i32> = coeffs.iter().map(|&c| i32::from(c)).collect();
-    let mut row = vec![0i32; k];
-    for g in 0..groups {
-        for rem in 0..next {
-            for i in 0..c_in {
-                let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
-                for (d, &x) in row[i * radix..][..radix].iter_mut().zip(src) {
-                    *d = x as i32;
+    // Each chunk of `rem` writes its columns of the `[group][output]` rows.
+    par::column_chunks(out, groups * c_out, next, par::chunk_len(next, 16, 1), |range, columns| {
+        let mut row = vec![0i32; k];
+        for g in 0..groups {
+            for rem in range.clone() {
+                for i in 0..c_in {
+                    let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
+                    for (d, &x) in row[i * radix..][..radix].iter_mut().zip(src) {
+                        *d = x as i32;
+                    }
+                }
+                for o in 0..c_out {
+                    let c = &wide[(g * c_out + o) * k..][..k];
+                    let s: i32 = c.iter().zip(&row).map(|(&c, &x)| c * x).sum();
+                    columns.row(g * c_out + o)[rem - range.start] = i64::from(s);
                 }
             }
-            for o in 0..c_out {
-                let c = &wide[(g * c_out + o) * k..][..k];
-                let s: i32 = c.iter().zip(&row).map(|(&c, &x)| c * x).sum();
-                out[(g * c_out + o) * next + rem] = i64::from(s);
-            }
         }
-    }
+    });
 }

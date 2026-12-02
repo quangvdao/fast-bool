@@ -324,58 +324,60 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
             sums.map(E::to_limbs)
         })
         .collect();
-    let mut xs = Vec::with_capacity(tail);
-    let mut masks = vec![[0u8; 64]; groups * TILE_WORDS];
-    let mut nonzero = vec![false; groups * TILE_WORDS];
-    let mut live = Vec::with_capacity(groups);
-    for first in (0..tail_words).step_by(TILE_WORDS) {
-        let tile_words = TILE_WORDS.min(tail_words - first);
-        for g in 0..groups {
-            let row_count = (count - 8 * g).min(8);
-            for lw in 0..tile_words {
-                let mut rows = [0u64; 8];
-                for (k, row) in rows.iter_mut().enumerate().take(row_count) {
-                    *row = words[(8 * g + k) * tail_words + first + lw];
-                }
-                let any = rows != [0; 8];
-                nonzero[g * TILE_WORDS + lw] = any;
-                if any {
-                    masks[g * TILE_WORDS + lw] = byte_columns(&rows);
+    let chunk = crate::par::chunk_len(tail, 64 * TILE_WORDS, 64 * TILE_WORDS);
+    crate::par::collect(tail, chunk, |range, xs| {
+        let mut masks = vec![[0u8; 64]; groups * TILE_WORDS];
+        let mut nonzero = vec![false; groups * TILE_WORDS];
+        let mut live = Vec::with_capacity(groups);
+        let words_range = range.start / 64..range.end / 64;
+        for first in words_range.clone().step_by(TILE_WORDS) {
+            let tile_words = TILE_WORDS.min(words_range.end - first);
+            for g in 0..groups {
+                let row_count = (count - 8 * g).min(8);
+                for lw in 0..tile_words {
+                    let mut rows = [0u64; 8];
+                    for (k, row) in rows.iter_mut().enumerate().take(row_count) {
+                        *row = words[(8 * g + k) * tail_words + first + lw];
+                    }
+                    let any = rows != [0; 8];
+                    nonzero[g * TILE_WORDS + lw] = any;
+                    if any {
+                        masks[g * TILE_WORDS + lw] = byte_columns(&rows);
+                    }
                 }
             }
-        }
-        for lw in 0..tile_words {
-            live.clear();
-            live.extend((0..groups).filter(|&g| nonzero[g * TILE_WORDS + lw]));
-            for byte in 0..8 {
-                // SAFETY: NEON is part of the AArch64 baseline. Every table
-                // index is a byte, so `4 * index + 4 <= 1024` limbs stay
-                // inside the group's table.
-                unsafe {
-                    let mut lo = [vdupq_n_u64(0); 8];
-                    let mut hi = [vdupq_n_u64(0); 8];
-                    for &g in &live {
-                        let table = tables[g].as_ptr().cast::<u32>();
-                        let m = &masks[g * TILE_WORDS + lw][8 * byte..8 * byte + 8];
+            for lw in 0..tile_words {
+                live.clear();
+                live.extend((0..groups).filter(|&g| nonzero[g * TILE_WORDS + lw]));
+                for byte in 0..8 {
+                    // SAFETY: NEON is part of the AArch64 baseline. Every table
+                    // index is a byte, so `4 * index + 4 <= 1024` limbs stay
+                    // inside the group's table.
+                    unsafe {
+                        let mut lo = [vdupq_n_u64(0); 8];
+                        let mut hi = [vdupq_n_u64(0); 8];
+                        for &g in &live {
+                            let table = tables[g].as_ptr().cast::<u32>();
+                            let m = &masks[g * TILE_WORDS + lw][8 * byte..8 * byte + 8];
+                            for j in 0..8 {
+                                let x = vld1q_u32(table.add(4 * usize::from(m[j])));
+                                lo[j] = vaddw_u32(lo[j], vget_low_u32(x));
+                                hi[j] = vaddw_high_u32(hi[j], x);
+                            }
+                        }
                         for j in 0..8 {
-                            let x = vld1q_u32(table.add(4 * usize::from(m[j])));
-                            lo[j] = vaddw_u32(lo[j], vget_low_u32(x));
-                            hi[j] = vaddw_high_u32(hi[j], x);
+                            xs.push(E::from_limb_sums([
+                                vgetq_lane_u64::<0>(lo[j]),
+                                vgetq_lane_u64::<1>(lo[j]),
+                                vgetq_lane_u64::<0>(hi[j]),
+                                vgetq_lane_u64::<1>(hi[j]),
+                            ]));
                         }
                     }
-                    for j in 0..8 {
-                        xs.push(E::from_limb_sums([
-                            vgetq_lane_u64::<0>(lo[j]),
-                            vgetq_lane_u64::<1>(lo[j]),
-                            vgetq_lane_u64::<0>(hi[j]),
-                            vgetq_lane_u64::<1>(hi[j]),
-                        ]));
-                    }
                 }
             }
         }
-    }
-    xs
+    })
 }
 
 /// [`crate::bits::gather_patterns16`] with NEON: each step loads 16 bytes
@@ -386,28 +388,38 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
         return crate::bits::gather_patterns16(bytes);
     }
     let mut out = vec![0u16; tail];
-    let src = bytes.as_ptr();
-    let dst = out.as_mut_ptr().cast::<u8>();
-    // SAFETY: NEON is part of the AArch64 baseline. Each load reads bytes
-    // `u * tail + t .. u * tail + t + 16` with `u < 16` and `t + 16 <= tail`,
-    // inside `bytes`. Each store writes the 32 bytes of `out[t..t + 16]`.
-    // Interleaving `lo` and `hi` gives little-endian `u16` patterns.
-    let bad = unsafe {
-        let mut bad = vdupq_n_u8(0);
-        for t in (0..tail).step_by(16) {
-            let mut lo = vdupq_n_u8(0);
-            let mut hi = vdupq_n_u8(0);
-            for u in 0..8 {
-                let x = vld1q_u8(src.add(u * tail + t));
-                let y = vld1q_u8(src.add((u + 8) * tail + t));
-                bad = vorrq_u8(bad, vorrq_u8(x, y));
-                let shift = vdupq_n_s8(u as i8);
-                lo = vorrq_u8(lo, vshlq_u8(x, shift));
-                hi = vorrq_u8(hi, vshlq_u8(y, shift));
+    let bad = crate::par::chunks_mut(
+        &mut out,
+        crate::par::chunk_len(tail, 1 << 14, 16),
+        || 0,
+        |start, out| {
+            let src = bytes.as_ptr();
+            let dst = out.as_mut_ptr().cast::<u8>();
+            // SAFETY: NEON is part of the AArch64 baseline. Each load reads
+            // bytes `u * tail + t .. u * tail + t + 16` with `u < 16` and
+            // `t + 16 <= tail`, inside `bytes`. Each store writes the 32
+            // bytes of `out[t..t + 16]`, inside this chunk. Interleaving
+            // `lo` and `hi` gives little-endian `u16` patterns.
+            unsafe {
+                let mut bad = vdupq_n_u8(0);
+                for i in (0..out.len()).step_by(16) {
+                    let t = start + i;
+                    let mut lo = vdupq_n_u8(0);
+                    let mut hi = vdupq_n_u8(0);
+                    for u in 0..8 {
+                        let x = vld1q_u8(src.add(u * tail + t));
+                        let y = vld1q_u8(src.add((u + 8) * tail + t));
+                        bad = vorrq_u8(bad, vorrq_u8(x, y));
+                        let shift = vdupq_n_s8(u as i8);
+                        lo = vorrq_u8(lo, vshlq_u8(x, shift));
+                        hi = vorrq_u8(hi, vshlq_u8(y, shift));
+                    }
+                    vst2q_u8(dst.add(2 * i), uint8x16x2_t(lo, hi));
+                }
+                vmaxvq_u8(bad)
             }
-            vst2q_u8(dst.add(2 * t), uint8x16x2_t(lo, hi));
-        }
-        vmaxvq_u8(bad)
-    };
+        },
+        u8::max,
+    );
     (bad <= 1).then_some(out)
 }

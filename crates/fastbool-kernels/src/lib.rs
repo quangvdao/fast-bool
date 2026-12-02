@@ -9,6 +9,8 @@ pub mod field;
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 pub mod neon;
+#[allow(unsafe_code)]
+pub mod par;
 pub mod planes;
 pub mod reference;
 #[allow(unsafe_code)]

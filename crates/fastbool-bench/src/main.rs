@@ -38,7 +38,7 @@
 //! Neither protocol includes a polynomial commitment: the transcript
 //! absorbs a fixed 32-byte stand-in. The kernels run on one thread.
 use fastbool::field::{Field, Prime, P128, P64};
-use fastbool::kernels::{dispatch, field};
+use fastbool::kernels::{dispatch, field, par};
 use fastbool::{
     baseline, sumcheck, BitVec, Parameters, Shake256Transcript, Timings, Transcript, Witness,
 };
@@ -242,6 +242,15 @@ struct Run {
 const DOMAIN: &[u8] = b"fastbool-bench";
 const COMMITMENT: [u8; 32] = [0; 32];
 
+/// A hash of the final claim. The claim's point comes from the transcript,
+/// so two runs with equal hashes sent the same proof.
+fn claim_hash<E: std::fmt::Debug>(claim: &fastbool::OpeningClaim<E>) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    h.write(format!("{:?}|{:?}", claim.point, claim.value).as_bytes());
+    h.finish()
+}
+
 fn run<P: Prime>(
     variant: &str,
     params: &Parameters,
@@ -298,7 +307,10 @@ fn run<P: Prime>(
                 return Err("fastbool: prover and verifier claims differ".into());
             }
             check_claim(&claim)?;
-            format!("\"startup_depth\":{startup}")
+            format!(
+                "\"startup_depth\":{startup},\"claim_hash\":\"{:016x}\"",
+                claim_hash(&claim)
+            )
         }
         "baseline" | "baseline3" => {
             let rounds = if variant == "baseline3" {
@@ -359,7 +371,10 @@ fn run<P: Prime>(
                 return Err(format!("{variant}: prover and verifier claims differ"));
             }
             check_claim(&claim)?;
-            format!("\"pattern_rounds\":{rounds}")
+            format!(
+                "\"pattern_rounds\":{rounds},\"claim_hash\":\"{:016x}\"",
+                claim_hash(&claim)
+            )
         }
         "oracle" => {
             let Source::Bytes(bytes) = source else {
@@ -405,6 +420,7 @@ fn bench<P: Prime>(args: &Args, rustc: &str) -> Result<(), String> {
     if params.log_n != args.log_n {
         return Err(format!("{path} is for log_n = {}", params.log_n));
     }
+    let threads = par::threads();
     if args.memory {
         if args.variants.len() != 1 || args.variants[0] == "oracle" {
             return Err("--memory 1 takes exactly one prover variant".into());
@@ -419,7 +435,7 @@ fn bench<P: Prime>(args: &Args, rustc: &str) -> Result<(), String> {
             format!(",{}", out.extra)
         };
         println!(
-            "{{\"variant\":\"{variant}\",\"prime\":\"{}\",\"log_n\":{},\"memory\":true,\"seed\":{seed},\"peak_rss_bytes\":{},\"prover_ms\":{:.4}{extra},\"backend\":\"{}\",\"threads\":1,\"machine\":\"{}\",\"rustc\":\"{}\",\"commit\":\"{}\",\"started\":{started:.3},\"finished\":{:.3},\"load_after\":{}}}",
+            "{{\"variant\":\"{variant}\",\"prime\":\"{}\",\"log_n\":{},\"memory\":true,\"seed\":{seed},\"peak_rss_bytes\":{},\"prover_ms\":{:.4}{extra},\"backend\":\"{}\",\"threads\":{threads},\"machine\":\"{}\",\"rustc\":\"{}\",\"commit\":\"{}\",\"started\":{started:.3},\"finished\":{:.3},\"load_after\":{}}}",
             args.prime,
             args.log_n,
             peak_rss_bytes(),
@@ -450,7 +466,7 @@ fn bench<P: Prime>(args: &Args, rustc: &str) -> Result<(), String> {
                 format!(",{}", out.extra)
             };
             println!(
-                "{{\"variant\":\"{variant}\",\"prime\":\"{}\",\"log_n\":{},\"rep\":{},\"warmup\":{},\"order\":{k},\"seed\":{seed},\"prover_ms\":{:.4},\"verifier_ms\":{:.4},\"prover_phases\":{},\"verifier_phases\":{}{extra},\"checked\":{},\"backend\":\"{}\",\"threads\":1,\"machine\":\"{}\",\"rustc\":\"{}\",\"commit\":\"{}\",\"started\":{started:.3},\"finished\":{finished:.3},\"load_before\":{load_before},\"load_after\":{}}}",
+                "{{\"variant\":\"{variant}\",\"prime\":\"{}\",\"log_n\":{},\"rep\":{},\"warmup\":{},\"order\":{k},\"seed\":{seed},\"prover_ms\":{:.4},\"verifier_ms\":{:.4},\"prover_phases\":{},\"verifier_phases\":{}{extra},\"checked\":{},\"backend\":\"{}\",\"threads\":{threads},\"machine\":\"{}\",\"rustc\":\"{}\",\"commit\":\"{}\",\"started\":{started:.3},\"finished\":{finished:.3},\"load_before\":{load_before},\"load_after\":{}}}",
                 args.prime,
                 args.log_n,
                 rep,

@@ -9,6 +9,10 @@
 # of `/usr/bin/time` (`-l` on macOS, `-v` on Linux) to OUT.log. Build first
 # with `cargo build --release -p fastbool-bench`.
 #
+# The provers run on one thread unless the bench is built with
+# `--features parallel`; RAYON_NUM_THREADS then sets the thread count, and
+# each row records it as "threads".
+#
 # Each process holds the Lean build lock (LOCK, default
 # /tmp/projection-certificates-build.lock) while it runs, so no Lean build
 # that takes the lock overlaps a measurement. The lock uses `lockf` on

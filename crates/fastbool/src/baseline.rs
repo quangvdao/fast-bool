@@ -32,7 +32,7 @@ use crate::transcript::Transcript;
 use crate::witness::{BitVec, Witness};
 use crate::Error;
 use fastbool_field::{Field, Prime};
-use fastbool_kernels::{bits, dispatch, field};
+use fastbool_kernels::{bits, dispatch, field, par};
 
 /// Rounds answered from the pattern histogram in the default prover: four
 /// rounds (16-bit patterns, 2^15 bins, 65,536-entry table), which leave
@@ -101,35 +101,45 @@ fn split_eq<E: Field>(tau: &[E], low_bits: usize) -> (Vec<E>, Vec<E>) {
 /// `eq(tau_tail, t)` over the positions `t` with pattern `p`.
 fn histogram<E: Field, Pt: Pattern>(patterns: &[Pt], tau_tail: &[E]) -> Vec<E> {
     let bins = 1usize << ((1 << Pt::ROUNDS) - 1);
-    let mut h = vec![E::ZERO; bins];
-    if bins <= 128 {
-        let (high, low) = split_eq(tau_tail, LOW_BITS);
-        let mut local = vec![E::Wide::default(); bins];
-        for (block, &outer) in patterns.chunks_exact(low.len()).zip(&high) {
-            local.fill(E::Wide::default());
-            for (&p, &w) in block.iter().zip(&low) {
-                E::wide_add(&mut local[p.class()], w);
-            }
-            for (bin, &sum) in h.iter_mut().zip(&local) {
-                *bin += outer * E::wide_value(sum);
-            }
-        }
-        return h;
-    }
     // Many bins: blocks of `2^WIDE_LOW_BITS` patterns touch nearly every
-    // bin, so scale every bin once per block.
-    let (high, low) = split_eq(tau_tail, WIDE_LOW_BITS);
-    let mut local = vec![E::Wide::default(); bins];
-    for (block, &outer) in patterns.chunks_exact(low.len()).zip(&high) {
-        for (&p, &w) in block.iter().zip(&low) {
-            E::wide_add(&mut local[p.class()], w);
-        }
-        for (bin, sum) in h.iter_mut().zip(local.iter_mut()) {
-            *bin += outer * E::wide_value(*sum);
-            *sum = E::Wide::default();
-        }
+    // bin, so scale every bin once per block. With several threads, the
+    // blocks shrink until each thread gets about two, but not below 2^16
+    // patterns.
+    let low_bits = if bins <= 128 {
+        LOW_BITS
+    } else {
+        let per_thread = patterns.len() / (2 * par::threads());
+        (per_thread.max(1).ilog2() as usize).clamp(16, WIDE_LOW_BITS)
+    };
+    let (high, low) = split_eq(tau_tail, low_bits);
+    let block = low.len();
+    par::map_reduce(
+        high.len(),
+        par::chunk_len(high.len(), 1, 1),
+        || vec![E::ZERO; bins],
+        |range| {
+            let mut h = vec![E::ZERO; bins];
+            let mut local = vec![E::Wide::default(); bins];
+            for u in range {
+                for (&p, &w) in patterns[u * block..][..block].iter().zip(&low) {
+                    E::wide_add(&mut local[p.class()], w);
+                }
+                for (bin, sum) in h.iter_mut().zip(local.iter_mut()) {
+                    *bin += high[u] * E::wide_value(*sum);
+                    *sum = E::Wide::default();
+                }
+            }
+            h
+        },
+        add_vectors,
+    )
+}
+
+fn add_vectors<E: Field>(mut a: Vec<E>, b: Vec<E>) -> Vec<E> {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
     }
-    h
+    a
 }
 
 /// `(q0, q1, q2)` for pattern round `j = r.len() < k`, given the bound
@@ -205,7 +215,11 @@ fn histogram_q<E: Field>(h: &[E], rounds: usize, r: &[E], tau_mid: &[E]) -> [E; 
 /// bit u of patterns[t]`, through a subset-sum table over all patterns.
 fn materialize<E: Field, Pt: Pattern>(patterns: &[Pt], r: &[E]) -> Vec<E> {
     let table = pattern_table(r);
-    patterns.iter().map(|&p| table[p.into()]).collect()
+    par::collect(
+        patterns.len(),
+        par::chunk_len(patterns.len(), 1 << 14, 1),
+        |range, xs| xs.extend(patterns[range].iter().map(|&p| table[p.into()])),
+    )
 }
 
 /// `table[p] = sum_u eq(r, u) bit u of p` for every pattern `p`.
@@ -256,32 +270,42 @@ where
     let defect: Vec<_> = table.iter().map(|&x| x.square() - x).collect();
     let (lo, hi) = patterns.split_at(patterns.len() / 2);
     let (high, low) = split_eq(&state.tau[j + 1..], LOW_BITS);
-    let mut q = [E::ZERO; 3];
-    for ((ls, hs), &outer) in lo
-        .chunks_exact(low.len())
-        .zip(hi.chunks_exact(low.len()))
-        .zip(&high)
-    {
-        let mut a0 = E::Acc::default();
-        let mut a2 = E::Acc::default();
-        for ((&l, &h), &w) in ls.iter().zip(hs).zip(&low) {
-            let l = l.into();
-            let d = table[h.into()] - table[l];
-            E::acc_product(&mut a0, w, defect[l]);
-            E::acc_product(&mut a2, w, d.square());
-        }
-        q[0] += outer * E::acc_value(a0);
-        q[2] += outer * E::acc_value(a2);
-    }
+    let block = low.len();
+    let mut q = par::map_reduce(
+        high.len(),
+        par::chunk_len(high.len(), 4, 1),
+        || [E::ZERO; 3],
+        |range| {
+            let mut q = [E::ZERO; 3];
+            for u in range {
+                let (ls, hs) = (&lo[u * block..][..block], &hi[u * block..][..block]);
+                let mut a0 = E::Acc::default();
+                let mut a2 = E::Acc::default();
+                for ((&l, &h), &w) in ls.iter().zip(hs).zip(&low) {
+                    let l = l.into();
+                    let d = table[h.into()] - table[l];
+                    E::acc_product(&mut a0, w, defect[l]);
+                    E::acc_product(&mut a2, w, d.square());
+                }
+                q[0] += high[u] * E::acc_value(a0);
+                q[2] += high[u] * E::acc_value(a2);
+            }
+            q
+        },
+        |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+    );
     q[1] = (state.claim - state.prefix * q[0]) * inverse - q[2];
     let r = state.send::<F>(q);
     let left: Vec<_> = table.iter().map(|&x| (E::ONE - r) * x).collect();
     let right: Vec<_> = table.iter().map(|&x| r * x).collect();
-    let xs = lo
-        .iter()
-        .zip(hi)
-        .map(|(&l, &h)| left[l.into()] + right[h.into()])
-        .collect();
+    let xs = par::collect(
+        lo.len(),
+        par::chunk_len(lo.len(), 1 << 14, 1),
+        |range, xs| {
+            let pairs = lo[range.clone()].iter().zip(&hi[range]);
+            xs.extend(pairs.map(|(&l, &h)| left[l.into()] + right[h.into()]));
+        },
+    );
     drop(patterns);
     state.dense::<F>(xs)
 }

@@ -1,0 +1,265 @@
+//! Chunked parallel loops.
+//!
+//! With the `parallel` feature and more than one rayon thread, these
+//! helpers run the chunks of a loop on rayon's thread pool; otherwise they
+//! run the chunks in order on the calling thread. The result is the same
+//! either way: the reductions combine exact integers or field elements,
+//! whose sum does not depend on the order, so a proof does not depend on
+//! the thread count.
+//!
+//! [`chunk_len`] picks one chunk per call on one thread, so a
+//! single-threaded prover runs each kernel once over its whole input.
+use std::mem::MaybeUninit;
+use std::ops::Range;
+
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+/// Chunks per thread, so that threads that finish early can take more.
+const CHUNKS_PER_THREAD: usize = 4;
+
+/// The number of threads the helpers use.
+pub fn threads() -> usize {
+    #[cfg(feature = "parallel")]
+    {
+        rayon::current_num_threads()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        1
+    }
+}
+
+/// A chunk length for `len` items: `len` on one thread, otherwise about
+/// [`CHUNKS_PER_THREAD`] chunks per thread of at least `min` items, rounded
+/// up to a multiple of `align`.
+pub fn chunk_len(len: usize, min: usize, align: usize) -> usize {
+    let threads = threads();
+    if threads == 1 {
+        return len.max(1);
+    }
+    let even = len.div_ceil(threads * CHUNKS_PER_THREAD);
+    even.max(min).next_multiple_of(align.max(1)).max(1)
+}
+
+fn ranges(len: usize, chunk: usize) -> impl Iterator<Item = Range<usize>> + Clone {
+    (0..len.div_ceil(chunk)).map(move |i| i * chunk..len.min((i + 1) * chunk))
+}
+
+/// `map` each chunk of `0..len` and combine the results with `reduce`;
+/// `identity()` for an empty range.
+pub fn map_reduce<R: Send>(
+    len: usize,
+    chunk: usize,
+    identity: impl Fn() -> R + Sync + Send,
+    map: impl Fn(Range<usize>) -> R + Sync + Send,
+    reduce: impl Fn(R, R) -> R + Sync + Send,
+) -> R {
+    let chunk = chunk.max(1);
+    #[cfg(feature = "parallel")]
+    if len > chunk {
+        return (0..len.div_ceil(chunk))
+            .into_par_iter()
+            .map(|i| map(i * chunk..len.min((i + 1) * chunk)))
+            .reduce(identity, reduce);
+    }
+    ranges(len, chunk).map(map).fold(identity(), reduce)
+}
+
+/// Call `f(start, piece)` on each `chunk`-sized piece of `out`, where
+/// `start` is the piece's offset, and combine the results with `reduce`.
+pub fn chunks_mut<T: Send, R: Send>(
+    out: &mut [T],
+    chunk: usize,
+    identity: impl Fn() -> R + Sync + Send,
+    f: impl Fn(usize, &mut [T]) -> R + Sync + Send,
+    reduce: impl Fn(R, R) -> R + Sync + Send,
+) -> R {
+    let chunk = chunk.max(1);
+    #[cfg(feature = "parallel")]
+    if out.len() > chunk {
+        return out
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .map(|(i, piece)| f(i * chunk, piece))
+            .reduce(identity, reduce);
+    }
+    out.chunks_mut(chunk)
+        .enumerate()
+        .map(|(i, piece)| f(i * chunk, piece))
+        .fold(identity(), reduce)
+}
+
+/// [`chunks_mut`] over two slices of equal length in step.
+pub fn zip_chunks_mut<T: Send, R: Send>(
+    a: &mut [T],
+    b: &mut [T],
+    chunk: usize,
+    identity: impl Fn() -> R + Sync + Send,
+    f: impl Fn(usize, &mut [T], &mut [T]) -> R + Sync + Send,
+    reduce: impl Fn(R, R) -> R + Sync + Send,
+) -> R {
+    assert_eq!(a.len(), b.len());
+    let chunk = chunk.max(1);
+    #[cfg(feature = "parallel")]
+    if a.len() > chunk {
+        return a
+            .par_chunks_mut(chunk)
+            .zip(b.par_chunks_mut(chunk))
+            .enumerate()
+            .map(|(i, (x, y))| f(i * chunk, x, y))
+            .reduce(identity, reduce);
+    }
+    a.chunks_mut(chunk)
+        .zip(b.chunks_mut(chunk))
+        .enumerate()
+        .map(|(i, (x, y))| f(i * chunk, x, y))
+        .fold(identity(), reduce)
+}
+
+/// The output of one chunk of [`collect`]: room for exactly the chunk's
+/// items, filled in order with [`Sink::push`].
+pub struct Sink<'a, T> {
+    slots: &'a mut [MaybeUninit<T>],
+    len: usize,
+}
+
+impl<T> Sink<'_, T> {
+    /// Append `x`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the chunk is full.
+    #[inline(always)]
+    pub fn push(&mut self, x: T) {
+        self.slots[self.len].write(x);
+        self.len += 1;
+    }
+
+    /// Append every item of `items`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the chunk is full.
+    #[inline(always)]
+    pub fn extend(&mut self, items: impl IntoIterator<Item = T>) {
+        for x in items {
+            self.push(x);
+        }
+    }
+}
+
+/// A vector of `len` items built chunk by chunk: `fill(range, sink)` must
+/// push exactly `range.len()` items, the items at `range`.
+///
+/// # Panics
+///
+/// Panics if a chunk pushes too few or too many items.
+pub fn collect<T: Send>(
+    len: usize,
+    chunk: usize,
+    fill: impl Fn(Range<usize>, &mut Sink<'_, T>) + Sync + Send,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(len);
+    chunks_mut(
+        &mut out.spare_capacity_mut()[..len],
+        chunk,
+        || (),
+        |start, slots| {
+            let range = start..start + slots.len();
+            let mut sink = Sink { slots, len: 0 };
+            fill(range, &mut sink);
+            assert_eq!(sink.len, sink.slots.len(), "a chunk left items unset");
+        },
+        |(), ()| (),
+    );
+    // SAFETY: every chunk wrote all of its slots (checked above), and the
+    // chunks cover `0..len`; a panic in a chunk propagates before this line
+    // and leaves `out` empty.
+    unsafe { out.set_len(len) };
+    out
+}
+
+/// Disjoint column ranges of a row-major matrix, one per chunk of
+/// [`column_chunks`].
+pub struct Columns<'a, T> {
+    base: *mut T,
+    cols: usize,
+    range: Range<usize>,
+    rows: usize,
+    _matrix: std::marker::PhantomData<&'a mut [T]>,
+}
+
+impl<T> Columns<'_, T> {
+    /// Columns `range` of row `row`.
+    pub fn row(&mut self, row: usize) -> &mut [T] {
+        assert!(row < self.rows);
+        // SAFETY: the row lies inside the matrix, and only this `Columns`
+        // reaches these columns while the call runs.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.base.add(row * self.cols + self.range.start),
+                self.range.len(),
+            )
+        }
+    }
+}
+
+/// Split the columns of the `rows x cols` row-major matrix `out` into
+/// chunks of `chunk` columns and call `f(range, columns)` on each, where
+/// `columns.row(r)` is row `r` restricted to `range`.
+pub fn column_chunks<T: Send>(
+    out: &mut [T],
+    rows: usize,
+    cols: usize,
+    chunk: usize,
+    f: impl Fn(Range<usize>, &mut Columns<'_, T>) + Sync + Send,
+) {
+    assert_eq!(out.len(), rows * cols);
+    struct Base<T>(*mut T);
+    // SAFETY: the pointer is only used to build `Columns` over disjoint
+    // column ranges.
+    unsafe impl<T: Send> Sync for Base<T> {}
+    impl<T> Base<T> {
+        fn get(&self) -> *mut T {
+            self.0
+        }
+    }
+    let base = Base(out.as_mut_ptr());
+    let base = &base;
+    let run = |range: Range<usize>| {
+        let mut columns = Columns {
+            base: base.get(),
+            cols,
+            range: range.clone(),
+            rows,
+            _matrix: std::marker::PhantomData,
+        };
+        f(range, &mut columns);
+    };
+    map_reduce(cols, chunk, || (), run, |(), ()| ());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers_cover_every_item_once() {
+        for chunk in [1, 3, 7, 64, 1000] {
+            let sum = map_reduce(100, chunk, || 0, |r| r.sum::<usize>(), |a, b| a + b);
+            assert_eq!(sum, 4950);
+            let v = collect(100, chunk, |r, sink| sink.extend(r.map(|i| i * 2)));
+            assert_eq!(v, (0..100).map(|i| i * 2).collect::<Vec<_>>());
+            let mut m = vec![0usize; 5 * 31];
+            column_chunks(&mut m, 5, 31, chunk, |range, cols| {
+                for row in 0..5 {
+                    for (j, x) in cols.row(row).iter_mut().enumerate() {
+                        *x = row * 31 + range.start + j;
+                    }
+                }
+            });
+            assert_eq!(m, (0..5 * 31).collect::<Vec<_>>());
+        }
+    }
+}
