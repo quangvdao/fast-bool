@@ -150,6 +150,7 @@ def main(argv):
             speedup = medians[("base", "prover")] / medians[("fb", "prover")]
             slowdown = medians[("fb", "verifier")] / medians[("base", "verifier")]
             out[f"prover-speedup-{prime}-{n}"] = f"{speedup:.2f}"
+            out[f"prover-speedup-{prime}-{n}-rounded"] = f"{speedup:.1f}"
             out[f"verifier-slowdown-{prime}-{n}"] = f"{slowdown:.1f}"
             # For prose such as "more than six times faster".
             out[f"prover-speedup-{prime}-{n}-floor"] = number_word(math.floor(speedup))
