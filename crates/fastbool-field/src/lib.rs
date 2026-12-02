@@ -129,7 +129,7 @@ pub trait ExtensionField<F: PrimeField>: Field + From<F> {
 }
 
 /// A base field paired with the field its challenges are drawn from.
-pub trait Prime: Copy + Debug + Send + Sync + 'static {
+pub trait Prime: Copy + Debug + Eq + Send + Sync + 'static {
     /// The base field: witness, projection outputs and commitments.
     type F: PrimeField;
     /// The challenge field: sumcheck points, output weights and folds.
@@ -139,7 +139,7 @@ pub trait Prime: Copy + Debug + Send + Sync + 'static {
 }
 
 /// `p = 2^64 - 59` with challenges in [`Ext2`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P64;
 
 impl Prime for P64 {
@@ -149,7 +149,7 @@ impl Prime for P64 {
 }
 
 /// `p = 2^128 - 1780711455` with challenges in the base field.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P128;
 
 impl Prime for P128 {
