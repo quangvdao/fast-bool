@@ -9,9 +9,13 @@
 //!
 //! With `--memory 1` the binary runs the single listed variant once, without
 //! the oracle check, and prints one row with `peak_rss_bytes`, the process's
-//! maximum resident set size from `getrusage`. That peak includes the
-//! byte-per-bit source (`2^log_n` bytes), which lives until packing or
-//! pattern gathering finishes. Run one process per variant.
+//! maximum resident set size from `getrusage`. In this mode the source is
+//! generated directly as packed bits (`2^log_n / 8` bytes, the same bits as
+//! the byte source), FastBool skips packing, the baseline gathers its
+//! patterns from the packed words, and both provers keep the packed source
+//! until they finish, as a prover keeps its committed vector. The peak is
+//! therefore the packed source plus the prover's own memory. Run one process
+//! per variant.
 //!
 //! Each variant runs once as a warmup and then `--reps` measured times.
 //! Repetition `k` runs the variants in the listed order rotated by `k`, and
@@ -176,6 +180,39 @@ fn source_bytes(log_n: usize, seed: u64) -> Vec<u8> {
     bytes
 }
 
+/// The bits of [`source_bytes`], packed: word `i` holds bytes `64 i ..
+/// 64 i + 64`, which are the bits of one splitmix64 output.
+fn source_words(log_n: usize, seed: u64) -> Vec<u64> {
+    let mut state = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    let mut words = vec![0u64; (1 << log_n) / 64];
+    for w in words.iter_mut() {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        *w = z ^ (z >> 31);
+    }
+    words
+}
+
+/// The source a run starts from: one byte per bit (timed runs) or packed
+/// bits (`--memory 1`).
+enum Source {
+    Bytes(Vec<u8>),
+    Packed(BitVec),
+}
+
+impl Source {
+    /// Free a byte source and return a packed one, which the caller keeps
+    /// until the prover finishes.
+    fn release(self) -> Option<BitVec> {
+        match self {
+            Source::Bytes(_) => None,
+            Source::Packed(bits) => Some(bits),
+        }
+    }
+}
+
 /// `s~(point)` for a byte-per-bit source, binding the top bit first.
 fn oracle<P: Prime>(bytes: &[u8], point: &[P::E]) -> P::E {
     let half = bytes.len() / 2;
@@ -209,9 +246,17 @@ fn run<P: Prime>(
     params: &Parameters,
     seed: u64,
     check: bool,
+    packed: bool,
 ) -> Result<Run, String> {
     let log_n = params.log_n;
-    let bytes = source_bytes(log_n, seed);
+    let source = if packed {
+        Source::Packed(
+            BitVec::from_words(source_words(log_n, seed), 1 << log_n)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        Source::Bytes(source_bytes(log_n, seed))
+    };
     let mut prover = Timings::default();
     let mut verifier = Timings::default();
     let check_claim = |claim: &fastbool::OpeningClaim<P::E>| -> Result<(), String> {
@@ -223,10 +268,12 @@ fn run<P: Prime>(
     let extra = match variant {
         "fastbool" => {
             let startup = params.default_startup();
-            let bits = prover
-                .time("pack", || BitVec::from_bytes(&bytes))
-                .map_err(|e| e.to_string())?;
-            drop(bytes);
+            let bits = match source {
+                Source::Packed(bits) => bits,
+                Source::Bytes(bytes) => prover
+                    .time("pack", || BitVec::from_bytes(&bytes))
+                    .map_err(|e| e.to_string())?,
+            };
             let witness = Witness::<P::F>::Bits(bits);
             let (proof, claim) = sumcheck::prove_reduction_timed::<P>(
                 params,
@@ -258,12 +305,17 @@ fn run<P: Prime>(
             } else {
                 baseline::PATTERN_ROUNDS
             };
+            // A packed source stays alive until the prover finishes.
+            let kept;
             let (proof, claim) = match rounds {
                 3 => {
                     let patterns = prover
-                        .time("startup", || baseline::patterns_from_bytes(&bytes))
+                        .time("startup", || match &source {
+                            Source::Bytes(bytes) => baseline::patterns_from_bytes(bytes),
+                            Source::Packed(bits) => baseline::patterns_from_bits(bits),
+                        })
                         .map_err(|e| e.to_string())?;
-                    drop(bytes);
+                    kept = source.release();
                     baseline::prove_patterns_timed::<P, u8>(
                         patterns,
                         log_n,
@@ -274,9 +326,12 @@ fn run<P: Prime>(
                 }
                 4 => {
                     let patterns = prover
-                        .time("startup", || baseline::patterns16_from_bytes(&bytes))
+                        .time("startup", || match &source {
+                            Source::Bytes(bytes) => baseline::patterns16_from_bytes(bytes),
+                            Source::Packed(bits) => baseline::patterns16_from_bits(bits),
+                        })
                         .map_err(|e| e.to_string())?;
-                    drop(bytes);
+                    kept = source.release();
                     baseline::prove_patterns_timed::<P, u16>(
                         patterns,
                         log_n,
@@ -288,6 +343,7 @@ fn run<P: Prime>(
                 r => return Err(format!("no pattern gather for {r} rounds")),
             }
             .map_err(|e| e.to_string())?;
+            drop(kept);
             let checked = verifier
                 .time("rest", || {
                     baseline::verify_reduction::<P>(
@@ -305,6 +361,9 @@ fn run<P: Prime>(
             format!("\"pattern_rounds\":{rounds}")
         }
         "oracle" => {
+            let Source::Bytes(bytes) = source else {
+                return Err("the oracle reads a byte source".into());
+            };
             let point = Shake256Transcript::new(b"fastbool-bench-oracle")
                 .challenge_vector::<P::F, P::E>(b"point", log_n);
             let start = Instant::now();
@@ -352,7 +411,7 @@ fn bench<P: Prime>(args: &Args, rustc: &str) -> Result<(), String> {
         let variant = &args.variants[0];
         let seed = args.seed.wrapping_mul(1_000_003);
         let started = unix_time();
-        let out = run::<P>(variant, &params, seed, false)?;
+        let out = run::<P>(variant, &params, seed, false, true)?;
         let extra = if out.extra.is_empty() {
             String::new()
         } else {
@@ -382,7 +441,7 @@ fn bench<P: Prime>(args: &Args, rustc: &str) -> Result<(), String> {
             let variant = &variants[(k + rep) % variants.len()];
             let load_before = load();
             let started = unix_time();
-            let out = run::<P>(variant, &params, seed, check && rep == 0)?;
+            let out = run::<P>(variant, &params, seed, check && rep == 0, false)?;
             let finished = unix_time();
             let extra = if out.extra.is_empty() {
                 String::new()
@@ -431,5 +490,32 @@ fn main() -> ExitCode {
             eprintln!("fastbool-bench: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_source_matches_byte_source() {
+        for seed in [1, 7, 1_000_003] {
+            let packed = BitVec::from_bytes(&source_bytes(12, seed)).unwrap();
+            assert_eq!(packed.words(), source_words(12, seed));
+        }
+    }
+
+    #[test]
+    fn baseline_patterns_agree_on_both_sources() {
+        let bits = BitVec::from_words(source_words(14, 3), 1 << 14).unwrap();
+        let bytes = source_bytes(14, 3);
+        assert_eq!(
+            baseline::patterns16_from_bits(&bits).unwrap(),
+            baseline::patterns16_from_bytes(&bytes).unwrap()
+        );
+        assert_eq!(
+            baseline::patterns_from_bits(&bits).unwrap(),
+            baseline::patterns_from_bytes(&bytes).unwrap()
+        );
     }
 }

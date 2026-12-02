@@ -27,7 +27,7 @@
 use crate::sumcheck::{eq_table, OpeningClaim};
 use crate::timing::Timings;
 use crate::transcript::Transcript;
-use crate::witness::Witness;
+use crate::witness::{BitVec, Witness};
 use crate::Error;
 use fastbool_field::{Field, Prime};
 use fastbool_kernels::{bits, dispatch, field};
@@ -306,6 +306,20 @@ pub fn patterns16_from_bytes(bytes: &[u8]) -> Result<Vec<u16>, Error> {
     dispatch::gather_patterns16(bytes).ok_or_else(|| Error::Input("an entry is not a bit".into()))
 }
 
+/// Gather the 8-bit patterns of packed bits for the 3-round startup (see
+/// [`fastbool_kernels::bits::gather_patterns_packed`]).
+pub fn patterns_from_bits(b: &BitVec) -> Result<Vec<u8>, Error> {
+    check_length(b.len(), 3)?;
+    Ok(bits::gather_patterns_packed(b.words(), b.len()))
+}
+
+/// Gather the 16-bit patterns of packed bits for the 4-round startup (see
+/// [`fastbool_kernels::bits::gather_patterns16_packed`]).
+pub fn patterns16_from_bits(b: &BitVec) -> Result<Vec<u16>, Error> {
+    check_length(b.len(), 4)?;
+    Ok(bits::gather_patterns16_packed(b.words(), b.len()))
+}
+
 /// Prove the zero-check for a source of length `2^log_n` given by its
 /// patterns, recording `startup` (histogram, pattern rounds and table
 /// lookups) and `dense` (the remaining rounds) in `timings`.
@@ -417,13 +431,13 @@ pub fn prove_reduction_with<P: Prime>(
             let timings = &mut Timings::default();
             match rounds {
                 3 => {
-                    let patterns = bits::gather_patterns_packed(b.words(), n);
+                    let patterns = patterns_from_bits(b)?;
                     return prove_patterns_timed::<P, u8>(
                         patterns, log_n, commitment, transcript, timings,
                     );
                 }
                 4 => {
-                    let patterns = bits::gather_patterns16_packed(b.words(), n);
+                    let patterns = patterns16_from_bits(b)?;
                     return prove_patterns_timed::<P, u16>(
                         patterns, log_n, commitment, transcript, timings,
                     );
