@@ -16,6 +16,12 @@
 //!
 //! [`baseline`] is the usual eq-weighted Booleanity check, for comparison.
 //!
+//! The prover and verifier run on any Fiat-Shamir [`Transcript`], so a host
+//! proof system can run FastBool inside its own transcript ([`transcript`]
+//! states what the host transcript must guarantee). [`Shake256Transcript`]
+//! is the default. With the `spongefish` feature, the `spongefish` module
+//! adapts spongefish prover and verifier states.
+//!
 //! Everything is generic over [`fastbool_field::Prime`]: `P64` (challenges
 //! in a quadratic extension) or `P128` (challenges in the base field).
 //!
@@ -25,9 +31,12 @@
 //! lists its coordinates in binding order.
 pub mod baseline;
 pub mod forward;
+pub mod io_pattern;
 pub mod opening;
 pub mod params;
 pub mod projection;
+#[cfg(feature = "spongefish")]
+pub mod spongefish;
 pub mod sumcheck;
 pub mod timing;
 pub mod transcript;
@@ -40,7 +49,7 @@ pub use params::Parameters;
 pub use projection::Projection;
 pub use sumcheck::{OpeningClaim, Proof, ReductionProof};
 pub use timing::Timings;
-pub use transcript::Transcript;
+pub use transcript::{Shake256Transcript, Transcript};
 pub use witness::{BitVec, Witness};
 
 /// Why a proof, parameter set or input was rejected.

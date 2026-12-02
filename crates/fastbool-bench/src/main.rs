@@ -34,7 +34,9 @@
 //! absorbs a fixed 32-byte stand-in. The kernels run on one thread.
 use fastbool::field::{Field, Prime, P128, P64};
 use fastbool::kernels::{dispatch, field};
-use fastbool::{baseline, sumcheck, BitVec, Parameters, Timings, Transcript, Witness};
+use fastbool::{
+    baseline, sumcheck, BitVec, Parameters, Shake256Transcript, Timings, Transcript, Witness,
+};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -202,7 +204,7 @@ fn run<P: Prime>(
                 &witness,
                 &COMMITMENT,
                 startup,
-                &mut Transcript::new(DOMAIN),
+                &mut Shake256Transcript::new(DOMAIN),
                 &mut prover,
             )
             .map_err(|e| e.to_string())?;
@@ -211,7 +213,7 @@ fn run<P: Prime>(
                 params,
                 &COMMITMENT,
                 &proof,
-                &mut Transcript::new(DOMAIN),
+                &mut Shake256Transcript::new(DOMAIN),
                 &mut verifier,
             )
             .map_err(|e| e.to_string())?;
@@ -237,7 +239,7 @@ fn run<P: Prime>(
                         patterns,
                         log_n,
                         &COMMITMENT,
-                        &mut Transcript::new(DOMAIN),
+                        &mut Shake256Transcript::new(DOMAIN),
                         &mut prover,
                     )
                 }
@@ -250,7 +252,7 @@ fn run<P: Prime>(
                         patterns,
                         log_n,
                         &COMMITMENT,
-                        &mut Transcript::new(DOMAIN),
+                        &mut Shake256Transcript::new(DOMAIN),
                         &mut prover,
                     )
                 }
@@ -263,7 +265,7 @@ fn run<P: Prime>(
                         log_n,
                         &COMMITMENT,
                         &proof,
-                        &mut Transcript::new(DOMAIN),
+                        &mut Shake256Transcript::new(DOMAIN),
                     )
                 })
                 .map_err(|e| e.to_string())?;
@@ -274,7 +276,7 @@ fn run<P: Prime>(
             format!("\"pattern_rounds\":{rounds}")
         }
         "oracle" => {
-            let point = Transcript::new(b"fastbool-bench-oracle")
+            let point = Shake256Transcript::new(b"fastbool-bench-oracle")
                 .challenge_vector::<P::F, P::E>(b"point", log_n);
             let start = Instant::now();
             let value = oracle::<P>(&bytes, &point);

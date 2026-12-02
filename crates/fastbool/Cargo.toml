@@ -10,6 +10,8 @@ publish.workspace = true
 
 [features]
 parallel = ["fastbool-kernels/parallel"]
+# An adapter that runs FastBool inside a spongefish transcript.
+spongefish = ["dep:spongefish"]
 
 [dependencies]
 fastbool-field.workspace = true
@@ -19,6 +21,7 @@ ctr.workspace = true
 sha3.workspace = true
 num-bigint.workspace = true
 fastbool-params.workspace = true
+spongefish = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

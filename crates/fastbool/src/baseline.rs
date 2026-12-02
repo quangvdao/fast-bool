@@ -233,22 +233,22 @@ fn eval_cubic<E: Field>(c: [E; 4], x: E) -> E {
 }
 
 /// Absorb the length and commitment before `tau` is drawn.
-fn begin(log_n: usize, commitment: &[u8], transcript: &mut Transcript) {
+fn begin(log_n: usize, commitment: &[u8], transcript: &mut impl Transcript) {
     transcript.absorb(b"baseline-parameters", &(log_n as u64).to_le_bytes());
     transcript.absorb(b"commitment", commitment);
 }
 
 /// The prover's running state: messages, point, `eq` prefix and claim.
-struct Rounds<'a, E> {
+struct Rounds<'a, E, T> {
     tau: Vec<E>,
     point: Vec<E>,
     rounds: Vec<[E; 3]>,
     prefix: E,
     claim: E,
-    transcript: &'a mut Transcript,
+    transcript: &'a mut T,
 }
 
-impl<E: Field> Rounds<'_, E> {
+impl<E: Field, T: Transcript> Rounds<'_, E, T> {
     /// Send the round polynomial for `q` and return the challenge.
     fn send<F: fastbool_field::PrimeField>(&mut self, q: [E; 3]) -> E
     where
@@ -319,7 +319,7 @@ pub fn prove_patterns_timed<P: Prime, Pt: Pattern>(
     patterns: Vec<Pt>,
     log_n: usize,
     commitment: &[u8],
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
     timings: &mut Timings,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
     let k = Pt::ROUNDS;
@@ -359,7 +359,7 @@ pub fn prove_bytes_timed<P: Prime>(
     bytes: &[u8],
     rounds: usize,
     commitment: &[u8],
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
     timings: &mut Timings,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
     let log_n = bytes.len().trailing_zeros() as usize;
@@ -376,8 +376,8 @@ pub fn prove_bytes_timed<P: Prime>(
     }
 }
 
-fn finish<P: Prime>(
-    state: Rounds<'_, P::E>,
+fn finish<P: Prime, T: Transcript>(
+    state: Rounds<'_, P::E, T>,
     terminal: P::E,
 ) -> (BaselineProof<P>, OpeningClaim<P::E>) {
     state.transcript.absorb_fields(b"terminal", &[terminal]);
@@ -398,7 +398,7 @@ fn finish<P: Prime>(
 pub fn prove_reduction<P: Prime>(
     witness: &Witness<P::F>,
     commitment: &[u8],
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
     prove_reduction_with::<P>(witness, PATTERN_ROUNDS, commitment, transcript)
 }
@@ -411,7 +411,7 @@ pub fn prove_reduction_with<P: Prime>(
     witness: &Witness<P::F>,
     rounds: usize,
     commitment: &[u8],
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
     let n = witness.len();
     if !n.is_power_of_two() || n < 2 {
@@ -445,7 +445,7 @@ pub fn prove_reduction_with<P: Prime>(
 pub fn prove_dense<P: Prime>(
     witness: &Witness<P::F>,
     commitment: &[u8],
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
     let n = witness.len();
     if !n.is_power_of_two() || n < 2 {
@@ -473,7 +473,7 @@ pub fn verify_reduction<P: Prime>(
     log_n: usize,
     commitment: &[u8],
     proof: &BaselineProof<P>,
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
 ) -> Result<OpeningClaim<P::E>, Error> {
     if proof.rounds.len() != log_n {
         return Err(Error::ProofShape(format!(

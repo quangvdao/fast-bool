@@ -32,7 +32,7 @@ pub trait Commitment<P: Prime> {
         &self,
         state: &Self::State,
         claim: &OpeningClaim<P::E>,
-        transcript: &mut Transcript,
+        transcript: &mut impl Transcript,
     ) -> Self::Opening;
 
     /// Check an opening.
@@ -41,7 +41,7 @@ pub trait Commitment<P: Prime> {
         commitment: &Self::Commitment,
         claim: &OpeningClaim<P::E>,
         opening: &Self::Opening,
-        transcript: &mut Transcript,
+        transcript: &mut impl Transcript,
     ) -> Result<(), Error>;
 }
 
@@ -90,7 +90,7 @@ impl<P: Prime> Commitment<P> for MockCommitment {
         &self,
         state: &Witness<P::F>,
         _claim: &OpeningClaim<P::E>,
-        _transcript: &mut Transcript,
+        _transcript: &mut impl Transcript,
     ) -> Witness<P::F> {
         state.clone()
     }
@@ -100,7 +100,7 @@ impl<P: Prime> Commitment<P> for MockCommitment {
         commitment: &[u8; 32],
         claim: &OpeningClaim<P::E>,
         opening: &Witness<P::F>,
-        _transcript: &mut Transcript,
+        _transcript: &mut impl Transcript,
     ) -> Result<(), Error> {
         if opening.len() != 1usize << claim.point.len() || digest(opening) != *commitment {
             return Err(Error::Opening(

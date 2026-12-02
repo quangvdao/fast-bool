@@ -364,10 +364,12 @@ pub struct Proof<P: Prime, C: crate::Commitment<P>> {
 }
 
 /// Absorb the parameters and commitment, and draw the projection seed.
-fn begin(parameters: &Parameters, commitment: &[u8], transcript: &mut Transcript) -> [u8; 32] {
+fn begin(parameters: &Parameters, commitment: &[u8], transcript: &mut impl Transcript) -> [u8; 32] {
     transcript.absorb(b"fastbool-parameters", &parameters.encode());
     transcript.absorb(b"commitment", commitment);
-    transcript.challenge_bytes(b"projection-seed")
+    let mut seed = [0u8; 32];
+    transcript.challenge_bytes(b"projection-seed", &mut seed);
+    seed
 }
 
 /// Prove the FastBool reduction for a committed witness, given the
@@ -378,7 +380,7 @@ pub fn prove_reduction<P: Prime>(
     witness: &Witness<P::F>,
     commitment: &[u8],
     startup: usize,
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
 ) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
     prove_reduction_timed(
         parameters,
@@ -398,7 +400,7 @@ pub fn prove_reduction_timed<P: Prime>(
     witness: &Witness<P::F>,
     commitment: &[u8],
     startup: usize,
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
     timings: &mut Timings,
 ) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
     parameters.validate::<P::F>()?;
@@ -448,7 +450,7 @@ pub fn verify_reduction<P: Prime>(
     parameters: &Parameters,
     commitment: &[u8],
     proof: &ReductionProof<P>,
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
 ) -> Result<OpeningClaim<P::E>, Error> {
     verify_reduction_timed(parameters, commitment, proof, transcript, &mut Timings::default())
 }
@@ -459,7 +461,7 @@ pub fn verify_reduction_timed<P: Prime>(
     parameters: &Parameters,
     commitment: &[u8],
     proof: &ReductionProof<P>,
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
     timings: &mut Timings,
 ) -> Result<OpeningClaim<P::E>, Error> {
     let seed = timings.time("rest", || -> Result<_, Error> {
@@ -503,7 +505,7 @@ pub fn prove_bytes_timed<P: Prime>(
     parameters: &Parameters,
     bytes: &[u8],
     commitment: &[u8],
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
     timings: &mut Timings,
 ) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
     let bits = timings.time("pack", || BitVec::from_bytes(bytes))?;
@@ -523,7 +525,7 @@ pub fn prove<P: Prime, C: crate::Commitment<P>>(
     parameters: &Parameters,
     witness: &Witness<P::F>,
     scheme: &C,
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
 ) -> Result<Proof<P, C>, Error> {
     let (commitment, state) = scheme.commit(witness);
     let bytes = C::commitment_bytes(&commitment);
@@ -546,7 +548,7 @@ pub fn verify<P: Prime, C: crate::Commitment<P>>(
     parameters: &Parameters,
     proof: &Proof<P, C>,
     scheme: &C,
-    transcript: &mut Transcript,
+    transcript: &mut impl Transcript,
 ) -> Result<(), Error> {
     let bytes = C::commitment_bytes(&proof.commitment);
     let claim = verify_reduction::<P>(parameters, &bytes, &proof.reduction, transcript)?;

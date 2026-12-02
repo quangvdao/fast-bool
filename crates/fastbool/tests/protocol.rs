@@ -3,7 +3,9 @@ use fastbool::baseline;
 use fastbool::field::{Field, Prime, P128, P64};
 use fastbool::forward::forward;
 use fastbool::sumcheck::{self, fold_top, Prover};
-use fastbool::{BitVec, Error, MockCommitment, Parameters, Projection, Transcript, Witness};
+use fastbool::{
+    BitVec, Error, MockCommitment, Parameters, Projection, Shake256Transcript, Witness,
+};
 
 /// Deterministic pseudo-random bits (splitmix64).
 fn random_bits(log_n: usize, seed: u64) -> BitVec {
@@ -20,8 +22,8 @@ fn random_bits(log_n: usize, seed: u64) -> BitVec {
     BitVec::from_words(words, 1 << log_n).unwrap()
 }
 
-fn transcript() -> Transcript {
-    Transcript::new(b"fastbool-tests")
+fn transcript() -> Shake256Transcript {
+    Shake256Transcript::new(b"fastbool-tests")
 }
 
 fn round_trip<P: Prime>(log_n: usize) {
@@ -188,7 +190,7 @@ fn tampering<P: Prime>(log_n: usize) {
         &params,
         &proof,
         &MockCommitment,
-        &mut Transcript::new(b"other")
+        &mut Shake256Transcript::new(b"other")
     )
     .is_err());
 }
