@@ -218,14 +218,26 @@ fn pattern_table<E: Field>(r: &[E]) -> Vec<E> {
     table
 }
 
+/// The pair round below builds four tables over all `2^(2^k)` patterns, so
+/// it pays off only when there are many more patterns than table entries.
+/// With fewer than `PAIR_ROUND_RATIO` patterns per entry (`n < 2^23` for
+/// `k = 4`), the prover materializes the `n / 2^k` values instead, which
+/// was faster at `n <= 2^22` on the M4 Max.
+const PAIR_ROUND_RATIO: usize = 8;
+
 /// The first round after the pattern rounds, computed from pairs of pattern
 /// IDs, then the remaining rounds over a table of `patterns.len() / 2` field
 /// elements. The round reads each value and its defect from a table over all
 /// patterns, so the prover never writes the `patterns.len()`-element table
 /// that [`materialize`] would. If the claim's linear coefficient cannot be
-/// derived (a zero `prefix * tau[j]`), it falls back to [`materialize`] and
-/// the ordinary dense rounds, which give the same messages.
-fn dense_patterns<F, E, Pt, T>(state: &mut Rounds<'_, E, T>, patterns: Vec<Pt>) -> E
+/// derived (a zero `prefix * tau[j]`), or if there are fewer than
+/// `min_patterns` patterns, it falls back to [`materialize`] and the
+/// ordinary dense rounds, which give the same messages.
+fn dense_patterns<F, E, Pt, T>(
+    state: &mut Rounds<'_, E, T>,
+    patterns: Vec<Pt>,
+    min_patterns: usize,
+) -> E
 where
     F: fastbool_field::PrimeField,
     E: fastbool_field::ExtensionField<F>,
@@ -234,8 +246,10 @@ where
 {
     let j = state.point.len();
     let t = state.tau[j];
-    let Some(inverse) = (state.prefix * t).inverse() else {
+    let inverse = (state.prefix * t).inverse();
+    let Some(inverse) = inverse.filter(|_| patterns.len() >= min_patterns) else {
         let xs = materialize(&patterns, &state.point);
+        drop(patterns);
         return state.dense::<F>(xs);
     };
     let table = pattern_table(&state.point);
@@ -393,6 +407,27 @@ pub fn prove_patterns_timed<P: Prime, Pt: Pattern>(
     transcript: &mut impl Transcript,
     timings: &mut Timings,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
+    let min_patterns = PAIR_ROUND_RATIO << (1 << Pt::ROUNDS);
+    prove_patterns_with::<P, Pt>(
+        patterns,
+        log_n,
+        commitment,
+        transcript,
+        timings,
+        min_patterns,
+    )
+}
+
+/// [`prove_patterns_timed`] with the pair round used from `min_patterns`
+/// patterns on.
+fn prove_patterns_with<P: Prime, Pt: Pattern>(
+    patterns: Vec<Pt>,
+    log_n: usize,
+    commitment: &[u8],
+    transcript: &mut impl Transcript,
+    timings: &mut Timings,
+    min_patterns: usize,
+) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
     let k = Pt::ROUNDS;
     check_length(1 << log_n, k)?;
     if patterns.len() != 1 << (log_n - k) {
@@ -418,7 +453,7 @@ pub fn prove_patterns_timed<P: Prime, Pt: Pattern>(
         state
     });
     let terminal = timings.time("dense", || {
-        dense_patterns::<P::F, _, _, _>(&mut state, patterns)
+        dense_patterns::<P::F, _, _, _>(&mut state, patterns, min_patterns)
     });
     Ok(finish(state, terminal))
 }
@@ -571,4 +606,46 @@ pub fn verify_reduction<P: Prime>(
         return Err(Error::TerminalMismatch);
     }
     Ok(OpeningClaim { point, value: v })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::Shake256Transcript;
+    use fastbool_field::{P128, P64};
+
+    /// The pair round and the materialized table give the same proof.
+    fn pair_round_matches<P: Prime, Pt: Pattern>(log_n: usize, from: impl Fn(u64) -> Pt) {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let patterns: Vec<Pt> = (0..1usize << (log_n - Pt::ROUNDS))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                from(state)
+            })
+            .collect();
+        let prove = |min_patterns| {
+            prove_patterns_with::<P, Pt>(
+                patterns.clone(),
+                log_n,
+                b"c",
+                &mut Shake256Transcript::new(b"pair-round"),
+                &mut Timings::default(),
+                min_patterns,
+            )
+            .unwrap()
+        };
+        assert_eq!(prove(0), prove(usize::MAX), "log_n {log_n}");
+    }
+
+    #[test]
+    fn pair_round_matches_materialize() {
+        for log_n in [10, 13, 16] {
+            pair_round_matches::<P64, u16>(log_n, |x| x as u16);
+            pair_round_matches::<P128, u16>(log_n, |x| x as u16);
+            pair_round_matches::<P64, u8>(log_n - 1, |x| x as u8);
+            pair_round_matches::<P128, u8>(log_n - 1, |x| x as u8);
+        }
+    }
 }
