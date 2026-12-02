@@ -14,6 +14,7 @@ parallel = ["fastbool/parallel"]
 [dependencies]
 fastbool.workspace = true
 fastbool-field.workspace = true
+libc = "0.2"
 
 [lints]
 workspace = true

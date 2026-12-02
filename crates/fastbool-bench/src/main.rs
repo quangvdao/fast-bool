@@ -4,8 +4,14 @@
 //! ```text
 //! fastbool-bench --prime p64|p128 --log-n N [--params-dir params]
 //!                [--variants fastbool,baseline,oracle] [--reps 5] [--seed S]
-//!                [--commit HASH] [--machine NAME]
+//!                [--commit HASH] [--machine NAME] [--memory 0|1]
 //! ```
+//!
+//! With `--memory 1` the binary runs the single listed variant once, without
+//! the oracle check, and prints one row with `peak_rss_bytes`, the process's
+//! maximum resident set size from `getrusage`. That peak includes the
+//! byte-per-bit source (`2^log_n` bytes), which lives until packing or
+//! pattern gathering finishes. Run one process per variant.
 //!
 //! Each variant runs once as a warmup and then `--reps` measured times.
 //! Repetition `k` runs the variants in the listed order rotated by `k`, and
@@ -16,9 +22,10 @@
 //!
 //! - `fastbool` records `pack`, `sample`, `forward` and `sumcheck` for the
 //!   prover, and `sample` and `rest` for the verifier.
-//! - `baseline` records `startup` (pattern gather, histogram, three
-//!   rounds, table lookups) and `dense` for the prover, and the verifier
-//!   total.
+//! - `baseline` (three pattern rounds, 8-bit patterns) and `baseline4` (four
+//!   rounds, 16-bit patterns) record `startup` (pattern gather, histogram,
+//!   pattern rounds, table lookups) and `dense` for the prover, and the
+//!   verifier total.
 //! - `oracle` evaluates the source's multilinear extension at a point
 //!   directly, in O(n): one fold from the bytes, then dense folds.
 //!
@@ -40,6 +47,7 @@ struct Args {
     seed: u64,
     commit: String,
     machine: String,
+    memory: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -52,6 +60,7 @@ fn parse() -> Result<Args, String> {
         seed: 1,
         commit: "unknown".into(),
         machine: command("sysctl", &["-n", "machdep.cpu.brand_string"]),
+        memory: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -65,6 +74,7 @@ fn parse() -> Result<Args, String> {
             "--seed" => args.seed = value.parse().map_err(|e| format!("--seed: {e}"))?,
             "--commit" => args.commit = value,
             "--machine" => args.machine = value,
+            "--memory" => args.memory = value == "1",
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
@@ -97,6 +107,25 @@ fn unix_time() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Maximum resident set size of this process so far, in bytes.
+#[allow(unsafe_code)]
+fn peak_rss_bytes() -> u64 {
+    // SAFETY: rusage is plain integers, so all-zero bytes are a valid value.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid, writable rusage.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        return 0;
+    }
+    // macOS reports bytes; Linux reports KiB.
+    let raw = usage.ru_maxrss as u64;
+    if cfg!(target_os = "macos") {
+        raw
+    } else {
+        raw * 1024
+    }
 }
 
 /// `2^log_n` pseudo-random bits, one per byte (splitmix64, density 1/2).
@@ -192,18 +221,36 @@ fn run<P: Prime>(
             check_claim(&claim)?;
             format!("\"startup_depth\":{startup}")
         }
-        "baseline" => {
-            let patterns = prover
-                .time("startup", || baseline::patterns_from_bytes(&bytes))
-                .map_err(|e| e.to_string())?;
-            drop(bytes);
-            let (proof, claim) = baseline::prove_patterns_timed::<P>(
-                patterns,
-                log_n,
-                &COMMITMENT,
-                &mut Transcript::new(DOMAIN),
-                &mut prover,
-            )
+        "baseline" | "baseline4" => {
+            let rounds = if variant == "baseline4" { 4 } else { 3 };
+            let (proof, claim) = match rounds {
+                3 => {
+                    let patterns = prover
+                        .time("startup", || baseline::patterns_from_bytes(&bytes))
+                        .map_err(|e| e.to_string())?;
+                    drop(bytes);
+                    baseline::prove_patterns_timed::<P, u8>(
+                        patterns,
+                        log_n,
+                        &COMMITMENT,
+                        &mut Transcript::new(DOMAIN),
+                        &mut prover,
+                    )
+                }
+                _ => {
+                    let patterns = prover
+                        .time("startup", || baseline::patterns16_from_bytes(&bytes))
+                        .map_err(|e| e.to_string())?;
+                    drop(bytes);
+                    baseline::prove_patterns_timed::<P, u16>(
+                        patterns,
+                        log_n,
+                        &COMMITMENT,
+                        &mut Transcript::new(DOMAIN),
+                        &mut prover,
+                    )
+                }
+            }
             .map_err(|e| e.to_string())?;
             let checked = verifier
                 .time("rest", || {
@@ -216,10 +263,10 @@ fn run<P: Prime>(
                 })
                 .map_err(|e| e.to_string())?;
             if claim != checked {
-                return Err("baseline: prover and verifier claims differ".into());
+                return Err(format!("{variant}: prover and verifier claims differ"));
             }
             check_claim(&claim)?;
-            format!("\"pattern_rounds\":{}", baseline::PATTERN_ROUNDS)
+            format!("\"pattern_rounds\":{rounds}")
         }
         "oracle" => {
             let point = Transcript::new(b"fastbool-bench-oracle")
@@ -261,6 +308,34 @@ fn bench<P: Prime>(args: &Args, rustc: &str) -> Result<(), String> {
     let params = Parameters::from_json::<P::F>(&json).map_err(|e| e.to_string())?;
     if params.log_n != args.log_n {
         return Err(format!("{path} is for log_n = {}", params.log_n));
+    }
+    if args.memory {
+        if args.variants.len() != 1 || args.variants[0] == "oracle" {
+            return Err("--memory 1 takes exactly one prover variant".into());
+        }
+        let variant = &args.variants[0];
+        let seed = args.seed.wrapping_mul(1_000_003);
+        let started = unix_time();
+        let out = run::<P>(variant, &params, seed, false)?;
+        let extra = if out.extra.is_empty() {
+            String::new()
+        } else {
+            format!(",{}", out.extra)
+        };
+        println!(
+            "{{\"variant\":\"{variant}\",\"prime\":\"{}\",\"log_n\":{},\"memory\":true,\"seed\":{seed},\"peak_rss_bytes\":{},\"prover_ms\":{:.4}{extra},\"backend\":\"{}\",\"threads\":1,\"machine\":\"{}\",\"rustc\":\"{}\",\"commit\":\"{}\",\"started\":{started:.3},\"finished\":{:.3},\"load_after\":{}}}",
+            args.prime,
+            args.log_n,
+            peak_rss_bytes(),
+            out.prover.total(),
+            dispatch::backend().name(),
+            args.machine.replace('"', "'"),
+            rustc.replace('"', "'"),
+            args.commit,
+            unix_time(),
+            load(),
+        );
+        return Ok(());
     }
     let check = args.log_n <= 28;
     let variants = &args.variants;
