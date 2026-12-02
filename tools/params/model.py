@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -87,6 +88,11 @@ def git_commit() -> dict:
             return None
     commit = run("rev-parse", "HEAD")
     status = run("status", "--porcelain", "--", "tools/params")
+    if commit is None and os.environ.get("FASTBOOL_PARAMS_COMMIT"):
+        # Runs on a remote host from an rsync'd copy: the caller names the
+        # commit, and source_sha256 below lets anyone check the copy matches it.
+        return {"commit": os.environ["FASTBOOL_PARAMS_COMMIT"], "commit_source": "environment",
+                "host": platform.node(), "tools_params_dirty": None}
     return {"commit": commit, "tools_params_dirty": bool(status) if status is not None else None}
 
 

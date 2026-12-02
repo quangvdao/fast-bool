@@ -115,13 +115,11 @@ def cmd_candidates(args):
             for r in rows:
                 g, w = r["groups"], r["widths"]
                 add(g, w, f"screen {table} {key}")
-                # Neighbor with a wider first layer, in case the exact
-                # certificate rejects the float screen's narrowest choice.
-                add(g, [w[0] + 1] + w[1:], f"neighbor of {key}")
-    # Shapes feasible only under p128 that reach the screened p128 frontier or
-    # escape the p64 frontier: certify them so the exact report can place them.
+    # Shapes feasible only under p128 that reach the screened p128 frontier:
+    # certify them so the exact report can place them. (The screen frontiers
+    # already contain them; this records why they are here.)
     for rec in screen.get("p128_only", []):
-        if rec["on_p128_frontier_exps"] or rec["best_gap_vs_p64_frontier"] > 1:
+        if rec["on_p128_frontier_exps"]:
             add(rec["groups"], rec["widths"], f"p128-only n={rec['log_n']} {rec['mode']}")
     for top in curated_topologies():
         add(top.groups, top.widths, "dense160 curated list")
