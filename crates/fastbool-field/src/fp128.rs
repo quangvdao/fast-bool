@@ -247,6 +247,21 @@ impl Field for Fp128 {
         let c2 = Self::from_u64(C) * Self::from_u64(C);
         low + Self::from_u64(acc.top) * c2
     }
+
+    #[inline(always)]
+    fn to_limbs(self) -> [u32; 4] {
+        let [lo, hi] = self.0;
+        [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
+    }
+
+    #[inline(always)]
+    fn from_limb_sums(sums: [u64; 4]) -> Self {
+        // Each half is below 2^97; the total is below 2^162.
+        let low = u128::from(sums[0]) + (u128::from(sums[1]) << 32);
+        let high = u128::from(sums[2]) + (u128::from(sums[3]) << 32);
+        let t = (low >> 64) + high;
+        Self(Self::reduce_4(low as u64, t as u64, (t >> 64) as u64, 0))
+    }
 }
 
 /// An unreduced sum of `Fp128` elements: `lo + 2^128 carries`.

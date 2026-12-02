@@ -110,6 +110,21 @@ pub trait Field:
     fn acc_merge(acc: &mut Self::Acc, other: Self::Acc);
     /// The field value of an accumulator.
     fn acc_value(acc: Self::Acc) -> Self;
+
+    /// `x + r (y - x)`, the multilinear fold of a pair. A field may
+    /// override it to reduce fewer times.
+    #[inline(always)]
+    fn fold_pair(x: Self, y: Self, r: Self) -> Self {
+        x + r * (y - x)
+    }
+
+    /// The canonical representative as four little-endian 32-bit limbs
+    /// (an extension element lists its coordinates in order), for vector
+    /// kernels that add table entries limb by limb.
+    fn to_limbs(self) -> [u32; 4];
+    /// Undo lane-wise addition of limbs: if `sums` adds the limbs of at
+    /// most `2^32` elements, this is the sum of those elements.
+    fn from_limb_sums(sums: [u64; 4]) -> Self;
 }
 
 /// Every wide sum and accumulator in this crate stays exact for at least

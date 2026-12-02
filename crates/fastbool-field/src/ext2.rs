@@ -164,6 +164,41 @@ impl Field for Ext2 {
         let cross2 = cross + cross;
         Self::new(one + two + two - (cross2 + cross), u + cross2)
     }
+
+    #[inline(always)]
+    fn to_limbs(self) -> [u32; 4] {
+        let [a, b, _, _] = self.c0.to_limbs();
+        let [c, d, _, _] = self.c1.to_limbs();
+        [a, b, c, d]
+    }
+
+    #[inline(always)]
+    fn from_limb_sums(sums: [u64; 4]) -> Self {
+        Self::new(
+            Fp64::from_limb_sums([sums[0], sums[1], 0, 0]),
+            Fp64::from_limb_sums([sums[2], sums[3], 0, 0]),
+        )
+    }
+
+    /// Each coordinate of `r (y - x)` is a sum of two products, so add them
+    /// as 128-bit integers and reduce once:
+    /// `c0 = r0 d0 + 2 r1 d1` and `c1 = r0 d1 + r1 d0`.
+    #[inline(always)]
+    fn fold_pair(x: Self, y: Self, r: Self) -> Self {
+        let d = y - x;
+        let r1_twice = r.c1 + r.c1;
+        let dot = |a: Fp64, b: Fp64, c: Fp64, e: Fp64| {
+            let p = u128::from(a.value()) * u128::from(b.value());
+            let q = u128::from(c.value()) * u128::from(e.value());
+            let (s, carry) = p.overflowing_add(q);
+            // 2^128 = 59^2 (mod p).
+            Fp64::reduce_u128(s) + Fp64::from_u64(if carry { 59 * 59 } else { 0 })
+        };
+        Self::new(
+            x.c0 + dot(r.c0, d.c0, r1_twice, d.c1),
+            x.c1 + dot(r.c0, d.c1, r.c1, d.c0),
+        )
+    }
 }
 
 /// An unreduced `Ext2` sum of products: the value is

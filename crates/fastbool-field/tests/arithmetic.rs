@@ -217,6 +217,23 @@ fn encodings_and_sampling_bytes() {
 /// Unreduced sums and products agree with reduced arithmetic, including at
 /// the largest residues.
 fn lazy_matches_reduced<E: Field>(values: &[E]) {
+    // Limb sums: lane-wise sums of to_limbs map back to the field sum.
+    let mut sums = [0u64; 4];
+    let mut total = E::ZERO;
+    for &x in values {
+        for (s, l) in sums.iter_mut().zip(x.to_limbs()) {
+            *s += u64::from(l);
+        }
+        total += x;
+    }
+    assert_eq!(E::from_limb_sums(sums), total);
+    // The fold of a pair matches the plain formula.
+    for w in values.windows(3) {
+        assert_eq!(E::fold_pair(w[0], w[1], w[2]), w[0] + w[2] * (w[1] - w[0]));
+    }
+    // The largest sums allowed must not overflow.
+    let _ = E::from_limb_sums([u64::MAX; 4]);
+
     let mut wide = E::Wide::default();
     let mut acc = E::Acc::default();
     let mut squares = E::Acc::default();

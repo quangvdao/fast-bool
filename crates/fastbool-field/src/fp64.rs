@@ -143,6 +143,16 @@ impl Field for Fp64 {
     fn acc_value(acc: Fp64Acc) -> Self {
         acc.value()
     }
+
+    #[inline(always)]
+    fn to_limbs(self) -> [u32; 4] {
+        [self.0 as u32, (self.0 >> 32) as u32, 0, 0]
+    }
+
+    #[inline(always)]
+    fn from_limb_sums(sums: [u64; 4]) -> Self {
+        Self::reduce_u128(u128::from(sums[0]) + (u128::from(sums[1]) << 32))
+    }
 }
 
 /// An unreduced sum `lo + 2^64 hi` of 128-bit products, kept as separate
