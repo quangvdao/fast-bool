@@ -18,10 +18,12 @@
 //!    and its complement share one bin: 128 bins for `k = 3`, 32,768 for
 //!    `k = 4`.
 //! 3. Answer the first `k` rounds from the histogram, after summing it
-//!    down to the endpoint patterns each round reads, then turn each
-//!    pattern into its folded value with one lookup in a `2^(2^k)`-entry
-//!    table.
-//! 4. Run the remaining rounds densely with split `eq` tables. The linear
+//!    down to the endpoint patterns each round reads.
+//! 4. Answer round `k + 1` from pairs of patterns, reading each folded
+//!    value and its defect from `2^(2^k)`-entry tables, and fold the pairs
+//!    through two more such tables into `n / 2^(k+1)` field elements. The
+//!    prover never stores the `n / 2^k` folded values.
+//! 5. Run the remaining rounds densely with split `eq` tables. The linear
 //!    coefficient of `q` follows from the running claim, so each pair costs
 //!    two products instead of three.
 use crate::sumcheck::{eq_table, OpeningClaim};
@@ -202,12 +204,72 @@ fn histogram_q<E: Field>(h: &[E], rounds: usize, r: &[E], tau_mid: &[E]) -> [E; 
 /// The folded source after the pattern rounds: `xs[t] = sum_u eq(r, u)
 /// bit u of patterns[t]`, through a subset-sum table over all patterns.
 fn materialize<E: Field, Pt: Pattern>(patterns: &[Pt], r: &[E]) -> Vec<E> {
+    let table = pattern_table(r);
+    patterns.iter().map(|&p| table[p.into()]).collect()
+}
+
+/// `table[p] = sum_u eq(r, u) bit u of p` for every pattern `p`.
+fn pattern_table<E: Field>(r: &[E]) -> Vec<E> {
     let weights = eq_table(r);
     let mut table = vec![E::ZERO; 1 << weights.len()];
     for p in 1..table.len() {
         table[p] = table[p & (p - 1)] + weights[p.trailing_zeros() as usize];
     }
-    patterns.iter().map(|&p| table[p.into()]).collect()
+    table
+}
+
+/// The first round after the pattern rounds, computed from pairs of pattern
+/// IDs, then the remaining rounds over a table of `patterns.len() / 2` field
+/// elements. The round reads each value and its defect from a table over all
+/// patterns, so the prover never writes the `patterns.len()`-element table
+/// that [`materialize`] would. If the claim's linear coefficient cannot be
+/// derived (a zero `prefix * tau[j]`), it falls back to [`materialize`] and
+/// the ordinary dense rounds, which give the same messages.
+fn dense_patterns<F, E, Pt, T>(state: &mut Rounds<'_, E, T>, patterns: Vec<Pt>) -> E
+where
+    F: fastbool_field::PrimeField,
+    E: fastbool_field::ExtensionField<F>,
+    Pt: Pattern,
+    T: Transcript,
+{
+    let j = state.point.len();
+    let t = state.tau[j];
+    let Some(inverse) = (state.prefix * t).inverse() else {
+        let xs = materialize(&patterns, &state.point);
+        return state.dense::<F>(xs);
+    };
+    let table = pattern_table(&state.point);
+    let defect: Vec<_> = table.iter().map(|&x| x.square() - x).collect();
+    let (lo, hi) = patterns.split_at(patterns.len() / 2);
+    let (high, low) = split_eq(&state.tau[j + 1..], LOW_BITS);
+    let mut q = [E::ZERO; 3];
+    for ((ls, hs), &outer) in lo
+        .chunks_exact(low.len())
+        .zip(hi.chunks_exact(low.len()))
+        .zip(&high)
+    {
+        let mut a0 = E::Acc::default();
+        let mut a2 = E::Acc::default();
+        for ((&l, &h), &w) in ls.iter().zip(hs).zip(&low) {
+            let l = l.into();
+            let d = table[h.into()] - table[l];
+            E::acc_product(&mut a0, w, defect[l]);
+            E::acc_product(&mut a2, w, d.square());
+        }
+        q[0] += outer * E::acc_value(a0);
+        q[2] += outer * E::acc_value(a2);
+    }
+    q[1] = (state.claim - state.prefix * q[0]) * inverse - q[2];
+    let r = state.send::<F>(q);
+    let left: Vec<_> = table.iter().map(|&x| (E::ONE - r) * x).collect();
+    let right: Vec<_> = table.iter().map(|&x| r * x).collect();
+    let xs = lo
+        .iter()
+        .zip(hi)
+        .map(|(&l, &h)| left[l.into()] + right[h.into()])
+        .collect();
+    drop(patterns);
+    state.dense::<F>(xs)
 }
 
 /// Cubic coefficients of `prefix * eq1(t, z) * q(z)`.
@@ -321,8 +383,9 @@ pub fn patterns16_from_bits(b: &BitVec) -> Result<Vec<u16>, Error> {
 }
 
 /// Prove the zero-check for a source of length `2^log_n` given by its
-/// patterns, recording `startup` (histogram, pattern rounds and table
-/// lookups) and `dense` (the remaining rounds) in `timings`.
+/// patterns, recording `startup` (histogram and pattern rounds) and `dense`
+/// (the round read from pairs of patterns, then the remaining rounds) in
+/// `timings`.
 pub fn prove_patterns_timed<P: Prime, Pt: Pattern>(
     patterns: Vec<Pt>,
     log_n: usize,
@@ -335,7 +398,7 @@ pub fn prove_patterns_timed<P: Prime, Pt: Pattern>(
     if patterns.len() != 1 << (log_n - k) {
         return Err(Error::Input("patterns do not match the length".into()));
     }
-    let (mut state, xs) = timings.time("startup", || {
+    let mut state = timings.time("startup", || {
         begin(log_n, commitment, transcript);
         let tau = transcript.challenge_vector::<P::F, P::E>(b"baseline-tau", log_n);
         let h = histogram(&patterns, &tau[k..]);
@@ -352,11 +415,11 @@ pub fn prove_patterns_timed<P: Prime, Pt: Pattern>(
             state.send::<P::F>(q);
         }
         drop(h);
-        let xs = materialize(&patterns, &state.point);
-        drop(patterns);
-        (state, xs)
+        state
     });
-    let terminal = timings.time("dense", || state.dense::<P::F>(xs));
+    let terminal = timings.time("dense", || {
+        dense_patterns::<P::F, _, _, _>(&mut state, patterns)
+    });
     Ok(finish(state, terminal))
 }
 

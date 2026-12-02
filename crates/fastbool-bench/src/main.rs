@@ -28,8 +28,9 @@
 //!   prover, and `sample` and `rest` for the verifier.
 //! - `baseline` (four pattern rounds, 16-bit patterns, the published
 //!   baseline) and `baseline3` (three rounds, 8-bit patterns) record
-//!   `startup` (pattern gather, histogram, pattern rounds, table lookups)
-//!   and `dense` for the prover, and the verifier total.
+//!   `startup` (pattern gather, histogram, pattern rounds) and `dense`
+//!   (every later round, the first one from pairs of patterns) for the
+//!   prover, and the verifier total.
 //! - `oracle` evaluates the source's multilinear extension at a point
 //!   directly, in O(n): one fold from the bytes, then dense folds.
 //!

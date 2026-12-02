@@ -154,6 +154,16 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
     let row_pairs = planes.rows / 2;
     let mut b = 0;
     while b < blocks {
+        if b + 8 <= blocks {
+            for rp in 0..row_pairs {
+                tile::<2, 8>(planes, source, blocks, 2 * rp, b, sha3, out);
+            }
+            if planes.rows % 2 == 1 {
+                tile::<1, 8>(planes, source, blocks, planes.rows - 1, b, sha3, out);
+            }
+            b += 8;
+            continue;
+        }
         let pair = b + 2 <= blocks;
         for rp in 0..row_pairs {
             if pair {

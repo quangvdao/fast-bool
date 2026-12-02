@@ -60,17 +60,22 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
         for lw in 0..tile_words {
             live.clear();
             live.extend((0..groups).filter(|&g| nonzero[g * TILE_WORDS + lw]));
-            let mut sums = [[0u64; 4]; 64];
-            for &g in &live {
-                let table = &tables[g];
-                for (sum, &m) in sums.iter_mut().zip(&masks[g * TILE_WORDS + lw]) {
-                    let limbs = &table[usize::from(m)];
-                    for (s, &l) in sum.iter_mut().zip(limbs) {
-                        *s += u64::from(l);
+            // Eight outputs at a time, so their limb sums stay in registers
+            // while the loop visits every live group.
+            for base in (0..64).step_by(8) {
+                let mut sums = [[0u64; 4]; 8];
+                for &g in &live {
+                    let table = &tables[g];
+                    let ids = &masks[g * TILE_WORDS + lw][base..base + 8];
+                    for (sum, &m) in sums.iter_mut().zip(ids) {
+                        let limbs = table[usize::from(m)];
+                        for (s, l) in sum.iter_mut().zip(limbs) {
+                            *s += u64::from(l);
+                        }
                     }
                 }
+                xs.extend(sums.into_iter().map(E::from_limb_sums));
             }
-            xs.extend(sums.iter().map(|&s| E::from_limb_sums(s)));
         }
     }
     xs
