@@ -1,0 +1,19 @@
+[package]
+name = "fastbool-bench"
+description = "FastBool timing harness that prints one JSONL row per run"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+parallel = ["fastbool/parallel"]
+
+[dependencies]
+fastbool.workspace = true
+fastbool-field.workspace = true
+
+[lints]
+workspace = true
