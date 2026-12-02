@@ -112,7 +112,7 @@ fn paper_point_reproduces_the_paper() {
     assert_eq!((c.r1, c.v, c.s, c.w, c.p), (172, 3_109_760, 1_509_472, 64_903_168, 22_575));
     p.check().unwrap();
 
-    // The engine's BALANCED table (aerie-fastbool-opt engine.rs).
+    // The balanced family that `fastbool::params` hardcodes.
     let table: [(u32, u64, [u32; 5]); 13] = [
         (20, 111_789_273_740_375, [10, 3, 3, 2, 2]),
         (21, 223_578_547_480_749, [11, 3, 3, 2, 2]),

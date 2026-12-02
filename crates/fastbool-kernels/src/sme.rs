@@ -1,5 +1,5 @@
-//! SME2 kernels (Apple M4 class, 512-bit streaming vectors), ported from
-//! the Aerie FastBool engine (`sme_first_layer.rs`).
+//! SME2 kernels for the first projection layer (Apple M4 class, 512-bit
+//! streaming vectors).
 //!
 //! First layer: for a row with disjoint planes P (+1) and Q (-1) and a
 //! source word x, xnorpop(x, P) - xnorpop(x, Q) = 2(|x & P| - |x & Q|) +

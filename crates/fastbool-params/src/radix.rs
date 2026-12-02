@@ -71,9 +71,13 @@ pub fn verifier_products(groups: u32, widths: &[u32], exps: &[u32]) -> u128 {
     result
 }
 
-/// `tau_0..tau_L` of the Lean norm check: `tau_i = 2^(L-i) (2 isqrt(cap) + 1)`
-/// (`Params.tau` of `ProjectionCertificates/Aerie/Params.lean`, generalized
-/// from 5 stages to `L`).
+/// Thresholds `tau_0..tau_L` for the no-overflow check:
+/// `tau_i = 2^(L-i) (2 isqrt(cap) + 1)`.
+///
+/// Each is at least the collapse threshold `2^(L-i) isqrt(cap) + 1` of the
+/// Lean proof (`tau` in `ProjectionCertificates/FastBool/Params.lean` of
+/// <https://github.com/quangvdao/projection-certificates>), so a schedule
+/// that passes this check also meets the proof's fan-in condition.
 pub fn lean_thresholds(cap: &BigUint, depth: usize) -> Vec<BigUint> {
     let m = cap.sqrt();
     let base = (m << 1u32) + 1u32;

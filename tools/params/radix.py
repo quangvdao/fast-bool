@@ -49,12 +49,15 @@ def verifier_products(groups, widths, exponents):
 
 
 def lean_thresholds(cap: int, depth: int) -> list[int]:
-    """tau_0..tau_L of the Lean norm check: tau_i = 2^(L-i) * (2*isqrt(cap) + 1).
+    """Thresholds tau_0..tau_L for the no-overflow check.
 
-    This is `Params.tau` of ProjectionCertificates/Aerie/Params.lean with the
-    stage count generalized from 5 to L. It satisfies the collapse hypothesis
-    2*(tau_{i+1} - 1) < tau_i of `stage_collapse_le`, and an accepted output
-    (squared norm <= cap) is small at tau_L.
+    tau_i = 2^(L-i) * (2*isqrt(cap) + 1). They satisfy the collapse
+    hypothesis 2*(tau_{i+1} - 1) < tau_i, and an accepted output (squared
+    norm <= cap) is small at tau_L. Each is at least the collapse threshold
+    2^(L-i) * isqrt(cap) + 1 of the Lean proof (`tau` in
+    ProjectionCertificates/FastBool/Params.lean of
+    https://github.com/quangvdao/projection-certificates), so a schedule that
+    passes this check also meets the proof's fan-in condition.
     """
     m = isqrt(cap)
     return [(1 << (depth - i)) * (2 * m + 1) for i in range(depth + 1)]

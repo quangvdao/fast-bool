@@ -6,18 +6,18 @@
 //! a coefficient in `{-1, 0, 1}`. The source index splits as
 //! `a_0 + d_0 (a_1 + d_1 (...))`, so the first core reads the fastest digits.
 //!
-//! # Sampling (byte compatible with the Aerie engine)
+//! # Sampling
 //!
 //! Core `l` has the domain
 //!
 //! ```text
-//! "aerie.booleanity.packed.core.v1" || seed (32 bytes)
+//! "fastbool.projection.core.v1" || seed (32 bytes)
 //!   || u64le(l) || u64le(g) || u64le(c_l) || u64le(c_in) || u64le(d_l)
 //!   || "packed-ternary4-aes128ctr-v1"
 //! ```
 //!
 //! and `key || iv` is the first 32 bytes of SHAKE256 over
-//! `"aerie.booleanity.packed.aes128ctr.v1" || u64le(len(domain)) || domain`.
+//! `"fastbool.projection.aes128ctr.v1" || u64le(len(domain)) || domain`.
 //! The core's bytes are the AES-128-CTR keystream (64-bit little-endian
 //! counter) laid out `[group][output block][input][address]`, one byte per
 //! four outputs. For output `o = 4 * block + j`, the coefficient is
@@ -92,7 +92,7 @@ pub struct Projection {
 /// SHAKE256-derived AES key and IV for one domain.
 fn key_iv(domain: &[u8]) -> ([u8; 16], [u8; 16]) {
     let mut h = sha3::Shake256::default();
-    h.update(b"aerie.booleanity.packed.aes128ctr.v1");
+    h.update(b"fastbool.projection.aes128ctr.v1");
     h.update(&(domain.len() as u64).to_le_bytes());
     h.update(domain);
     let mut material = [0u8; 32];
@@ -121,7 +121,7 @@ fn core_domain(
     c_in: usize,
     radix: usize,
 ) -> Vec<u8> {
-    let mut domain = b"aerie.booleanity.packed.core.v1".to_vec();
+    let mut domain = b"fastbool.projection.core.v1".to_vec();
     domain.extend_from_slice(seed);
     for x in [level, groups, c_out, c_in, radix] {
         domain.extend_from_slice(&(x as u64).to_le_bytes());

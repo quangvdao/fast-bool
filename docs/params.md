@@ -78,8 +78,9 @@ The `search`, `screen` and `report` modules and the binary need the default
   `encode()` appends that hash, so the transcript binds the file.
 - `Parameters::sized::<F>(log_n, &certificate)` sizes a certificate at
   runtime.
-- `Parameters::balanced(log_n)` is the Aerie engine's table. The crate
-  reproduces it exactly for log_n = 20 to 32, and a test checks that.
+- `Parameters::balanced(log_n)` is a precomputed table of the balanced
+  family. The crate reproduces it exactly for log_n = 20 to 32, and a test
+  checks that.
 
 `Parameters::validate::<F>()` rechecks every inequality that involves n, the
 cap or the modulus, including the no-overflow bound.
@@ -140,7 +141,10 @@ It grows like n. The source threshold is Q0 = (C + 1)/rho.
 
 The first four come from the paper's proof (Section 3). The no-overflow check
 is the hypothesis of `ctr_mul_eq_mul_ctr` in the Lean development
-(`MultiStage/Lemmas/NoOverflow.lean`, thresholds from `Aerie/Params.lean`).
+(`MultiStage/Lemmas/NoOverflow.lean` in
+<https://github.com/quangvdao/projection-certificates>). Our thresholds are at
+least those of `FastBool/Params.lean`, so the check implies the fan-in
+condition of the FastBool proof.
 The paper's clipped-energy proof does not need it, so the search reports every
 frontier twice: with the check enforced (`overflow`, the default) and without
 it (`free`). It is the only check that depends on the radices, so the radix

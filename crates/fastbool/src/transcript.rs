@@ -7,22 +7,9 @@
 //! Field challenges use rejection sampling on [`PrimeField::BYTES`]-byte
 //! little-endian words.
 //!
-//! # Differences from the Aerie engine
-//!
-//! The Aerie FastBool engine draws no challenges itself; its experiment
-//! transcript uses the same framing but differs in three ways, so proofs
-//! are not byte-compatible:
-//!
-//! - it starts from the tag `aerie-booleanity-playground-v1`;
-//! - a single challenge hashes a call counter into a copy of the state
-//!   without absorbing a request, then expands a 32-byte seed with a fresh
-//!   SHAKE256 instance;
-//! - its challenge vectors absorb `challenge-vector-request-v1` and read a
-//!   stream tagged `aerie-booleanity-challenge-vector-stream-v1`.
-//!
-//! The projection sampler keeps Aerie's domain strings, so a given seed
-//! yields the same matrix in both implementations, and replaying the same
-//! challenges gives the same outputs, round messages and final values.
+//! The projection is not drawn from this stream: the transcript
+//! yields a 32-byte seed, and [`crate::projection`] expands it with
+//! AES-128 in counter mode.
 use fastbool_field::{ExtensionField, Field, PrimeField};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;

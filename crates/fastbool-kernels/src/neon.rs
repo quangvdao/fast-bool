@@ -1,8 +1,7 @@
-//! AArch64 NEON kernels for the integer hot loops.
+//! AArch64 NEON kernels for the integer hot loops: the first projection
+//! layer and the Hamming distances of the early rounds.
 //!
-//! Ported from the Aerie FastBool engine (`simd_projection.rs` and
-//! `simd_hamming.rs`). Byte-lane popcount accumulators are flushed every 31
-//! vectors, so a lane never exceeds `31 * 8 = 248`.
+//! Byte-lane popcount accumulators are flushed every 31 vectors, so a lane never exceeds `31 * 8 = 248`.
 use crate::planes::TernaryPlanes;
 use fastbool_field::Field;
 use std::arch::aarch64::*;

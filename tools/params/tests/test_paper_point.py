@@ -2,9 +2,8 @@
 
 Reference values come from fast-bool-paper/experiments/results/
 dense160-frontier.json (paper commit 048db09) and paper Section 6
-(evaluation.tex, "Certified parameters"), and from the BALANCED table in
-aerie-fastbool-opt crates/aerie-fastbool/src/engine.rs (branch
-claude/fastbool-opt, commit d98609404). Large integers are compared through
+(evaluation.tex, "Certified parameters"), and from the balanced table in
+crates/fastbool/src/params.rs. Large integers are compared through
 the sha256 of their decimal strings, as recorded in that JSON.
 
 Run from the repository root:

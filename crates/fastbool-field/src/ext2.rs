@@ -92,7 +92,7 @@ impl Field for Ext2 {
         Some(self.conjugate().mul_base(inv))
     }
 
-    /// `c0` then `c1`, each as 8 little-endian bytes (the Aerie layout).
+    /// `c0` then `c1`, each as 8 little-endian bytes.
     fn encode(self, out: &mut Vec<u8>) {
         self.c0.encode(out);
         self.c1.encode(out);

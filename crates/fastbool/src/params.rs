@@ -7,8 +7,8 @@
 //!   its certificate and every sizing inequality exactly, and keeps the file's
 //!   SHA-256 for the transcript ([`Parameters::file_hash`]);
 //! - [`Parameters::sized`] sizes a certificate for `F` and `n` at runtime;
-//! - [`Parameters::balanced`] builds the balanced 160-output family from the
-//!   Aerie engine's table, which `fastbool-params` reproduces exactly for
+//! - [`Parameters::balanced`] builds the balanced 160-output family from a
+//!   precomputed table, which `fastbool-params` reproduces exactly for
 //!   `log_n` in `20..=32`.
 //!
 //! [`Parameters::validate`] rechecks, with exact integers, every inequality
@@ -29,9 +29,9 @@ pub const BALANCED_WIDTHS: [usize; 5] = [43, 43, 43, 43, 40];
 /// Smallest and largest `log_n` with a balanced row.
 pub const BALANCED_LOG_N: std::ops::RangeInclusive<usize> = 8..=32;
 
-/// `(log_n, cap per group, radix exponents)` for `log_n` in `20..=32`,
-/// copied from the Aerie engine (`engine.rs`, `BALANCED`). Smaller sources
-/// reuse the `2^20` cap.
+/// `(log_n, cap per group, radix exponents)` for `log_n` in `20..=32`.
+/// `fastbool-params` regenerates this table exactly, and a test checks that.
+/// Smaller inputs reuse the `2^20` cap.
 const BALANCED: [(usize, u128, [usize; 5]); 13] = [
     (20, 111_789_273_740_375, [10, 3, 3, 2, 2]),
     (21, 223_578_547_480_749, [11, 3, 3, 2, 2]),
@@ -60,7 +60,7 @@ pub struct Certificate {
     pub rho_grid_exponent: u32,
 }
 
-/// The balanced family's certificate (Aerie `parameters/dense160.json`).
+/// The certificate constants of the balanced family.
 pub const BALANCED_CERTIFICATE: Certificate = Certificate {
     moment_order: 20,
     honest_abort_bits: 40,
