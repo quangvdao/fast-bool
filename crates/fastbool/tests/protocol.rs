@@ -246,3 +246,122 @@ fn reduction_claim_matches_the_witness() {
     assert_eq!(claim, checked);
     assert_eq!(witness.evaluate(&claim.point), claim.value);
 }
+
+/// Unpack a bit vector to one byte per bit.
+fn to_bytes(bits: &BitVec) -> Vec<u8> {
+    (0..bits.len()).map(|i| u8::from(bits.bit(i))).collect()
+}
+
+/// Prove from a byte source with the shipped parameters for `2^20`, and
+/// check that the verifier accepts and the claim opens to the source.
+fn json_round_trip<P: Prime>(json: &[u8]) {
+    let params = Parameters::from_json::<P::F>(json).unwrap();
+    assert_eq!(params.log_n, 20);
+    let bits = random_bits(20, 33);
+    let bytes = to_bytes(&bits);
+    let mut timings = fastbool::Timings::default();
+    let (proof, claim) =
+        sumcheck::prove_bytes_timed::<P>(&params, &bytes, b"c", &mut transcript(), &mut timings)
+            .unwrap();
+    for phase in ["pack", "sample", "forward", "sumcheck"] {
+        assert!(timings.phases.iter().any(|(p, _)| *p == phase), "{phase}");
+    }
+    let mut verifier_timings = fastbool::Timings::default();
+    let checked = sumcheck::verify_reduction_timed::<P>(
+        &params,
+        b"c",
+        &proof,
+        &mut transcript(),
+        &mut verifier_timings,
+    )
+    .unwrap();
+    assert_eq!(claim, checked);
+    let witness = Witness::<P::F>::Bits(bits);
+    assert_eq!(witness.evaluate(&claim.point), claim.value);
+
+    let mut bad = proof.clone();
+    bad.rounds[10][1] += P::E::ONE;
+    assert!(sumcheck::verify_reduction::<P>(&params, b"c", &bad, &mut transcript()).is_err());
+}
+
+#[test]
+fn shipped_parameters_round_trip_at_log_n_20() {
+    json_round_trip::<P64>(include_bytes!("../../../params/p64/n20.json"));
+    json_round_trip::<P128>(include_bytes!("../../../params/p128/n20.json"));
+}
+
+#[test]
+fn shipped_parameters_reject_the_wrong_prime() {
+    assert!(Parameters::from_json::<<P128 as Prime>::F>(include_bytes!(
+        "../../../params/p64/n20.json"
+    ))
+    .is_err());
+}
+
+fn baseline_from_bytes<P: Prime>(log_n: usize) {
+    let bits = random_bits(log_n, 41);
+    let bytes = to_bytes(&bits);
+    let mut timings = fastbool::Timings::default();
+    let (from_bytes, claim) =
+        baseline::prove_bytes_timed::<P>(&bytes, b"c", &mut transcript(), &mut timings).unwrap();
+    let witness = Witness::<P::F>::Bits(bits);
+    let (from_bits, _) = baseline::prove_reduction::<P>(&witness, b"c", &mut transcript()).unwrap();
+    let (dense, _) = baseline::prove_dense::<P>(&witness, b"c", &mut transcript()).unwrap();
+    assert_eq!(from_bytes, from_bits);
+    assert_eq!(from_bytes, dense);
+    let checked =
+        baseline::verify_reduction::<P>(log_n, b"c", &from_bytes, &mut transcript()).unwrap();
+    assert_eq!(claim, checked);
+    assert_eq!(witness.evaluate(&claim.point), claim.value);
+}
+
+#[test]
+fn baseline_inputs_give_the_same_proof() {
+    for log_n in [9, 12, 15, 17] {
+        baseline_from_bytes::<P64>(log_n);
+        baseline_from_bytes::<P128>(log_n);
+    }
+}
+
+#[test]
+fn byte_sources_must_be_boolean() {
+    let mut bytes = to_bytes(&random_bits(12, 2));
+    bytes[777] = 2;
+    assert!(BitVec::from_bytes(&bytes).is_err());
+    assert!(baseline::patterns_from_bytes(&bytes).is_err());
+    let params = Parameters::balanced(12).unwrap();
+    let mut timings = fastbool::Timings::default();
+    assert!(sumcheck::prove_bytes_timed::<P64>(
+        &params,
+        &bytes,
+        b"c",
+        &mut transcript(),
+        &mut timings
+    )
+    .is_err());
+}
+
+#[test]
+fn bytes_and_bits_give_the_same_fastbool_proof() {
+    let params = Parameters::balanced(14).unwrap();
+    let bits = random_bits(14, 8);
+    let bytes = to_bytes(&bits);
+    let witness = Witness::Bits(bits);
+    let (expected, _) = sumcheck::prove_reduction::<P128>(
+        &params,
+        &witness,
+        b"c",
+        params.default_startup(),
+        &mut transcript(),
+    )
+    .unwrap();
+    let (got, _) = sumcheck::prove_bytes_timed::<P128>(
+        &params,
+        &bytes,
+        b"c",
+        &mut transcript(),
+        &mut fastbool::Timings::default(),
+    )
+    .unwrap();
+    assert_eq!(expected, got);
+}
