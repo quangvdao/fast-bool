@@ -114,6 +114,49 @@ pub fn gather_patterns(bytes: &[u8]) -> Option<Vec<u8>> {
     (bad & 0xFEFE_FEFE_FEFE_FEFE == 0).then_some(out)
 }
 
+/// [`gather_patterns`] over the top four address bits: bit `u` of
+/// `out[t]` is `bytes[u * n / 16 + t]`, for `u < 16`. `n` must be a
+/// multiple of 128.
+pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
+    let tail = bytes.len() / 16;
+    assert_eq!(tail % 8, 0, "slices must hold whole 8-byte lanes");
+    let mut out = vec![0u16; tail];
+    let mut bad = 0u64;
+    let lane = |slice: usize, t: usize| {
+        let at = slice * tail + t;
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    };
+    for (t, chunk) in out.chunks_exact_mut(8).enumerate() {
+        let t = 8 * t;
+        let (mut lo, mut hi) = (0u64, 0u64);
+        for u in 0..8 {
+            let (x, y) = (lane(u, t), lane(u + 8, t));
+            bad |= x | y;
+            lo |= x << u;
+            hi |= y << u;
+        }
+        for (k, p) in chunk.iter_mut().enumerate() {
+            *p = u16::from((lo >> (8 * k)) as u8) | (u16::from((hi >> (8 * k)) as u8) << 8);
+        }
+    }
+    (bad & 0xFEFE_FEFE_FEFE_FEFE == 0).then_some(out)
+}
+
+/// [`gather_patterns16`] from packed bits. `n / 16` must be a multiple of 64.
+pub fn gather_patterns16_packed(words: &[u64], n: usize) -> Vec<u16> {
+    let tail_words = n / 16 / 64;
+    let mut out = vec![0u16; n / 16];
+    for wi in 0..tail_words {
+        let low: [u64; 8] = std::array::from_fn(|u| words[u * tail_words + wi]);
+        let high: [u64; 8] = std::array::from_fn(|u| words[(u + 8) * tail_words + wi]);
+        let (low, high) = (byte_columns(&low), byte_columns(&high));
+        for (k, p) in out[wi * 64..][..64].iter_mut().enumerate() {
+            *p = u16::from(low[k]) | (u16::from(high[k]) << 8);
+        }
+    }
+    out
+}
+
 /// [`gather_patterns`] from packed bits: bit `u` of `out[t]` is bit
 /// `u * n / 8 + t` of `words`. `n / 8` must be a multiple of 64.
 pub fn gather_patterns_packed(words: &[u64], n: usize) -> Vec<u8> {
@@ -148,9 +191,17 @@ mod tests {
         }
         let words = super::pack_bytes(&bytes).unwrap();
         assert_eq!(super::gather_patterns_packed(&words, n), patterns);
+        let wide = super::gather_patterns16(&bytes).unwrap();
+        for (t, &p) in wide.iter().enumerate() {
+            for u in 0..16 {
+                assert_eq!(((p >> u) & 1) as u8, bytes[u * n / 16 + t]);
+            }
+        }
+        assert_eq!(super::gather_patterns16_packed(&words, n), wide);
         let mut bad = bytes.clone();
         bad[3000] = 2;
         assert!(super::gather_patterns(&bad).is_none());
+        assert!(super::gather_patterns16(&bad).is_none());
     }
 
     use super::*;
