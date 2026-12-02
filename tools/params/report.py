@@ -148,6 +148,13 @@ def relaxation_table(exact) -> list[str]:
     return out
 
 
+def _groupby(rows):
+    by = defaultdict(list)
+    for r in sorted(rows, key=lambda r: (r["log_n"], r["mode"], -r["best_gap_vs_p64_frontier"])):
+        by[(r["log_n"], r["mode"])].append(r)
+    return sorted(by.items())
+
+
 def main():
     res = REPO / "results"
     exact_rows = json.loads((res / "exact-frontiers.json").read_text())
@@ -219,7 +226,22 @@ def main():
     if "paper" in screens:
         sp = screens["paper"]
         only = sp["p128_only"]
-        only_out = only
+        # One entry per topology: the n values where it is p128-only, per mode.
+        grouped = {}
+        for r in only:
+            e = grouped.setdefault((r["groups"], tuple(r["widths"])), {
+                "topology": label(r), "groups": r["groups"], "widths": r["widths"],
+                "p128_only_log_n": {"free": [], "overflow": []}, "p64_fails": [],
+                "max_gap_vs_p64_frontier": 0.0, "on_p128_frontier_at": []})
+            e["p128_only_log_n"][r["mode"]].append(r["log_n"])
+            e["p64_fails"] = sorted(set(e["p64_fails"]) | set(r["p64_fails"]))
+            e["max_gap_vs_p64_frontier"] = max(e["max_gap_vs_p64_frontier"],
+                                               r["best_gap_vs_p64_frontier"])
+            if r["on_p128_frontier_exps"]:
+                e["on_p128_frontier_at"].append(
+                    {"log_n": r["log_n"], "mode": r["mode"],
+                     "radix_exponents": r["on_p128_frontier_exps"]})
+        only_out = sorted(grouped.values(), key=lambda e: (e["groups"], e["widths"]))
         lines += ["## 4. Shapes feasible under p128 but not p64 (float screen, paper route)", "",
                   f"The screen kept {sp['topologies_screened']} topologies. The table counts "
                   "(topology, n) pairs that pass every check under p128 and fail under p64. "
@@ -240,9 +262,12 @@ def main():
                          + ", ".join(f"{k} {v}" for k, v in why.most_common())
                          + f" | {on} | {len(esc)} | {mg:.4f} |")
         lines += [""]
-        esc = [r for r in only if r["best_gap_vs_p64_frontier"] > 1]
+        esc = [r for r in only if r["best_gap_vs_p64_frontier"] > 1 and r["log_n"] in SHOW_N]
+        esc = [r for (n, m), grp in _groupby(esc) for r in grp[:15]]
         if esc:
-            lines += ["p128-only shapes that escape the p64 frontier (float):", "",
+            lines += ["The 15 p128-only shapes per (n, mode) that sit farthest outside the p64 "
+                      "frontier (float). results/p128-only.json lists every p128-only "
+                      "topology.", "",
                       "| n | mode | topology | best geometry | R1 | V | S | W | gap | p64 fails |",
                       "|--:|---|---|---|--:|--:|--:|--:|--:|---|"]
             for r in sorted(esc, key=lambda r: (r["log_n"], r["mode"], -r["best_gap_vs_p64_frontier"])):
