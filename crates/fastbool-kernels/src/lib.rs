@@ -19,7 +19,7 @@ pub use dispatch::{backend, force_backend, Backend};
 #[cfg(test)]
 mod tests {
     use super::reference::*;
-    use fastbool_field::{Ext2, Field, Fp64};
+    use fastbool_field::{Ext2, Field, Fp128, Fp64};
 
     fn words(n: usize, seed: u64) -> Vec<u64> {
         let mut s = seed;
@@ -170,14 +170,38 @@ mod tests {
             });
         }
         // Materialize, including fewer than eight weights.
-        for (log_n, count) in [(10, 2), (12, 8), (14, 128)] {
+        for (log_n, count) in [(10, 2), (12, 8), (13, 4), (14, 128), (15, 32), (17, 256)] {
             let n = 1usize << log_n;
-            let w = words(n, 5);
-            let weights: Vec<Ext2> = (0..count as u64).map(ext).collect();
-            let expected = materialize(&w, n, &weights);
-            each_backend(|b| {
-                assert_eq!(dispatch::materialize(&w, n, &weights), expected, "{}", b.name());
-            });
+            for sparse in [false, true] {
+                let mut w = words(n, 5);
+                if sparse {
+                    // Zero whole blocks so some groups of rows are all zero.
+                    let tail_words = n / count / 64;
+                    for (i, x) in w.iter_mut().enumerate() {
+                        if (i / tail_words) % 3 != 0 || i % 5 == 0 {
+                            *x = 0;
+                        }
+                    }
+                }
+                // Weights near the modulus stress the limb sums.
+                let weights: Vec<Ext2> = (0..count as u64).map(|i| -ext(i + 1)).collect();
+                let expected = materialize(&w, n, &weights);
+                each_backend(|b| {
+                    assert_eq!(dispatch::materialize(&w, n, &weights), expected, "{}", b.name());
+                });
+                let weights: Vec<Fp128> = (0..count as u64)
+                    .map(|i| -Fp128::from_u64(i * 0x1234_5678_9abc + 1))
+                    .collect();
+                let expected = materialize(&w, n, &weights);
+                each_backend(|b| {
+                    assert_eq!(dispatch::materialize(&w, n, &weights), expected, "{}", b.name());
+                });
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        for seed in 0..50u64 {
+            let rows: [u64; 8] = std::array::from_fn(|i| words(64 * 8, seed)[i]);
+            assert_eq!(crate::neon::byte_columns(&rows), crate::bits::byte_columns(&rows));
         }
         // Dense integer layers, in the i32 range and beyond it.
         for scale in [1i64, 1 << 40] {

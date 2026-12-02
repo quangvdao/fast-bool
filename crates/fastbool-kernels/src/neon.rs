@@ -4,6 +4,7 @@
 //! `simd_hamming.rs`). Byte-lane popcount accumulators are flushed every 31
 //! vectors, so a lane never exceeds `31 * 8 = 248`.
 use crate::planes::TernaryPlanes;
+use fastbool_field::Field;
 use std::arch::aarch64::*;
 
 /// Whether the SHA3 extension (for `BCAX`) is present.
@@ -222,4 +223,148 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
         }
     }
     gram
+}
+
+/// Transpose two independent 8-by-8 bit matrices held in 64-bit lanes.
+#[inline(always)]
+fn bit_transpose(mut x: uint64x2_t) -> uint64x2_t {
+    // SAFETY: NEON is part of the AArch64 baseline; no memory access.
+    unsafe {
+        let t = vandq_u64(
+            veorq_u64(x, vshrq_n_u64::<7>(x)),
+            vdupq_n_u64(0x00aa_00aa_00aa_00aa),
+        );
+        x = veorq_u64(x, veorq_u64(t, vshlq_n_u64::<7>(t)));
+        let t = vandq_u64(
+            veorq_u64(x, vshrq_n_u64::<14>(x)),
+            vdupq_n_u64(0x0000_cccc_0000_cccc),
+        );
+        x = veorq_u64(x, veorq_u64(t, vshlq_n_u64::<14>(t)));
+        let t = vandq_u64(
+            veorq_u64(x, vshrq_n_u64::<28>(x)),
+            vdupq_n_u64(0x0000_0000_f0f0_f0f0),
+        );
+        veorq_u64(x, veorq_u64(t, vshlq_n_u64::<28>(t)))
+    }
+}
+
+/// [`crate::bits::byte_columns`] with NEON: interleave the rows' bytes,
+/// then transpose each byte column's 8-by-8 bit matrix.
+#[inline]
+pub fn byte_columns(rows: &[u64; 8]) -> [u8; 64] {
+    // SAFETY: NEON is part of the AArch64 baseline; the only memory access
+    // stores 64 bytes into `out`.
+    unsafe {
+        let r: [uint8x8_t; 8] = std::array::from_fn(|i| vreinterpret_u8_u64(vdup_n_u64(rows[i])));
+        let mut a = [vdup_n_u8(0); 8];
+        for p in 0..4 {
+            let z = vtrn_u8(r[2 * p], r[2 * p + 1]);
+            a[2 * p] = z.0;
+            a[2 * p + 1] = z.1;
+        }
+        let mut b = [vdup_n_u16(0); 8];
+        for base in [0, 4] {
+            for j in 0..2 {
+                let z = vtrn_u16(
+                    vreinterpret_u16_u8(a[base + j]),
+                    vreinterpret_u16_u8(a[base + j + 2]),
+                );
+                b[base + j] = z.0;
+                b[base + j + 2] = z.1;
+            }
+        }
+        let mut cols = [vdup_n_u64(0); 8];
+        for j in 0..4 {
+            let z = vtrn_u32(vreinterpret_u32_u16(b[j]), vreinterpret_u32_u16(b[j + 4]));
+            cols[j] = vreinterpret_u64_u32(z.0);
+            cols[j + 4] = vreinterpret_u64_u32(z.1);
+        }
+        let mut out = [0u8; 64];
+        for j in 0..4 {
+            let masks = bit_transpose(vcombine_u64(cols[2 * j], cols[2 * j + 1]));
+            vst1q_u8(out.as_mut_ptr().add(16 * j), vreinterpretq_u8_u64(masks));
+        }
+        out
+    }
+}
+
+/// See [`crate::reference::materialize`]; needs `n / weights.len()` to be a
+/// multiple of 64.
+///
+/// Like [`crate::field::materialize`] it sums one subset-table entry per
+/// group of eight weights, but stores each table entry as four 32-bit
+/// limbs and adds them with widening vector adds into 64-bit lanes, then
+/// rebuilds each output once with [`Field::from_limb_sums`]. A tile first
+/// transposes 64 words of every group's rows, then sums group by group.
+pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
+    const TILE_WORDS: usize = 64;
+    let count = weights.len();
+    assert!(count > 0 && n % count == 0);
+    let tail = n / count;
+    assert!(tail % 64 == 0, "materialize needs whole-word blocks");
+    assert!(words.len() * 64 >= n);
+    let tail_words = tail / 64;
+    let groups = count.div_ceil(8);
+    let tables: Vec<[[u32; 4]; 256]> = weights
+        .chunks(8)
+        .map(|w| {
+            let mut sums = [E::ZERO; 256];
+            for m in 1..(1usize << w.len()) {
+                sums[m] = sums[m & (m - 1)] + w[m.trailing_zeros() as usize];
+            }
+            sums.map(E::to_limbs)
+        })
+        .collect();
+    let mut xs = Vec::with_capacity(tail);
+    let mut masks = vec![[0u8; 64]; groups * TILE_WORDS];
+    let mut nonzero = vec![false; groups * TILE_WORDS];
+    let mut live = Vec::with_capacity(groups);
+    for first in (0..tail_words).step_by(TILE_WORDS) {
+        let tile_words = TILE_WORDS.min(tail_words - first);
+        for g in 0..groups {
+            let row_count = (count - 8 * g).min(8);
+            for lw in 0..tile_words {
+                let mut rows = [0u64; 8];
+                for (k, row) in rows.iter_mut().enumerate().take(row_count) {
+                    *row = words[(8 * g + k) * tail_words + first + lw];
+                }
+                let any = rows != [0; 8];
+                nonzero[g * TILE_WORDS + lw] = any;
+                if any {
+                    masks[g * TILE_WORDS + lw] = byte_columns(&rows);
+                }
+            }
+        }
+        for lw in 0..tile_words {
+            live.clear();
+            live.extend((0..groups).filter(|&g| nonzero[g * TILE_WORDS + lw]));
+            for byte in 0..8 {
+                // SAFETY: NEON is part of the AArch64 baseline. Every table
+                // index is a byte, so `4 * index + 4 <= 1024` limbs stay
+                // inside the group's table.
+                unsafe {
+                    let mut lo = [vdupq_n_u64(0); 8];
+                    let mut hi = [vdupq_n_u64(0); 8];
+                    for &g in &live {
+                        let table = tables[g].as_ptr().cast::<u32>();
+                        let m = &masks[g * TILE_WORDS + lw][8 * byte..8 * byte + 8];
+                        for j in 0..8 {
+                            let x = vld1q_u32(table.add(4 * usize::from(m[j])));
+                            lo[j] = vaddw_u32(lo[j], vget_low_u32(x));
+                            hi[j] = vaddw_high_u32(hi[j], x);
+                        }
+                    }
+                    for j in 0..8 {
+                        xs.push(E::from_limb_sums([
+                            vgetq_lane_u64::<0>(lo[j]),
+                            vgetq_lane_u64::<1>(lo[j]),
+                            vgetq_lane_u64::<0>(hi[j]),
+                            vgetq_lane_u64::<1>(hi[j]),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+    xs
 }

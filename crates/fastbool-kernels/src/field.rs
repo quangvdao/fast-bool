@@ -82,7 +82,7 @@ pub fn fold<E: Field>(xs: &mut Vec<E>, r: E) {
     let half = xs.len() / 2;
     let (lo, hi) = xs.split_at_mut(half);
     for (x, &y) in lo.iter_mut().zip(hi.iter()) {
-        *x += r * (y - *x);
+        *x = E::fold_pair(*x, y, r);
     }
     xs.truncate(half);
 }
@@ -105,8 +105,8 @@ pub fn fold_defect<E: Field>(xs: &mut Vec<E>, r: E) -> (E, E) {
     let mut linear = E::Wide::default();
     let mut deltas = E::Acc::default();
     for i in 0..quarter {
-        let left = a[i] + r * (c[i] - a[i]);
-        let right = b[i] + r * (d[i] - b[i]);
+        let left = E::fold_pair(a[i], c[i], r);
+        let right = E::fold_pair(b[i], d[i], r);
         a[i] = left;
         b[i] = right;
         E::acc_square(&mut squares, left);

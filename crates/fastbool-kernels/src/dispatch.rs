@@ -214,6 +214,10 @@ pub fn hamming_round<F: PrimeField, E: ExtensionField<F>>(table: &[u64], weights
 pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     match backend() {
         Backend::Reference => reference::materialize(words, n, weights),
+        #[cfg(target_arch = "aarch64")]
+        Backend::Neon | Backend::Sme2 if (n / weights.len()) % 64 == 0 => {
+            crate::neon::materialize(words, n, weights)
+        }
         _ if (n / weights.len()) % 64 == 0 => field::materialize(words, n, weights),
         _ => reference::materialize(words, n, weights),
     }
