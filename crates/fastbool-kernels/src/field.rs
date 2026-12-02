@@ -120,6 +120,42 @@ pub fn fold_defect<E: Field>(xs: &mut Vec<E>, r: E) -> (E, E) {
     )
 }
 
+/// `(q0, q1, q2)` of `q(z) = sum_i eq(i) x_i(z) (x_i(z) - 1)` in the top
+/// variable, with `x_i(z) = x_lo + z (x_hi - x_lo)` and the weights split
+/// as `eq(i) = high[i / low.len()] * low[i % low.len()]`.
+///
+/// `q1` costs a third product per pair. Callers that can recover it from
+/// the running claim pass `linear = false` and get `q1 = 0`.
+pub fn eq_weighted_defect<E: Field>(xs: &[E], high: &[E], low: &[E], linear: bool) -> [E; 3] {
+    let half = xs.len() / 2;
+    assert_eq!(high.len() * low.len(), half);
+    let (lo, hi) = xs.split_at(half);
+    let mut q = [E::ZERO; 3];
+    for ((xs_lo, xs_hi), &outer) in lo
+        .chunks_exact(low.len())
+        .zip(hi.chunks_exact(low.len()))
+        .zip(high)
+    {
+        let mut a0 = E::Acc::default();
+        let mut a1 = E::Acc::default();
+        let mut a2 = E::Acc::default();
+        for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
+            let d = y - x;
+            E::acc_product(&mut a0, w, x.square() - x);
+            E::acc_product(&mut a2, w, d.square());
+            if linear {
+                E::acc_product(&mut a1, w, d * (x + x - E::ONE));
+            }
+        }
+        q[0] += outer * E::acc_value(a0);
+        q[2] += outer * E::acc_value(a2);
+        if linear {
+            q[1] += outer * E::acc_value(a1);
+        }
+    }
+    q
+}
+
 /// `(c0, c2)` of `sum_a x_a (x_a - 1 + c_a)` in the top variable, for the
 /// rounds inside the first core where `c` is the per-address weight.
 pub fn weighted_defect_coefficients<E: Field>(xs: &[E], c: &[E]) -> (E, E) {

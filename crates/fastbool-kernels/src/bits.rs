@@ -88,8 +88,71 @@ pub fn byte_columns(rows: &[u64; 8]) -> [u8; 64] {
     out
 }
 
+/// Gather 8-bit patterns from a byte-per-bit source of length `n`, split
+/// into 8 slices of `n / 8`: bit `u` of `out[t]` is `bytes[u * n / 8 + t]`.
+/// Returns `None` if a byte is not 0 or 1. `n` must be a multiple of 64.
+pub fn gather_patterns(bytes: &[u8]) -> Option<Vec<u8>> {
+    let tail = bytes.len() / 8;
+    assert_eq!(tail % 8, 0, "slices must hold whole 8-byte lanes");
+    let mut out = vec![0u8; tail];
+    let mut bad = 0u64;
+    let lane = |slice: usize, t: usize| {
+        let at = slice * tail + t;
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    };
+    for (t, chunk) in out.chunks_exact_mut(8).enumerate() {
+        let t = 8 * t;
+        let mut acc = 0u64;
+        for u in 0..8 {
+            let x = lane(u, t);
+            bad |= x;
+            // Bytes are 0 or 1, so shifts by at most 7 stay inside each byte.
+            acc |= x << u;
+        }
+        chunk.copy_from_slice(&acc.to_le_bytes());
+    }
+    (bad & 0xFEFE_FEFE_FEFE_FEFE == 0).then_some(out)
+}
+
+/// [`gather_patterns`] from packed bits: bit `u` of `out[t]` is bit
+/// `u * n / 8 + t` of `words`. `n / 8` must be a multiple of 64.
+pub fn gather_patterns_packed(words: &[u64], n: usize) -> Vec<u8> {
+    let tail_words = n / 8 / 64;
+    let mut out = vec![0u8; n / 8];
+    for wi in 0..tail_words {
+        let rows: [u64; 8] = std::array::from_fn(|u| words[u * tail_words + wi]);
+        out[wi * 64..][..64].copy_from_slice(&byte_columns(&rows));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn patterns_from_bytes_and_words_agree() {
+        let n = 4096;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let bytes: Vec<u8> = (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 1) as u8
+            })
+            .collect();
+        let patterns = super::gather_patterns(&bytes).unwrap();
+        for (t, &p) in patterns.iter().enumerate() {
+            for u in 0..8 {
+                assert_eq!((p >> u) & 1, bytes[u * n / 8 + t]);
+            }
+        }
+        let words = super::pack_bytes(&bytes).unwrap();
+        assert_eq!(super::gather_patterns_packed(&words, n), patterns);
+        let mut bad = bytes.clone();
+        bad[3000] = 2;
+        assert!(super::gather_patterns(&bad).is_none());
+    }
+
     use super::*;
 
     fn bytes(len: usize, seed: u64) -> Vec<u8> {

@@ -227,6 +227,19 @@ mod tests {
             w2 += dx * (dx + dc);
         }
         assert_eq!(weighted_defect_coefficients(&xs, &c), (w0, w2));
+        // Eq-weighted defect over a split weight table.
+        let high: Vec<Ext2> = (200..204).map(ext).collect();
+        let low: Vec<Ext2> = (300..308).map(ext).collect();
+        let mut q = [Ext2::ZERO; 3];
+        for i in 0..half {
+            let w = high[i / 8] * low[i % 8];
+            let (x, d) = (xs[i], xs[i + half] - xs[i]);
+            q[0] += w * x * (x - Ext2::ONE);
+            q[1] += w * d * (x + x - Ext2::ONE);
+            q[2] += w * d * d;
+        }
+        assert_eq!(eq_weighted_defect(&xs, &high, &low, true), q);
+        assert_eq!(eq_weighted_defect(&xs, &high, &low, false), [q[0], Ext2::ZERO, q[2]]);
         // Contraction through selector bytes against i8 coefficients.
         let (groups, c_out, c_in, radix) = (3usize, 7usize, 2usize, 600usize);
         let sel = selector_bytes(groups * c_out.div_ceil(4) * c_in * radix, 8);
