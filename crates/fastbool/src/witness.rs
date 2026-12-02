@@ -33,6 +33,17 @@ impl BitVec {
         Self::from_words(words, bits.len())
     }
 
+    /// Pack bits given one per byte (each 0 or 1), with the fast kernel.
+    /// `bytes.len()` must be a multiple of 64.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() % 64 != 0 {
+            return Err(Error::Input("bit length must be a multiple of 64".into()));
+        }
+        let words = fastbool_kernels::dispatch::pack_bytes(bytes)
+            .ok_or_else(|| Error::Input("an entry is not a bit".into()))?;
+        Self::from_words(words, bytes.len())
+    }
+
     /// The packed words.
     pub fn words(&self) -> &[u64] {
         &self.words

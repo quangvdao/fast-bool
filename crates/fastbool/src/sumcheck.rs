@@ -27,33 +27,37 @@
 //! The defect uses Hamming-distance tables for the first `startup` rounds
 //! (see [`fastbool_kernels::reference::hamming_round`]); after them the
 //! source is folded once into a dense table of `n / 2^startup` field values.
-use crate::forward::{check_norms, forward, output_claim, Forward};
+use crate::forward::{check_norms, forward, output_claim, Forward, Prefixes};
 use crate::params::Parameters;
 use crate::projection::Projection;
+use crate::timing::Timings;
 use crate::transcript::Transcript;
 use crate::witness::{BitVec, Witness};
 use crate::Error;
 use fastbool_field::{ExtensionField, Field, Prime};
-use fastbool_kernels::dispatch;
+use fastbool_kernels::{dispatch, field};
 
 /// Equality weights of `point`, most significant coordinate first:
 /// `out[i] = prod_j (r_j if bit j of i else 1 - r_j)`, bit 0 the top bit.
 pub fn eq_table<E: Field>(point: &[E]) -> Vec<E> {
-    let mut out = vec![E::ONE];
+    let mut out = Vec::with_capacity(1 << point.len());
+    out.push(E::ONE);
     for &r in point {
-        out = out.iter().flat_map(|&v| [v - v * r, v * r]).collect();
+        let len = out.len();
+        out.resize(2 * len, E::ZERO);
+        for i in (0..len).rev() {
+            let v = out[i];
+            let hi = v * r;
+            out[2 * i + 1] = hi;
+            out[2 * i] = v - hi;
+        }
     }
     out
 }
 
 /// Bind the top variable of a table: `t[i] = t[i] + r (t[i + half] - t[i])`.
 pub fn fold_top<E: Field>(table: &mut Vec<E>, r: E) {
-    let half = table.len() / 2;
-    for i in 0..half {
-        let (lo, hi) = (table[i], table[i + half]);
-        table[i] = lo + r * (hi - lo);
-    }
-    table.truncate(half);
+    field::fold(table, r);
 }
 
 /// Bind the top variable inside each of the `table.len() / radix` rows.
@@ -101,6 +105,9 @@ pub struct Prover<'a, P: Prime> {
     c: Vec<P::E>,
     h: Vec<P::E>,
     point: Vec<P::E>,
+    /// The defect coefficients of the current dense table, when the last
+    /// fold computed them on the way.
+    cached: Option<(P::E, P::E)>,
     done: bool,
 }
 
@@ -118,7 +125,7 @@ impl<'a, P: Prime> Prover<'a, P> {
         let n = projection.n();
         let first = &projection.cores[0];
         let above = (n / first.radix).trailing_zeros() as usize;
-        if witness.len() != n || forward.prefixes.len() != projection.cores.len() {
+        if witness.len() != n || forward.len() != projection.cores.len() {
             return Err(Error::Input(
                 "witness or forward pass does not match the projection".into(),
             ));
@@ -156,6 +163,7 @@ impl<'a, P: Prime> Prover<'a, P> {
             c: Vec::new(),
             h: Vec::new(),
             point: Vec::new(),
+            cached: None,
             done: false,
         };
         prover.enter(top, lambda);
@@ -170,21 +178,15 @@ impl<'a, P: Prime> Prover<'a, P> {
         self.level = level;
         self.radix = core.radix;
         self.channels = core.groups * core.c_in;
-        let c = core.contract(boundary);
         if level == 0 {
             // One weight per address: sum the groups.
-            let mut combined = vec![P::E::ZERO; core.radix];
-            for group in c.chunks(core.radix) {
-                for (x, &v) in combined.iter_mut().zip(group) {
-                    *x += v;
-                }
-            }
-            self.c = combined;
+            self.c = core.contract(boundary, true);
             self.h = Vec::new();
         } else {
-            self.c = c;
+            self.c = core.contract(boundary, false);
             self.h = prefix_at_point::<P>(
-                &self.forward.prefixes[level - 1],
+                &self.forward.prefixes,
+                level - 1,
                 self.channels,
                 self.radix,
                 &self.point,
@@ -214,34 +216,28 @@ impl<'a, P: Prime> Prover<'a, P> {
         if self.done {
             return Err(Error::Input("all rounds are bound".into()));
         }
-        let half = self.radix / 2;
-        let one = P::E::ONE;
         if self.level == 0 {
             let Source::Dense(xs) = &self.source else {
                 return Err(Error::Input(
                     "startup did not finish before the first core".into(),
                 ));
             };
-            let c = &self.c;
-            let (mut c0, mut c2) = (P::E::ZERO, P::E::ZERO);
-            for a in 0..half {
-                let x = xs[a];
-                let dx = xs[a + half] - x;
-                let dc = c[a + half] - c[a];
-                c0 += x * (x - one + c[a]);
-                c2 += dx * (dx + dc);
-            }
-            return Ok((c0, c2));
+            return Ok(field::weighted_defect_coefficients(xs, &self.c));
         }
         let (mut c0, mut c2) = self.defect_coefficients();
+        let half = self.radix / 2;
         let (h, c, radix) = (&self.h, &self.c, self.radix);
+        let mut a0 = <P::E as Field>::Acc::default();
+        let mut a2 = <P::E as Field>::Acc::default();
         for ch in 0..self.channels {
             for a in 0..half {
                 let i = ch * radix + a;
-                c0 += h[i] * c[i];
-                c2 += (h[i + half] - h[i]) * (c[i + half] - c[i]);
+                P::E::acc_product(&mut a0, h[i], c[i]);
+                P::E::acc_product(&mut a2, h[i + half] - h[i], c[i + half] - c[i]);
             }
         }
+        c0 += P::E::acc_value(a0);
+        c2 += P::E::acc_value(a2);
         Ok((c0, c2))
     }
 
@@ -251,16 +247,9 @@ impl<'a, P: Prime> Prover<'a, P> {
             Source::Startup { tables, point, .. } => {
                 dispatch::hamming_round::<P::F, P::E>(&tables[point.len()], &eq_table(point))
             }
-            Source::Dense(xs) => {
-                let half = xs.len() / 2;
-                let (mut c0, mut c2) = (P::E::ZERO, P::E::ZERO);
-                for i in 0..half {
-                    let x = xs[i];
-                    c0 += x * (x - P::E::ONE);
-                    c2 += (xs[i + half] - x).square();
-                }
-                (c0, c2)
-            }
+            Source::Dense(xs) => self
+                .cached
+                .unwrap_or_else(|| field::defect_coefficients(xs)),
         }
     }
 
@@ -269,8 +258,25 @@ impl<'a, P: Prime> Prover<'a, P> {
         if self.done {
             return Err(Error::Input("all rounds are bound".into()));
         }
+        if self.level > 0 {
+            fold_rows(&mut self.h, self.radix, r);
+        }
+        fold_rows(&mut self.c, self.radix, r);
+        self.point.push(r);
+        self.radix /= 2;
+        self.skip_empty_levels();
+        // The next round needs the plain defect coefficients only above the
+        // first core; compute them while folding when it does.
+        let want_defect = !self.done && self.level > 0;
+        self.cached = None;
         match &mut self.source {
-            Source::Dense(xs) => fold_top(xs, r),
+            Source::Dense(xs) => {
+                if want_defect {
+                    self.cached = Some(field::fold_defect(xs, r));
+                } else {
+                    field::fold(xs, r);
+                }
+            }
             Source::Startup { bits, point, .. } => {
                 point.push(r);
                 if point.len() == self.startup {
@@ -280,13 +286,6 @@ impl<'a, P: Prime> Prover<'a, P> {
                 }
             }
         }
-        if self.level > 0 {
-            fold_rows(&mut self.h, self.radix, r);
-        }
-        fold_rows(&mut self.c, self.radix, r);
-        self.point.push(r);
-        self.radix /= 2;
-        self.skip_empty_levels();
         Ok(())
     }
 
@@ -299,28 +298,37 @@ impl<'a, P: Prime> Prover<'a, P> {
     }
 }
 
-/// Contract prefix `l - 1` (laid out `[channel][tail][a]`) with the equality
-/// weights of the bound bits, which index `tail`:
+/// Contract prefix `layer` (laid out `[channel][tail][a]`) with the
+/// equality weights of the bound bits, which index `tail`:
 /// `h[ch][a] = sum_t eq(point, t) prefix[ch][t][a]`.
 fn prefix_at_point<P: Prime>(
-    prefix: &[P::F],
+    prefixes: &Prefixes<P::F>,
+    layer: usize,
     channels: usize,
     radix: usize,
     point: &[P::E],
 ) -> Vec<P::E> {
     let weights = eq_table(point);
-    let tail = weights.len();
-    assert_eq!(prefix.len(), channels * tail * radix);
-    let mut h = vec![P::E::ZERO; channels * radix];
-    for ch in 0..channels {
-        for (t, &w) in weights.iter().enumerate() {
-            let row = &prefix[(ch * tail + t) * radix..][..radix];
-            for (x, &p) in h[ch * radix..][..radix].iter_mut().zip(row) {
-                *x += w.mul_base(p);
+    match prefixes {
+        Prefixes::Ints(layers) => {
+            field::prefix_contract::<P::F, P::E>(&layers[layer], channels, radix, &weights)
+        }
+        Prefixes::Field(layers) => {
+            let prefix = &layers[layer];
+            let tail = weights.len();
+            assert_eq!(prefix.len(), channels * tail * radix);
+            let mut h = vec![P::E::ZERO; channels * radix];
+            for ch in 0..channels {
+                for (t, &w) in weights.iter().enumerate() {
+                    let row = &prefix[(ch * tail + t) * radix..][..radix];
+                    for (x, &p) in h[ch * radix..][..radix].iter_mut().zip(row) {
+                        *x += w.mul_base(p);
+                    }
+                }
             }
+            h
         }
     }
-    h
 }
 
 /// The verifier's obligation after the reduction: open the committed `s`
@@ -372,39 +380,66 @@ pub fn prove_reduction<P: Prime>(
     startup: usize,
     transcript: &mut Transcript,
 ) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
-    parameters.validate::<P::F>()?;
-    let seed = begin(parameters, commitment, transcript);
-    let projection = Projection::sample(parameters, seed)?;
-    let forward = forward(&projection, witness)?;
-    // An honest prover aborts, rather than sends, outputs over the cap.
-    check_norms(parameters, forward.outputs())?;
-    let outputs = forward.outputs().to_vec();
-    transcript.absorb_fields(b"outputs", &outputs);
-    let lambda = transcript.challenge_vector::<P::F, P::E>(b"output-weights", outputs.len());
+    prove_reduction_timed(
+        parameters,
+        witness,
+        commitment,
+        startup,
+        transcript,
+        &mut Timings::default(),
+    )
+}
 
-    let mut prover = Prover::<P>::new(witness, &projection, &forward, &lambda, startup)?;
-    let mut claim = output_claim(&outputs, &lambda);
-    let mut rounds = Vec::with_capacity(parameters.log_n);
-    for _ in 0..parameters.log_n {
-        let (c0, c2) = prover.coefficients()?;
-        transcript.absorb_fields(b"round", &[c0, c2]);
-        let r = transcript.challenge::<P::F, P::E>(b"round-challenge");
-        claim = eval_quadratic(c0, claim - c0 - c0 - c2, c2, r);
-        prover.bind(r)?;
-        rounds.push([c0, c2]);
-    }
-    let terminal = prover.terminal().expect("every round is bound");
-    transcript.absorb_fields(b"terminal", &[terminal]);
-    let proof = ReductionProof {
-        outputs,
-        rounds,
-        terminal,
-    };
-    let claim = OpeningClaim {
-        point: prover.point.clone(),
-        value: terminal,
-    };
-    Ok((proof, claim))
+/// [`prove_reduction`], recording the phases `sample` (seed and matrix),
+/// `forward` (projection and norm check) and `sumcheck` (output weights,
+/// rounds and terminal) in `timings`.
+pub fn prove_reduction_timed<P: Prime>(
+    parameters: &Parameters,
+    witness: &Witness<P::F>,
+    commitment: &[u8],
+    startup: usize,
+    transcript: &mut Transcript,
+    timings: &mut Timings,
+) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
+    parameters.validate::<P::F>()?;
+    let projection = timings.time("sample", || {
+        let seed = begin(parameters, commitment, transcript);
+        Projection::sample(parameters, seed)
+    })?;
+    let forward = timings.time("forward", || -> Result<_, Error> {
+        let forward = forward(&projection, witness)?;
+        // An honest prover aborts, rather than sends, outputs over the cap.
+        check_norms(parameters, forward.outputs())?;
+        Ok(forward)
+    })?;
+    timings.time("sumcheck", || {
+        let outputs = forward.outputs().to_vec();
+        transcript.absorb_fields(b"outputs", &outputs);
+        let lambda = transcript.challenge_vector::<P::F, P::E>(b"output-weights", outputs.len());
+        let mut prover = Prover::<P>::new(witness, &projection, &forward, &lambda, startup)?;
+        let mut claim = output_claim(&outputs, &lambda);
+        let mut rounds = Vec::with_capacity(parameters.log_n);
+        for _ in 0..parameters.log_n {
+            let (c0, c2) = prover.coefficients()?;
+            transcript.absorb_fields(b"round", &[c0, c2]);
+            let r = transcript.challenge::<P::F, P::E>(b"round-challenge");
+            claim = eval_quadratic(c0, claim - c0 - c0 - c2, c2, r);
+            prover.bind(r)?;
+            rounds.push([c0, c2]);
+        }
+        let terminal = prover.terminal().expect("every round is bound");
+        transcript.absorb_fields(b"terminal", &[terminal]);
+        let proof = ReductionProof {
+            outputs,
+            rounds,
+            terminal,
+        };
+        let claim = OpeningClaim {
+            point: prover.point.clone(),
+            value: terminal,
+        };
+        Ok((proof, claim))
+    })
 }
 
 /// Verify the FastBool reduction. On success, returns the opening claim
@@ -415,34 +450,72 @@ pub fn verify_reduction<P: Prime>(
     proof: &ReductionProof<P>,
     transcript: &mut Transcript,
 ) -> Result<OpeningClaim<P::E>, Error> {
-    parameters.validate::<P::F>()?;
-    if proof.rounds.len() != parameters.log_n {
-        return Err(Error::ProofShape(format!(
-            "{} rounds, expected {}",
-            proof.rounds.len(),
-            parameters.log_n
-        )));
-    }
-    let seed = begin(parameters, commitment, transcript);
-    check_norms(parameters, &proof.outputs)?;
-    transcript.absorb_fields(b"outputs", &proof.outputs);
-    let lambda = transcript.challenge_vector::<P::F, P::E>(b"output-weights", proof.outputs.len());
+    verify_reduction_timed(parameters, commitment, proof, transcript, &mut Timings::default())
+}
 
-    let mut claim = output_claim(&proof.outputs, &lambda);
-    let mut point = Vec::with_capacity(parameters.log_n);
-    for &[c0, c2] in &proof.rounds {
-        transcript.absorb_fields(b"round", &[c0, c2]);
-        let r = transcript.challenge::<P::F, P::E>(b"round-challenge");
-        claim = eval_quadratic(c0, claim - c0 - c0 - c2, c2, r);
-        point.push(r);
-    }
-    transcript.absorb_fields(b"terminal", &[proof.terminal]);
-    let w = Projection::weight_from_seed::<P::F, P::E>(parameters, seed, &point, &lambda)?;
-    let v = proof.terminal;
-    if claim != v * (v - P::E::ONE + w) {
-        return Err(Error::TerminalMismatch);
-    }
-    Ok(OpeningClaim { point, value: v })
+/// [`verify_reduction`], recording `sample` (expanding the matrix from the
+/// seed) and `rest` (everything else) in `timings`.
+pub fn verify_reduction_timed<P: Prime>(
+    parameters: &Parameters,
+    commitment: &[u8],
+    proof: &ReductionProof<P>,
+    transcript: &mut Transcript,
+    timings: &mut Timings,
+) -> Result<OpeningClaim<P::E>, Error> {
+    let seed = timings.time("rest", || -> Result<_, Error> {
+        parameters.validate::<P::F>()?;
+        if proof.rounds.len() != parameters.log_n {
+            return Err(Error::ProofShape(format!(
+                "{} rounds, expected {}",
+                proof.rounds.len(),
+                parameters.log_n
+            )));
+        }
+        Ok(begin(parameters, commitment, transcript))
+    })?;
+    let projection = timings.time("sample", || Projection::sample(parameters, seed))?;
+    timings.time("rest", || {
+        check_norms(parameters, &proof.outputs)?;
+        transcript.absorb_fields(b"outputs", &proof.outputs);
+        let lambda =
+            transcript.challenge_vector::<P::F, P::E>(b"output-weights", proof.outputs.len());
+        let mut claim = output_claim(&proof.outputs, &lambda);
+        let mut point = Vec::with_capacity(parameters.log_n);
+        for &[c0, c2] in &proof.rounds {
+            transcript.absorb_fields(b"round", &[c0, c2]);
+            let r = transcript.challenge::<P::F, P::E>(b"round-challenge");
+            claim = eval_quadratic(c0, claim - c0 - c0 - c2, c2, r);
+            point.push(r);
+        }
+        transcript.absorb_fields(b"terminal", &[proof.terminal]);
+        let w = projection.weight_eval::<P::F, P::E>(&point, &lambda)?;
+        let v = proof.terminal;
+        if claim != v * (v - P::E::ONE + w) {
+            return Err(Error::TerminalMismatch);
+        }
+        Ok(OpeningClaim { point, value: v })
+    })
+}
+
+/// Pack a byte-per-bit source, recording the `pack` phase, and prove the
+/// reduction with the default Hamming startup.
+pub fn prove_bytes_timed<P: Prime>(
+    parameters: &Parameters,
+    bytes: &[u8],
+    commitment: &[u8],
+    transcript: &mut Transcript,
+    timings: &mut Timings,
+) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
+    let bits = timings.time("pack", || BitVec::from_bytes(bytes))?;
+    let witness = Witness::Bits(bits);
+    prove_reduction_timed(
+        parameters,
+        &witness,
+        commitment,
+        parameters.default_startup(),
+        transcript,
+        timings,
+    )
 }
 
 /// Commit to `s`, prove the reduction and open the commitment.

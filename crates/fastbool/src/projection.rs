@@ -27,15 +27,16 @@
 use crate::params::{Parameters, SAMPLER_VERSION};
 #[cfg(test)]
 use crate::sumcheck::eq_table;
-use crate::sumcheck::fold_top;
 use crate::Error;
 use aes::cipher::{KeyIvInit, StreamCipher};
 use fastbool_field::{ExtensionField, Field, PrimeField};
+use fastbool_kernels::field;
+use fastbool_kernels::planes::{selector_coefficient, selectors_to_coeffs};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 
 type Aes128Ctr = ctr::Ctr64LE<aes::Aes128>;
 
-/// One ternary core.
+/// One ternary core, kept as its selector bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Core {
     /// Independent groups `g`.
@@ -46,40 +47,38 @@ pub struct Core {
     pub c_in: usize,
     /// Address radix `d`.
     pub radix: usize,
-    /// Coefficients laid out `[group][output][input][address]`.
-    pub coeffs: Vec<i8>,
+    /// Selector bytes laid out `[group][output block][input][address]`,
+    /// one byte per four outputs (see the module documentation).
+    pub bytes: Vec<u8>,
 }
 
 impl Core {
     /// Coefficient `(g, o, i, a)`.
     pub fn at(&self, g: usize, o: usize, i: usize, a: usize) -> i8 {
-        self.coeffs[((g * self.c_out + o) * self.c_in + i) * self.radix + a]
+        let blocks = self.c_out.div_ceil(4);
+        let byte = self.bytes[((g * blocks + o / 4) * self.c_in + i) * self.radix + a];
+        selector_coefficient(byte, o % 4)
+    }
+
+    /// Every coefficient, laid out `[group][output][input][address]`.
+    pub fn coeffs(&self) -> Vec<i8> {
+        selectors_to_coeffs(&self.bytes, self.groups, self.c_out, self.c_in, self.radix)
     }
 
     /// Contract `boundary`, laid out `[group][output]`, through this core:
     /// returns `v[(g * c_in + i) * radix + a] = sum_o boundary[g][o] *
-    /// coeff(g, o, i, a)`.
-    pub fn contract<E: Field>(&self, boundary: &[E]) -> Vec<E> {
-        assert_eq!(boundary.len(), self.groups * self.c_out);
-        let mut v = vec![E::ZERO; self.groups * self.c_in * self.radix];
-        for g in 0..self.groups {
-            for o in 0..self.c_out {
-                let b = boundary[g * self.c_out + o];
-                for i in 0..self.c_in {
-                    let row = &self.coeffs[((g * self.c_out + o) * self.c_in + i) * self.radix..]
-                        [..self.radix];
-                    let out = &mut v[(g * self.c_in + i) * self.radix..][..self.radix];
-                    for (x, &c) in out.iter_mut().zip(row) {
-                        match c {
-                            1 => *x += b,
-                            -1 => *x -= b,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        v
+    /// coeff(g, o, i, a)`. With `sum_groups`, returns `v[i * radix + a]`
+    /// summed over the groups.
+    pub fn contract<E: Field>(&self, boundary: &[E], sum_groups: bool) -> Vec<E> {
+        field::contract_selectors(
+            &self.bytes,
+            self.groups,
+            self.c_out,
+            self.c_in,
+            self.radix,
+            boundary,
+            sum_groups,
+        )
     }
 }
 
@@ -145,26 +144,12 @@ fn sample_core(
         &core_domain(seed, level, groups, c_out, c_in, radix),
         groups * blocks * c_in * radix,
     );
-    let mut coeffs = vec![0i8; groups * c_out * c_in * radix];
-    for g in 0..groups {
-        for o in 0..c_out {
-            let (block, j) = (o / 4, o % 4);
-            for i in 0..c_in {
-                for a in 0..radix {
-                    let byte = bytes[((g * blocks + block) * c_in + i) * radix + a];
-                    let plus = (byte >> (2 * j)) & 1;
-                    let minus = (byte >> (2 * j + 1)) & 1;
-                    coeffs[((g * c_out + o) * c_in + i) * radix + a] = plus as i8 - minus as i8;
-                }
-            }
-        }
-    }
     Core {
         groups,
         c_out,
         c_in,
         radix,
-        coeffs,
+        bytes,
     }
 }
 
@@ -218,16 +203,10 @@ impl Projection {
             let bits = core.radix.trailing_zeros() as usize;
             let block = &point[offset..offset + bits];
             offset += bits;
-            let values = core.contract(&boundary);
             if level == 0 {
-                let mut combined = vec![E::ZERO; core.radix];
-                for group in values.chunks(core.radix) {
-                    for (x, &v) in combined.iter_mut().zip(group) {
-                        *x += v;
-                    }
-                }
-                return Ok(fold_all(combined, block));
+                return Ok(fold_all(core.contract(&boundary, true), block));
             }
+            let values = core.contract(&boundary, false);
             boundary = values
                 .chunks(core.radix)
                 .map(|channel| fold_all(channel.to_vec(), block))
@@ -273,7 +252,7 @@ impl Projection {
 /// Fold a full table over every coordinate of `point`.
 fn fold_all<E: Field>(mut table: Vec<E>, point: &[E]) -> E {
     for &r in point {
-        fold_top(&mut table, r);
+        field::fold(&mut table, r);
     }
     table[0]
 }
@@ -301,7 +280,7 @@ mod tests {
     fn coefficients_are_balanced_ternary() {
         let p = Parameters::balanced(14).unwrap();
         let pi = Projection::sample(&p, [7; 32]).unwrap();
-        let first = &pi.cores[0].coeffs;
+        let first = &pi.cores[0].coeffs();
         let count = |v: i8| first.iter().filter(|&&c| c == v).count() as f64 / first.len() as f64;
         assert!((count(0) - 0.5).abs() < 0.02);
         assert!((count(1) - 0.25).abs() < 0.02);

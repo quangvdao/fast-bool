@@ -9,26 +9,60 @@ use crate::witness::Witness;
 use crate::Error;
 use fastbool_field::{ExtensionField, PrimeField};
 use fastbool_kernels::dispatch;
+use fastbool_kernels::planes::TernaryPlanes;
+
+/// The layers of `Pi s` before the outputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Prefixes<F> {
+    /// Exact integer layers, for a Boolean witness.
+    Ints(Vec<Vec<i64>>),
+    /// Field layers, for an arbitrary witness.
+    Field(Vec<Vec<F>>),
+}
 
 /// Every layer of `Pi s`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Forward<F> {
-    /// `prefixes[l]` holds `g * c_l * (n / (d_0 ... d_l))` values.
-    pub prefixes: Vec<Vec<F>>,
+    /// `prefixes[l]` holds `g * c_l * (n / (d_0 ... d_l))` values; the last
+    /// layer is `y`.
+    pub prefixes: Prefixes<F>,
+    outputs: Vec<F>,
 }
 
 impl<F: PrimeField> Forward<F> {
     /// The revealed outputs `y`, laid out `[group][output]`.
     pub fn outputs(&self) -> &[F] {
-        self.prefixes.last().expect("at least one layer")
+        &self.outputs
+    }
+
+    /// The number of layers.
+    pub fn len(&self) -> usize {
+        match &self.prefixes {
+            Prefixes::Ints(v) => v.len(),
+            Prefixes::Field(v) => v.len(),
+        }
+    }
+
+    /// Whether there are no layers.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Layer `l` as field elements, for tests.
+    pub fn layer(&self, l: usize) -> Vec<F> {
+        match &self.prefixes {
+            Prefixes::Ints(v) => v[l].iter().map(|&x| F::from_i64(x)).collect(),
+            Prefixes::Field(v) => v[l].clone(),
+        }
     }
 }
 
 /// Compute every layer of `Pi s`.
 ///
 /// For a Boolean witness the layers are exact integers: the first layer is
-/// a binary times ternary product and the others are dense `i64` layers.
-/// For a field witness every layer is computed in `F`.
+/// a binary times ternary product computed from bit planes of the first
+/// core, and the others are dense integer layers. For a field witness every
+/// layer is computed in `F`.
 pub fn forward<F: PrimeField>(
     projection: &Projection,
     witness: &Witness<F>,
@@ -40,32 +74,48 @@ pub fn forward<F: PrimeField>(
             witness.len()
         )));
     }
-    let mut prefixes = Vec::with_capacity(projection.cores.len());
     match witness {
         Witness::Bits(bits) => {
             let first = &projection.cores[0];
             let mut layer = vec![0i64; first.groups * first.c_out * (n / first.radix)];
-            dispatch::first_layer(bits.words(), n, first.radix, &first.coeffs, &mut layer);
-            prefixes.push(layer.iter().map(|&x| F::from_i64(x)).collect());
+            if first.radix % 64 == 0 {
+                let planes =
+                    TernaryPlanes::from_selectors(&first.bytes, first.groups, first.c_out, first.radix);
+                dispatch::first_layer_planes(&planes, bits.words(), &mut layer);
+            } else {
+                dispatch::first_layer(bits.words(), n, first.radix, &first.coeffs(), &mut layer);
+            }
+            let mut prefixes = vec![layer];
             for core in &projection.cores[1..] {
-                let mut next = vec![0i64; layer.len() / core.c_in * core.c_out / core.radix];
-                dispatch::dense_layer(
+                let input = prefixes.last().expect("first layer");
+                let mut next = vec![0i64; input.len() / core.c_in * core.c_out / core.radix];
+                dispatch::dense_layer_i64(
                     core.groups,
                     core.c_in,
                     core.c_out,
                     core.radix,
-                    &core.coeffs,
-                    &layer,
+                    &core.coeffs(),
+                    input,
                     &mut next,
                 );
-                prefixes.push(next.iter().map(|&x| F::from_i64(x)).collect());
-                layer = next;
+                prefixes.push(next);
             }
+            let outputs = prefixes
+                .last()
+                .expect("at least one layer")
+                .iter()
+                .map(|&x| F::from_i64(x))
+                .collect();
+            Ok(Forward {
+                prefixes: Prefixes::Ints(prefixes),
+                outputs,
+            })
         }
         Witness::Values(values) => {
             // The first core reads the same source in every group.
             let groups = projection.cores[0].groups;
             let mut layer: Vec<F> = (0..groups).flat_map(|_| values.iter().copied()).collect();
+            let mut prefixes = Vec::with_capacity(projection.cores.len());
             for core in &projection.cores {
                 let mut next = vec![F::ZERO; layer.len() / core.c_in * core.c_out / core.radix];
                 dispatch::dense_layer(
@@ -73,16 +123,19 @@ pub fn forward<F: PrimeField>(
                     core.c_in,
                     core.c_out,
                     core.radix,
-                    &core.coeffs,
+                    &core.coeffs(),
                     &layer,
                     &mut next,
                 );
                 prefixes.push(next.clone());
                 layer = next;
             }
+            Ok(Forward {
+                prefixes: Prefixes::Field(prefixes),
+                outputs: layer,
+            })
         }
     }
-    Ok(Forward { prefixes })
 }
 
 /// Check that each group's centered squared norm `sum_o y_{g,o}^2`, with
@@ -138,7 +191,10 @@ mod tests {
         let from_bits = forward::<Fp64>(&pi, &Witness::Bits(packed)).unwrap();
         let values: Vec<Fp64> = bits.iter().map(|&b| Fp64::from_u64(b.into())).collect();
         let from_values = forward(&pi, &Witness::Values(values)).unwrap();
-        assert_eq!(from_bits, from_values);
+        assert_eq!(from_bits.len(), from_values.len());
+        for l in 0..from_bits.len() {
+            assert_eq!(from_bits.layer(l), from_values.layer(l));
+        }
         let mut expected = vec![0i64; p.outputs()];
         for (i, &b) in bits.iter().enumerate() {
             if b == 1 {

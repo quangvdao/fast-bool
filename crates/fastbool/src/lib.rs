@@ -29,6 +29,7 @@ pub mod opening;
 pub mod params;
 pub mod projection;
 pub mod sumcheck;
+pub mod timing;
 pub mod transcript;
 pub mod witness;
 
@@ -38,6 +39,7 @@ pub use opening::{Commitment, MockCommitment};
 pub use params::Parameters;
 pub use projection::Projection;
 pub use sumcheck::{OpeningClaim, Proof, ReductionProof};
+pub use timing::Timings;
 pub use transcript::Transcript;
 pub use witness::{BitVec, Witness};
 
