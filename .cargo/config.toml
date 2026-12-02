@@ -1,0 +1,7 @@
+# The aes crate uses the ARMv8 AES instructions only with this cfg; without
+# it, AArch64 builds fall back to the much slower bitsliced software AES.
+[target.aarch64-apple-darwin]
+rustflags = ["--cfg", "aes_armv8"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["--cfg", "aes_armv8"]
