@@ -32,8 +32,10 @@ use crate::Error;
 use fastbool_field::{Field, Prime};
 use fastbool_kernels::{bits, field};
 
-/// Rounds answered from the pattern histogram in the default prover.
-pub const PATTERN_ROUNDS: usize = 3;
+/// Rounds answered from the pattern histogram in the default prover: four
+/// rounds (16-bit patterns, 2^15 bins, 65,536-entry table), which leave
+/// `n / 16` field elements for the dense rounds.
+pub const PATTERN_ROUNDS: usize = 4;
 
 /// Address bits covered by the inner `eq` table of the dense rounds.
 const LOW_BITS: usize = 12;

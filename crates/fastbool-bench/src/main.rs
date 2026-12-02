@@ -22,10 +22,10 @@
 //!
 //! - `fastbool` records `pack`, `sample`, `forward` and `sumcheck` for the
 //!   prover, and `sample` and `rest` for the verifier.
-//! - `baseline` (three pattern rounds, 8-bit patterns) and `baseline4` (four
-//!   rounds, 16-bit patterns) record `startup` (pattern gather, histogram,
-//!   pattern rounds, table lookups) and `dense` for the prover, and the
-//!   verifier total.
+//! - `baseline` (four pattern rounds, 16-bit patterns, the published
+//!   baseline) and `baseline3` (three rounds, 8-bit patterns) record
+//!   `startup` (pattern gather, histogram, pattern rounds, table lookups)
+//!   and `dense` for the prover, and the verifier total.
 //! - `oracle` evaluates the source's multilinear extension at a point
 //!   directly, in O(n): one fold from the bytes, then dense folds.
 //!
@@ -221,8 +221,12 @@ fn run<P: Prime>(
             check_claim(&claim)?;
             format!("\"startup_depth\":{startup}")
         }
-        "baseline" | "baseline4" => {
-            let rounds = if variant == "baseline4" { 4 } else { 3 };
+        "baseline" | "baseline3" => {
+            let rounds = if variant == "baseline3" {
+                3
+            } else {
+                baseline::PATTERN_ROUNDS
+            };
             let (proof, claim) = match rounds {
                 3 => {
                     let patterns = prover
@@ -237,7 +241,7 @@ fn run<P: Prime>(
                         &mut prover,
                     )
                 }
-                _ => {
+                4 => {
                     let patterns = prover
                         .time("startup", || baseline::patterns16_from_bytes(&bytes))
                         .map_err(|e| e.to_string())?;
@@ -250,6 +254,7 @@ fn run<P: Prime>(
                         &mut prover,
                     )
                 }
+                r => return Err(format!("no pattern gather for {r} rounds")),
             }
             .map_err(|e| e.to_string())?;
             let checked = verifier

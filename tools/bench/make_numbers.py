@@ -9,10 +9,9 @@ over the measured repetitions; warmup rows are ignored. Prover times are
 in milliseconds with two decimals; verifier times are in milliseconds
 with four significant digits (three below 0.1 ms).
 
-The published baseline is whichever of `baseline` (three pattern rounds)
-and `baseline4` (four rounds) has the lower median prover time at p64,
-n = 2^PHASE_N; `base-pattern-rounds` records the choice, and every `base-*`
-key uses that variant. Peak-memory rows (`"memory": true`) give
+The published baseline is `baseline` (four pattern rounds);
+`base-pattern-rounds` records its depth. Rows for `baseline3` (three
+rounds) at n = 2^PHASE_N only appear in a comment, as the depth check. Peak-memory rows (`"memory": true`) give
 `fb-peak-mib-P-N` and `base-peak-mib-P-N`: the prover process's maximum
 resident set size in MiB, including the byte-per-bit source.
 """
@@ -83,15 +82,13 @@ def main(argv):
         return statistics.median(times(variant, "p64", PHASE_N, "prover_ms"))
 
     base = "baseline"
-    if ("baseline4", "p64", PHASE_N) in groups and median_prover("baseline4") < median_prover("baseline"):
-        base = "baseline4"
     rounds = {r["pattern_rounds"] for r in groups[(base, "p64", PHASE_N)]}
     out["base-pattern-rounds"] = str(rounds.pop())
     comments = [
         f"Baseline median prover at p64 n=2^{PHASE_N}: "
         + ", ".join(
             f"{v} {median_prover(v):.2f} ms"
-            for v in ["baseline", "baseline4"]
+            for v in ["baseline", "baseline3"]
             if (v, "p64", PHASE_N) in groups
         )
         + f"; publishing {base}."

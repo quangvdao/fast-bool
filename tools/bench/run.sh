@@ -33,15 +33,21 @@ header() {
 
 for n in $sizes; do
   for prime in p64 p128; do
-    variants=fastbool,baseline,baseline4
-    if [ "$n" = "$oracle_n" ]; then variants=$variants,oracle; fi
+    # baseline is the published four-round baseline; baseline3 (three
+    # rounds) and the oracle run only at the headline size.
+    variants=fastbool,baseline
+    memory="fastbool baseline"
+    if [ "$n" = "$oracle_n" ]; then
+      variants=$variants,baseline3,oracle
+      memory="$memory baseline3"
+    fi
     header "$prime n=$n"
     if ! /usr/bin/lockf "$lock" /usr/bin/time -l "$bin" --prime "$prime" \
         --log-n "$n" --variants "$variants" --commit "$commit" \
         >> "$out" 2>> "$log"; then
       echo "FAILED $prime n=$n" >> "$log"
     fi
-    for variant in fastbool baseline baseline4; do
+    for variant in $memory; do
       header "memory $variant $prime n=$n"
       if ! /usr/bin/lockf "$lock" /usr/bin/time -l "$bin" --prime "$prime" \
           --log-n "$n" --variants "$variant" --memory 1 --commit "$commit" \
