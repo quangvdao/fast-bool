@@ -51,7 +51,12 @@ pub mod model;
 pub mod radix;
 pub mod size;
 
-// SEARCH_MODULES
+#[cfg(feature = "parallel")]
+pub mod report;
+#[cfg(feature = "parallel")]
+pub mod screen;
+#[cfg(feature = "parallel")]
+pub mod search;
 
 pub use certify::{certificate_hash, certify, Certificate, Certifier, CertifyError};
 pub use file::ParamsFile;
