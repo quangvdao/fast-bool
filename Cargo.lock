@@ -131,7 +131,9 @@ dependencies = [
  "ctr",
  "fastbool-field",
  "fastbool-kernels",
+ "fastbool-params",
  "num-bigint",
+ "serde_json",
  "sha3",
 ]
 

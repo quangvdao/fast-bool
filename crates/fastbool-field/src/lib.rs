@@ -17,9 +17,9 @@ mod ext2;
 mod fp128;
 mod fp64;
 
-pub use ext2::Ext2;
-pub use fp128::Fp128;
-pub use fp64::Fp64;
+pub use ext2::{Ext2, Ext2Acc};
+pub use fp128::{Fp128, Fp128Acc, Fp128Wide};
+pub use fp64::{Fp64, Fp64Acc};
 
 /// Arithmetic shared by base and extension fields.
 pub trait Field:
@@ -86,7 +86,35 @@ pub trait Field:
 
     /// Append the canonical little-endian encoding to `out`.
     fn encode(self, out: &mut Vec<u8>);
+
+    /// An unreduced sum of elements, for long sums of additions.
+    type Wide: Copy + Default + Debug + Send + Sync;
+    /// An unreduced sum of products, for long dot products.
+    type Acc: Copy + Default + Debug + Send + Sync;
+
+    /// `wide += x` without reduction.
+    fn wide_add(wide: &mut Self::Wide, x: Self);
+    /// The field value of a wide sum.
+    fn wide_value(wide: Self::Wide) -> Self;
+
+    /// `acc += a * b` without reduction.
+    fn acc_product(acc: &mut Self::Acc, a: Self, b: Self);
+    /// `acc += a^2` without reduction.
+    #[inline]
+    fn acc_square(acc: &mut Self::Acc, a: Self) {
+        Self::acc_product(acc, a, a);
+    }
+    /// `acc += k * a` without reduction, for `|k| < 2^32`.
+    fn acc_scaled(acc: &mut Self::Acc, a: Self, k: i64);
+    /// `acc += other`.
+    fn acc_merge(acc: &mut Self::Acc, other: Self::Acc);
+    /// The field value of an accumulator.
+    fn acc_value(acc: Self::Acc) -> Self;
 }
+
+/// Every wide sum and accumulator in this crate stays exact for at least
+/// this many terms.
+pub const ACC_TERMS: u64 = 1 << 32;
 
 /// A prime field `Z / pZ` with `p < 2^128`.
 pub trait PrimeField: Field {

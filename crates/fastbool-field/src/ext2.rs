@@ -2,7 +2,7 @@
 //!
 //! Since `p = 2^64 - 59 = 5 (mod 8)`, 2 is not a square mod p and this is a
 //! field. It matches jolt-field's `Ext2<Prime64Offset59>`.
-use crate::{assign_ops, ExtensionField, Field, Fp64};
+use crate::{assign_ops, ExtensionField, Field, Fp64, Fp64Acc};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// `c0 + c1 * u` with `u^2 = 2`.
@@ -97,6 +97,88 @@ impl Field for Ext2 {
         self.c0.encode(out);
         self.c1.encode(out);
     }
+
+    /// `(a + b u)^2 = a^2 + 2 b^2 + 2 a b u`, with
+    /// `a^2 + 2 b^2 = (a + b)(a + 2 b) - 3 a b`: two base multiplications.
+    #[inline]
+    fn square(self) -> Self {
+        let (a, b) = (self.c0, self.c1);
+        let ab = a * b;
+        let ab2 = ab + ab;
+        Self::new((a + b) * (a + b + b) - (ab2 + ab), ab2)
+    }
+
+    type Wide = [u128; 2];
+    type Acc = Ext2Acc;
+
+    #[inline(always)]
+    fn wide_add(wide: &mut [u128; 2], x: Self) {
+        wide[0] += u128::from(x.c0.value());
+        wide[1] += u128::from(x.c1.value());
+    }
+
+    #[inline(always)]
+    fn wide_value(wide: [u128; 2]) -> Self {
+        Self::new(Fp64::reduce_u128(wide[0]), Fp64::reduce_u128(wide[1]))
+    }
+
+    #[inline(always)]
+    fn acc_product(acc: &mut Ext2Acc, x: Self, y: Self) {
+        let wide = |a: Fp64, b: Fp64| u128::from(a.value()) * u128::from(b.value());
+        acc.one.add_wide(wide(x.c0, y.c0));
+        acc.two.add_wide(wide(x.c1, y.c1));
+        acc.u.add_wide(wide(x.c0, y.c1));
+        acc.u.add_wide(wide(x.c1, y.c0));
+    }
+
+    #[inline(always)]
+    fn acc_square(acc: &mut Ext2Acc, x: Self) {
+        let (a, b) = (x.c0, x.c1);
+        let s = a + b;
+        acc.one
+            .add_wide(u128::from(s.value()) * u128::from((s + b).value()));
+        acc.cross
+            .add_wide(u128::from(a.value()) * u128::from(b.value()));
+    }
+
+    #[inline(always)]
+    fn acc_scaled(acc: &mut Ext2Acc, x: Self, k: i64) {
+        Fp64::acc_scaled(&mut acc.one, x.c0, k);
+        Fp64::acc_scaled(&mut acc.u, x.c1, k);
+    }
+
+    #[inline(always)]
+    fn acc_merge(acc: &mut Ext2Acc, other: Ext2Acc) {
+        Fp64::acc_merge(&mut acc.one, other.one);
+        Fp64::acc_merge(&mut acc.two, other.two);
+        Fp64::acc_merge(&mut acc.u, other.u);
+        Fp64::acc_merge(&mut acc.cross, other.cross);
+    }
+
+    #[inline]
+    fn acc_value(acc: Ext2Acc) -> Self {
+        let one = acc.one.value();
+        let two = acc.two.value();
+        let u = acc.u.value();
+        let cross = acc.cross.value();
+        let cross2 = cross + cross;
+        Self::new(one + two + two - (cross2 + cross), u + cross2)
+    }
+}
+
+/// An unreduced `Ext2` sum of products: the value is
+/// `one + 2 two - 3 cross + (u + 2 cross) u`. Squares add
+/// `(a + b)(a + 2 b)` to `one` and `a b` to `cross`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ext2Acc {
+    /// Terms of the coordinate of 1.
+    pub one: Fp64Acc,
+    /// Terms of `u^2 = 2`.
+    pub two: Fp64Acc,
+    /// Terms of the coordinate of `u`.
+    pub u: Fp64Acc,
+    /// Cross terms `a b` of squares.
+    pub cross: Fp64Acc,
 }
 
 impl ExtensionField<Fp64> for Ext2 {

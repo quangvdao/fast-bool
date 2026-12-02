@@ -108,6 +108,72 @@ impl Field for Fp64 {
     fn encode(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0.to_le_bytes());
     }
+
+    type Wide = u128;
+    type Acc = Fp64Acc;
+
+    #[inline(always)]
+    fn wide_add(wide: &mut u128, x: Self) {
+        *wide += u128::from(x.0);
+    }
+
+    #[inline(always)]
+    fn wide_value(wide: u128) -> Self {
+        Self::reduce_u128(wide)
+    }
+
+    #[inline(always)]
+    fn acc_product(acc: &mut Fp64Acc, a: Self, b: Self) {
+        acc.add_wide(u128::from(a.0) * u128::from(b.0));
+    }
+
+    #[inline(always)]
+    fn acc_scaled(acc: &mut Fp64Acc, a: Self, k: i64) {
+        let a = if k < 0 { -a } else { a };
+        acc.add_wide(u128::from(a.0) * u128::from(k.unsigned_abs()));
+    }
+
+    #[inline(always)]
+    fn acc_merge(acc: &mut Fp64Acc, other: Fp64Acc) {
+        acc.lo += other.lo;
+        acc.hi += other.hi;
+    }
+
+    #[inline(always)]
+    fn acc_value(acc: Fp64Acc) -> Self {
+        acc.value()
+    }
+}
+
+/// An unreduced sum `lo + 2^64 hi` of 128-bit products, kept as separate
+/// sums of their low and high halves so that `2^64` terms cannot overflow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fp64Acc {
+    /// Sum of the low 64-bit halves.
+    pub lo: u128,
+    /// Sum of the high 64-bit halves.
+    pub hi: u128,
+}
+
+impl Fp64Acc {
+    /// Add a 128-bit integer.
+    #[inline(always)]
+    pub fn add_wide(&mut self, x: u128) {
+        self.lo += u128::from(x as u64);
+        self.hi += x >> 64;
+    }
+
+    /// Add a 64-bit integer.
+    #[inline(always)]
+    pub fn add_u64(&mut self, x: u64) {
+        self.lo += u128::from(x);
+    }
+
+    /// The residue of `lo + 2^64 hi`, using `2^64 = 59 (mod p)`.
+    #[inline]
+    pub fn value(self) -> Fp64 {
+        Fp64::reduce_u128(self.lo) + Fp64::reduce_u128(self.hi) * Fp64(C)
+    }
 }
 
 impl PrimeField for Fp64 {

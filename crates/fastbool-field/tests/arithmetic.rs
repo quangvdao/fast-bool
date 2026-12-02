@@ -213,3 +213,54 @@ fn encodings_and_sampling_bytes() {
     );
     assert_eq!(<Ext2 as ExtensionField<Fp64>>::DEGREE, 2);
 }
+
+/// Unreduced sums and products agree with reduced arithmetic, including at
+/// the largest residues.
+fn lazy_matches_reduced<E: Field>(values: &[E]) {
+    let mut wide = E::Wide::default();
+    let mut acc = E::Acc::default();
+    let mut squares = E::Acc::default();
+    let mut expected_sum = E::ZERO;
+    let mut expected_acc = E::ZERO;
+    let mut expected_squares = E::ZERO;
+    for (i, &x) in values.iter().enumerate() {
+        let y = values[(i * 7 + 3) % values.len()];
+        let k = [0i64, 1, -1, 7, -300, (1 << 31) - 1, -(1 << 31) + 1][i % 7];
+        E::wide_add(&mut wide, x);
+        E::acc_product(&mut acc, x, y);
+        E::acc_scaled(&mut acc, y, k);
+        E::acc_square(&mut squares, x);
+        expected_sum += x;
+        expected_acc += x * y + y * E::from_i64(k);
+        expected_squares += x.square();
+    }
+    assert_eq!(E::wide_value(wide), expected_sum);
+    assert_eq!(E::acc_value(acc), expected_acc);
+    let mut merged = acc;
+    E::acc_merge(&mut merged, squares);
+    assert_eq!(E::acc_value(squares), expected_squares);
+    assert_eq!(E::acc_value(merged), expected_acc + expected_squares);
+}
+
+#[test]
+fn lazy_accumulators_match_reduced_arithmetic() {
+    let mut rng = Rng(17);
+    let max64 = Fp64::new(P64 - 1).unwrap();
+    let mut xs: Vec<Fp64> = samples64(&mut rng, 2000)
+        .into_iter()
+        .map(Fp64::from_u64)
+        .collect();
+    xs.extend(std::iter::repeat_n(max64, 500));
+    lazy_matches_reduced(&xs);
+    let exts: Vec<Ext2> = xs.chunks_exact(2).map(|c| Ext2::new(c[0], c[1])).collect();
+    lazy_matches_reduced(&exts);
+    let mut ys: Vec<Fp128> = samples128(&mut rng, 2000)
+        .into_iter()
+        .map(Fp128::from_u128)
+        .collect();
+    ys.extend(std::iter::repeat_n(-Fp128::ONE, 500));
+    lazy_matches_reduced(&ys);
+    for x in exts.iter().take(100) {
+        assert_eq!(x.square(), *x * *x);
+    }
+}

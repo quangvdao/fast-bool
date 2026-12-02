@@ -205,6 +205,79 @@ impl Field for Fp128 {
     fn encode(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.value().to_le_bytes());
     }
+
+    type Wide = Fp128Wide;
+    type Acc = Fp128Acc;
+
+    #[inline(always)]
+    fn wide_add(wide: &mut Fp128Wide, x: Self) {
+        let (s, carry) = wide.lo.overflowing_add(x.value());
+        wide.lo = s;
+        wide.carries += u64::from(carry);
+    }
+
+    #[inline(always)]
+    fn wide_value(wide: Fp128Wide) -> Self {
+        // carries * 2^128 = carries * C (mod p).
+        Self::reduce_u128(wide.lo) + Self::reduce_u128(u128::from(wide.carries) * u128::from(C))
+    }
+
+    #[inline(always)]
+    fn acc_product(acc: &mut Fp128Acc, a: Self, b: Self) {
+        acc.add(Self::mul_wide(a.0, b.0));
+    }
+
+    #[inline(always)]
+    fn acc_scaled(acc: &mut Fp128Acc, a: Self, k: i64) {
+        let a = if k < 0 { -a } else { a };
+        acc.add(Self::mul_wide(a.0, [k.unsigned_abs(), 0]));
+    }
+
+    #[inline(always)]
+    fn acc_merge(acc: &mut Fp128Acc, other: Fp128Acc) {
+        acc.add([other.limbs[0], other.limbs[1], other.limbs[2], other.limbs[3]]);
+        acc.top += other.top;
+    }
+
+    #[inline]
+    fn acc_value(acc: Fp128Acc) -> Self {
+        let [r0, r1, r2, r3] = acc.limbs;
+        let low = Self(Self::reduce_4(r0, r1, r2, r3));
+        // top * 2^256 = top * C^2 (mod p).
+        let c2 = Self::from_u64(C) * Self::from_u64(C);
+        low + Self::from_u64(acc.top) * c2
+    }
+}
+
+/// An unreduced sum of `Fp128` elements: `lo + 2^128 carries`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fp128Wide {
+    /// The sum modulo `2^128`.
+    pub lo: u128,
+    /// The number of wraps.
+    pub carries: u64,
+}
+
+/// An unreduced sum of 256-bit products: `limbs + 2^256 top`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fp128Acc {
+    /// The sum modulo `2^256`, little-endian limbs.
+    pub limbs: [u64; 4],
+    /// The number of wraps.
+    pub top: u64,
+}
+
+impl Fp128Acc {
+    #[inline(always)]
+    fn add(&mut self, x: [u64; 4]) {
+        let mut carry = 0u64;
+        for (limb, &v) in self.limbs.iter_mut().zip(&x) {
+            let s = u128::from(*limb) + u128::from(v) + u128::from(carry);
+            *limb = s as u64;
+            carry = (s >> 64) as u64;
+        }
+        self.top += carry;
+    }
 }
 
 impl PrimeField for Fp128 {
