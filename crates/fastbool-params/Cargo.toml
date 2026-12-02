@@ -1,0 +1,30 @@
+[package]
+name = "fastbool-params"
+description = "FastBool parameters: exact lower-tail certificates, q-aware sizing and a Pareto search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+default = ["parallel"]
+# Certify with rayon (convolutions, exp tables, and the search's topology loop).
+parallel = ["dep:rayon"]
+
+[dependencies]
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rayon = { workspace = true, optional = true }
+
+[[bin]]
+name = "fastbool-params"
+required-features = ["parallel"]
+
+[lints]
+workspace = true

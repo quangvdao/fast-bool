@@ -62,6 +62,7 @@ def main(argv=None):
     cd.add_argument("--output", type=Path, default=REPO / "results/candidates.json")
 
     rp = sub.add_parser("report")
+    sub.add_parser("oracle")
 
     v = sub.add_parser("verify")
     v.add_argument("--recompute", action="store_true",
@@ -92,6 +93,9 @@ def main(argv=None):
     elif args.command == "report":
         from . import report
         report.main()
+    elif args.command == "oracle":
+        from . import oracle
+        oracle.main()
     elif args.command == "verify":
         from . import pipeline
         pipeline.cmd_verify(args)
