@@ -201,24 +201,41 @@ mod arm {
         }
     }
 
-    /// One 32x32 block over `k` words (k even). `pq` holds, per word, the
-    /// vectors P0, P1, Q0, Q1 of two row tiles, and `x` holds, per word, the
-    /// vectors X0, X1 of two source tiles, so each word's operands load with
-    /// one multi-vector load each. Writes four 16x16 i32 tiles to `out` as
-    /// [tile][row][source], tile order (row0,src0), (row0,src1),
-    /// (row1,src0), (row1,src1).
+    /// The first-layer outputs of up to two row tiles (`rows` rows, at most
+    /// 32) and two source tiles over `k` words (k even). With more than 16
+    /// rows, `pq` holds, per word, the vectors P0, P1, Q0, Q1 of two row
+    /// tiles; otherwise it holds P, Q of one. `x` holds, per word, the
+    /// vectors X0, X1 of the two source tiles, so each word's operands load
+    /// with one multi-vector load each. Row `r`'s 32 outputs
+    /// (acc + bias[r]) / 2 go to `out + r * out_stride` bytes as i64; the
+    /// kernel computes them in streaming mode, since reading tiles that SME
+    /// stored from the core is slow.
     #[inline(never)]
-    unsafe fn block(pq: *const u32, x: *const u32, out: *mut i32, k: usize) {
-        // SAFETY: caller provides 64k readable words behind `pq`, 32k behind
-        // `x` and 1024 writable i32 behind `out`; k is positive and even.
+    unsafe fn block(
+        pq: *const u32,
+        x: *const u32,
+        k: usize,
+        bias: *const i64,
+        rows: usize,
+        out: *mut i64,
+        out_stride: usize,
+    ) {
+        // SAFETY: caller provides 64k (rows > 16) or 32k readable words
+        // behind `pq`, 32k behind `x`, `rows` biases, and `rows` writable
+        // runs of 32 i64 at the stride; k is positive and even and
+        // 0 < rows <= 32.
         unsafe {
             asm!(
                 ".arch_extension sme2",
                 "smstart",
                 "zero {{za}}",
                 "ptrue p0.s",
+                "ptrue p1.d",
                 "ptrue pn8.s",
-                // Two words per iteration.
+                "cmp {rows}, #16",
+                "b.ls 3f",
+                // Two row tiles, two words per iteration: za0, za1 hold
+                // rows 0-15 and za2, za3 rows 16-31.
                 "2:",
                 "ld1w {{z0.s-z3.s}}, pn8/z, [{pq}]",
                 "ld1w {{z4.s-z7.s}}, pn8/z, [{x}]",
@@ -243,33 +260,86 @@ mod arm {
                 "add {x}, {x}, #256",
                 "subs {k}, {k}, #1",
                 "b.ne 2b",
-                "mov w12, #0",
-                "add x10, {out}, #1024",
-                "add x11, {out}, #2048",
-                "add x13, {out}, #3072",
+                "b 5f",
+                // One row tile, two words per iteration: even words go to
+                // za0, za1 and odd words to za2, za3, which are then added
+                // into za0, za1.
                 "3:",
-                "mova z12.s, p0/m, za0h.s[w12, 0]",
-                "st1w {{z12.s}}, p0, [{out}]",
-                "mova z12.s, p0/m, za1h.s[w12, 0]",
-                "st1w {{z12.s}}, p0, [x10]",
-                "mova z12.s, p0/m, za2h.s[w12, 0]",
-                "st1w {{z12.s}}, p0, [x11]",
-                "mova z12.s, p0/m, za3h.s[w12, 0]",
-                "st1w {{z12.s}}, p0, [x13]",
-                "add {out}, {out}, #64",
-                "add x10, x10, #64",
-                "add x11, x11, #64",
-                "add x13, x13, #64",
+                "ld1w {{z0.s-z3.s}}, pn8/z, [{pq}]",
+                "ld1w {{z4.s-z7.s}}, pn8/z, [{x}]",
+                "bmopa za0.s, p0/m, p0/m, z0.s, z4.s",
+                "bmopa za1.s, p0/m, p0/m, z0.s, z5.s",
+                "bmopa za2.s, p0/m, p0/m, z2.s, z6.s",
+                "bmopa za3.s, p0/m, p0/m, z2.s, z7.s",
+                "bmops za0.s, p0/m, p0/m, z1.s, z4.s",
+                "bmops za1.s, p0/m, p0/m, z1.s, z5.s",
+                "bmops za2.s, p0/m, p0/m, z3.s, z6.s",
+                "bmops za3.s, p0/m, p0/m, z3.s, z7.s",
+                "add {pq}, {pq}, #256",
+                "add {x}, {x}, #256",
+                "subs {k}, {k}, #1",
+                "b.ne 3b",
+                "mov w12, #0",
+                "4:",
+                "mova z0.s, p0/m, za0h.s[w12, 0]",
+                "mova z1.s, p0/m, za2h.s[w12, 0]",
+                "add z0.s, z0.s, z1.s",
+                "mova za0h.s[w12, 0], p0/m, z0.s",
+                "mova z0.s, p0/m, za1h.s[w12, 0]",
+                "mova z1.s, p0/m, za3h.s[w12, 0]",
+                "add z0.s, z0.s, z1.s",
+                "mova za1h.s[w12, 0], p0/m, z0.s",
                 "add w12, w12, #1",
                 "cmp w12, #16",
-                "b.lt 3b",
+                "b.lt 4b",
+                // Row r: widen its two 16-source slices to i64, add the
+                // bias, halve (the sum is even: see the module
+                // documentation) and store.
+                "5:",
+                "mov w12, #0",
+                "6:",
+                "cmp w12, #16",
+                "b.hs 7f",
+                "mova z0.s, p0/m, za0h.s[w12, 0]",
+                "mova z1.s, p0/m, za1h.s[w12, 0]",
+                "b 8f",
+                "7:",
+                "sub w13, w12, #16",
+                "mova z0.s, p0/m, za2h.s[w13, 0]",
+                "mova z1.s, p0/m, za3h.s[w13, 0]",
+                "8:",
+                "ld1rd {{z6.d}}, p1/z, [{bias}]",
+                "sunpklo z2.d, z0.s",
+                "sunpkhi z3.d, z0.s",
+                "sunpklo z4.d, z1.s",
+                "sunpkhi z5.d, z1.s",
+                "add z2.d, z2.d, z6.d",
+                "add z3.d, z3.d, z6.d",
+                "add z4.d, z4.d, z6.d",
+                "add z5.d, z5.d, z6.d",
+                "asr z2.d, p1/m, z2.d, #1",
+                "asr z3.d, p1/m, z3.d, #1",
+                "asr z4.d, p1/m, z4.d, #1",
+                "asr z5.d, p1/m, z5.d, #1",
+                "st1d {{z2.d}}, p1, [{out}]",
+                "st1d {{z3.d}}, p1, [{out}, #1, mul vl]",
+                "st1d {{z4.d}}, p1, [{out}, #2, mul vl]",
+                "st1d {{z5.d}}, p1, [{out}, #3, mul vl]",
+                "add {bias}, {bias}, #8",
+                "add {out}, {out}, {out_stride}",
+                "add w12, w12, #1",
+                "cmp w12, {rows:w}",
+                "b.lo 6b",
                 "smstop",
                 pq = inout(reg) pq => _,
                 x = inout(reg) x => _,
-                out = inout(reg) out => _,
                 k = inout(reg) k / 2 => _,
-                out("x10") _, out("x11") _, out("x12") _, out("x13") _,
-                out("p0") _, out("p8") _,
+                bias = inout(reg) bias => _,
+                rows = in(reg) rows,
+                out = inout(reg) out => _,
+                out_stride = in(reg) out_stride,
+                out("x12") _, out("x13") _,
+                out("p0") _, out("p1") _, out("p8") _,
                 out("v0") _, out("v1") _, out("v2") _, out("v3") _,
                 out("v4") _, out("v5") _, out("v6") _, out("v7") _,
                 out("v8") _, out("v9") _, out("v10") _, out("v11") _,
@@ -512,7 +582,8 @@ mod arm {
     pub(super) struct FirstLayer {
         rows: usize,
         words64: usize,
-        /// Per pair of row tiles and word: P0, P1, Q0, Q1.
+        /// Per pair of row tiles and word: P0, P1, Q0, Q1; then, when the
+        /// number of row tiles is odd, per word: P, Q of the last tile.
         pq: Vec<u32>,
         bias: Vec<i64>,
     }
@@ -522,7 +593,7 @@ mod arm {
             let rows = planes.rows;
             let words64 = planes.words;
             let k = 2 * words64;
-            let tiles = 2 * rows.div_ceil(2 * LANES);
+            let tiles = rows.div_ceil(LANES);
             let positive = planes.positive();
             let negative = &planes.negative;
             let to_u32 = |plane: &[u64]| -> Vec<u32> {
@@ -557,6 +628,14 @@ mod arm {
                     }
                 }
             }
+            if tiles % 2 == 1 {
+                let t = tiles - 1;
+                for w in 0..k {
+                    for plane in [&ps, &qs] {
+                        pq.extend_from_slice(&plane[(t * k + w) * LANES..][..LANES]);
+                    }
+                }
+            }
             Self {
                 rows,
                 words64,
@@ -569,7 +648,6 @@ mod arm {
             let (rows, words64) = (self.rows, self.words64);
             let k = 2 * words64;
             let next = source.len() / words64;
-            let row_pairs = rows.div_ceil(2 * LANES);
             assert_eq!(source.len(), next * words64);
             assert_eq!(dst.len(), rows * next);
             let (pq, bias) = (&self.pq, &self.bias);
@@ -616,35 +694,27 @@ mod arm {
                             128,
                         );
                     }
-                    let mut tile = [0i32; 4 * LANES * LANES];
-                    for rp in 0..row_pairs {
-                        // SAFETY: row pair `rp` has 4k vectors in `pq`, and
-                        // `xs` has 2k.
+                    // Groups of 32 rows; the last group has at most 16 rows
+                    // when the number of row tiles is odd, and `pq` then
+                    // holds one tile for it (see `new`).
+                    for first_row in (0..rows).step_by(2 * LANES) {
+                        let group = (rows - first_row).min(2 * LANES);
+                        // SAFETY: the group's planes start 2k vectors per
+                        // row tile in, `xs` has 2k vectors, `bias` has the
+                        // group's rows, and `stage` has 32 items from `col`
+                        // in each of them (SPAN and `col` are multiples of
+                        // 32).
                         unsafe {
                             block(
-                                pq.as_ptr().add(4 * rp * k * LANES),
+                                pq.as_ptr().add(2 * (first_row / LANES) * k * LANES),
                                 xs.as_ptr(),
-                                tile.as_mut_ptr(),
                                 k,
+                                bias.as_ptr().add(first_row),
+                                group,
+                                stage.as_mut_ptr().add(first_row * SPAN + col),
+                                SPAN * 8,
                             )
                         };
-                        for (t, cells) in tile.chunks_exact(LANES * LANES).enumerate() {
-                            let row_base = (2 * rp + t / 2) * LANES;
-                            let src_base = (t % 2) * LANES;
-                            let n = count.saturating_sub(src_base).min(LANES);
-                            for (lane, cells) in cells.chunks_exact(LANES).enumerate() {
-                                let row = row_base + lane;
-                                if row >= rows {
-                                    break;
-                                }
-                                // The sum is even: see the module documentation.
-                                let b = bias[row];
-                                let out = &mut stage[row * SPAN + col + src_base..][..n];
-                                for (d, &c) in out.iter_mut().zip(&cells[..n]) {
-                                    *d = (i64::from(c) + b) >> 1;
-                                }
-                            }
-                        }
                     }
                 }
                 for (row, run) in stage.chunks_exact(SPAN).enumerate() {
