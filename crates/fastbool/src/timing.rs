@@ -23,12 +23,11 @@ impl Timings {
         self.phases
             .iter()
             .filter(|(p, _)| *p == phase)
-            .map(|(_, ms)| ms)
-            .sum()
+            .fold(0.0, |acc, (_, ms)| acc + ms)
     }
 
     /// Total milliseconds over every phase.
     pub fn total(&self) -> f64 {
-        self.phases.iter().map(|(_, ms)| ms).sum()
+        self.phases.iter().fold(0.0, |acc, (_, ms)| acc + ms)
     }
 }

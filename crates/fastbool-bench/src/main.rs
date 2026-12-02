@@ -1,37 +1,57 @@
-//! Time one FastBool (or baseline) reduction and print a JSONL row.
+//! Time the FastBool and baseline reductions for one prime and size, and
+//! print one JSONL row per run.
 //!
 //! ```text
-//! fastbool-bench [--prime p64|p128] [--log-n N] [--mode fastbool|baseline]
-//!                [--machine NAME] [--seed S]
+//! fastbool-bench --prime p64|p128 --log-n N [--params-dir params]
+//!                [--variants fastbool,baseline,oracle] [--reps 5] [--seed S]
+//!                [--commit HASH] [--machine NAME]
 //! ```
 //!
-//! The prover time covers sampling the projection, the forward pass and
-//! the sumcheck; the verifier time covers the round checks and evaluating
-//! the projection weight from the seed. Neither includes a polynomial
-//! commitment: the transcript absorbs a fixed 32-byte stand-in.
-//! The thread count follows `RAYON_NUM_THREADS` when built with the
-//! `parallel` feature, and is 1 otherwise.
-use fastbool::field::{Prime, P128, P64};
-use fastbool::kernels::dispatch;
-use fastbool::{baseline, sumcheck, BitVec, Parameters, Transcript, Witness};
-use std::process::ExitCode;
-use std::time::Instant;
+//! Each variant runs once as a warmup and then `--reps` measured times.
+//! Repetition `k` runs the variants in the listed order rotated by `k`, and
+//! every variant in a repetition reads the source from the same seed. The
+//! source is one byte per bit with density 1/2, regenerated from the seed
+//! before each run (untimed) and freed right after packing or pattern
+//! gathering (untimed), so the largest sizes fit in memory.
+//!
+//! - `fastbool` records `pack`, `sample`, `forward` and `sumcheck` for the
+//!   prover, and `sample` and `rest` for the verifier.
+//! - `baseline` records `startup` (pattern gather, histogram, three
+//!   rounds, table lookups) and `dense` for the prover, and the verifier
+//!   total.
+//! - `oracle` evaluates the source's multilinear extension at a point
+//!   directly, in O(n): one fold from the bytes, then dense folds.
+//!
+//! The warmup checks every claim against the oracle when `n <= 2^28`.
+//! Neither protocol includes a polynomial commitment: the transcript
+//! absorbs a fixed 32-byte stand-in. The kernels run on one thread.
+use fastbool::field::{Field, Prime, P128, P64};
+use fastbool::kernels::{dispatch, field};
+use fastbool::{baseline, sumcheck, BitVec, Parameters, Timings, Transcript, Witness};
+use std::process::{Command, ExitCode};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct Args {
     prime: String,
     log_n: usize,
-    mode: String,
-    machine: String,
+    params_dir: String,
+    variants: Vec<String>,
+    reps: usize,
     seed: u64,
+    commit: String,
+    machine: String,
 }
 
 fn parse() -> Result<Args, String> {
     let mut args = Args {
         prime: "p64".into(),
         log_n: 20,
-        mode: "fastbool".into(),
-        machine: default_machine(),
+        params_dir: "params".into(),
+        variants: vec!["fastbool".into(), "baseline".into()],
+        reps: 5,
         seed: 1,
+        commit: "unknown".into(),
+        machine: command("sysctl", &["-n", "machdep.cpu.brand_string"]),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -39,22 +59,22 @@ fn parse() -> Result<Args, String> {
         match flag.as_str() {
             "--prime" => args.prime = value,
             "--log-n" => args.log_n = value.parse().map_err(|e| format!("--log-n: {e}"))?,
-            "--mode" => args.mode = value,
-            "--machine" => args.machine = value,
+            "--params-dir" => args.params_dir = value,
+            "--variants" => args.variants = value.split(',').map(str::to_string).collect(),
+            "--reps" => args.reps = value.parse().map_err(|e| format!("--reps: {e}"))?,
             "--seed" => args.seed = value.parse().map_err(|e| format!("--seed: {e}"))?,
+            "--commit" => args.commit = value,
+            "--machine" => args.machine = value,
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
     Ok(args)
 }
 
-/// The CPU name on macOS, else `FASTBOOL_MACHINE`, else "unknown".
-fn default_machine() -> String {
-    if let Ok(name) = std::env::var("FASTBOOL_MACHINE") {
-        return name;
-    }
-    std::process::Command::new("sysctl")
-        .args(["-n", "machdep.cpu.brand_string"])
+/// Trimmed stdout of a command, or "unknown".
+fn command(program: &str, args: &[&str]) -> String {
+    Command::new(program)
+        .args(args)
         .output()
         .ok()
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -63,76 +83,221 @@ fn default_machine() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// Deterministic pseudo-random bits (splitmix64).
-fn random_bits(log_n: usize, seed: u64) -> BitVec {
-    let mut state = seed;
-    let words = (0..(1usize << log_n).div_ceil(64))
-        .map(|_| {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        })
+/// The 1-, 5- and 15-minute load averages, from `sysctl vm.loadavg`.
+fn load() -> String {
+    let raw = command("sysctl", &["-n", "vm.loadavg"]);
+    let nums: Vec<&str> = raw
+        .trim_matches(|c| c == '{' || c == '}' || c == ' ')
+        .split_whitespace()
         .collect();
-    BitVec::from_words(words, 1 << log_n).expect("log_n >= 6")
+    format!("[{}]", nums.join(","))
 }
 
-fn milliseconds(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1e3
+fn unix_time() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Run once and return `(prover_ms, verifier_ms)`.
-fn run<P: Prime>(args: &Args) -> Result<(f64, f64), String> {
-    let commitment = [0u8; 32];
-    let witness = Witness::<P::F>::Bits(random_bits(args.log_n, args.seed));
-    let domain = b"fastbool-bench";
-    match args.mode.as_str() {
+/// `2^log_n` pseudo-random bits, one per byte (splitmix64, density 1/2).
+fn source_bytes(log_n: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    let mut bytes = vec![0u8; 1 << log_n];
+    for chunk in bytes.chunks_exact_mut(64) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        for (j, b) in chunk.iter_mut().enumerate() {
+            *b = ((z >> j) & 1) as u8;
+        }
+    }
+    bytes
+}
+
+/// `s~(point)` for a byte-per-bit source, binding the top bit first.
+fn oracle<P: Prime>(bytes: &[u8], point: &[P::E]) -> P::E {
+    let half = bytes.len() / 2;
+    let r = point[0];
+    // (lo, hi) in {0,1}^2 folds to lo + r (hi - lo).
+    let table = [P::E::ZERO, r, P::E::ONE - r, P::E::ONE];
+    let mut xs: Vec<P::E> = bytes[..half]
+        .iter()
+        .zip(&bytes[half..])
+        .map(|(&lo, &hi)| table[usize::from(2 * lo + hi)])
+        .collect();
+    for &r in &point[1..] {
+        field::fold(&mut xs, r);
+    }
+    xs[0]
+}
+
+/// One timed run: prover and verifier phases in milliseconds, plus
+/// variant-specific fields for the JSONL row.
+struct Run {
+    prover: Timings,
+    verifier: Timings,
+    extra: String,
+}
+
+const DOMAIN: &[u8] = b"fastbool-bench";
+const COMMITMENT: [u8; 32] = [0; 32];
+
+fn run<P: Prime>(
+    variant: &str,
+    params: &Parameters,
+    seed: u64,
+    check: bool,
+) -> Result<Run, String> {
+    let log_n = params.log_n;
+    let bytes = source_bytes(log_n, seed);
+    let mut prover = Timings::default();
+    let mut verifier = Timings::default();
+    let check_claim = |claim: &fastbool::OpeningClaim<P::E>| -> Result<(), String> {
+        if check && oracle::<P>(&source_bytes(log_n, seed), &claim.point) != claim.value {
+            return Err(format!("{variant}: the claim does not open to the source"));
+        }
+        Ok(())
+    };
+    let extra = match variant {
         "fastbool" => {
-            let params = Parameters::balanced(args.log_n).map_err(|e| e.to_string())?;
             let startup = params.default_startup();
-            let start = Instant::now();
-            let (proof, claim) = sumcheck::prove_reduction::<P>(
-                &params,
+            let bits = prover
+                .time("pack", || BitVec::from_bytes(&bytes))
+                .map_err(|e| e.to_string())?;
+            drop(bytes);
+            let witness = Witness::<P::F>::Bits(bits);
+            let (proof, claim) = sumcheck::prove_reduction_timed::<P>(
+                params,
                 &witness,
-                &commitment,
+                &COMMITMENT,
                 startup,
-                &mut Transcript::new(domain),
+                &mut Transcript::new(DOMAIN),
+                &mut prover,
             )
             .map_err(|e| e.to_string())?;
-            let prover = milliseconds(start);
-            let start = Instant::now();
-            let checked = sumcheck::verify_reduction::<P>(
-                &params,
-                &commitment,
+            drop(witness);
+            let checked = sumcheck::verify_reduction_timed::<P>(
+                params,
+                &COMMITMENT,
                 &proof,
-                &mut Transcript::new(domain),
+                &mut Transcript::new(DOMAIN),
+                &mut verifier,
             )
             .map_err(|e| e.to_string())?;
-            let verifier = milliseconds(start);
-            assert_eq!(claim, checked);
-            Ok((prover, verifier))
+            if claim != checked {
+                return Err("fastbool: prover and verifier claims differ".into());
+            }
+            check_claim(&claim)?;
+            format!("\"startup_depth\":{startup}")
         }
         "baseline" => {
-            let start = Instant::now();
-            let (proof, claim) =
-                baseline::prove_reduction::<P>(&witness, &commitment, &mut Transcript::new(domain))
-                    .map_err(|e| e.to_string())?;
-            let prover = milliseconds(start);
-            let start = Instant::now();
-            let checked = baseline::verify_reduction::<P>(
-                args.log_n,
-                &commitment,
-                &proof,
-                &mut Transcript::new(domain),
+            let patterns = prover
+                .time("startup", || baseline::patterns_from_bytes(&bytes))
+                .map_err(|e| e.to_string())?;
+            drop(bytes);
+            let (proof, claim) = baseline::prove_patterns_timed::<P>(
+                patterns,
+                log_n,
+                &COMMITMENT,
+                &mut Transcript::new(DOMAIN),
+                &mut prover,
             )
             .map_err(|e| e.to_string())?;
-            let verifier = milliseconds(start);
-            assert_eq!(claim, checked);
-            Ok((prover, verifier))
+            let checked = verifier
+                .time("rest", || {
+                    baseline::verify_reduction::<P>(
+                        log_n,
+                        &COMMITMENT,
+                        &proof,
+                        &mut Transcript::new(DOMAIN),
+                    )
+                })
+                .map_err(|e| e.to_string())?;
+            if claim != checked {
+                return Err("baseline: prover and verifier claims differ".into());
+            }
+            check_claim(&claim)?;
+            format!("\"pattern_rounds\":{}", baseline::PATTERN_ROUNDS)
         }
-        other => Err(format!("unknown mode {other}")),
+        "oracle" => {
+            let point = Transcript::new(b"fastbool-bench-oracle")
+                .challenge_vector::<P::F, P::E>(b"point", log_n);
+            let start = Instant::now();
+            let value = oracle::<P>(&bytes, &point);
+            prover
+                .phases
+                .push(("evaluate", start.elapsed().as_secs_f64() * 1e3));
+            std::hint::black_box(value);
+            String::new()
+        }
+        other => return Err(format!("unknown variant {other}")),
+    };
+    Ok(Run {
+        prover,
+        verifier,
+        extra,
+    })
+}
+
+fn phases_json(t: &Timings) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for (p, _) in &t.phases {
+        if !names.contains(p) {
+            names.push(p);
+        }
     }
+    let fields: Vec<String> = names
+        .iter()
+        .map(|p| format!("\"{p}\":{:.4}", t.get(p)))
+        .collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+fn bench<P: Prime>(args: &Args, rustc: &str) -> Result<(), String> {
+    let path = format!("{}/{}/n{}.json", args.params_dir, args.prime, args.log_n);
+    let json = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let params = Parameters::from_json::<P::F>(&json).map_err(|e| e.to_string())?;
+    if params.log_n != args.log_n {
+        return Err(format!("{path} is for log_n = {}", params.log_n));
+    }
+    let check = args.log_n <= 28;
+    let variants = &args.variants;
+    // Repetition 0 is the warmup; it runs each variant once.
+    for rep in 0..=args.reps {
+        let seed = args.seed.wrapping_mul(1_000_003).wrapping_add(rep as u64);
+        for k in 0..variants.len() {
+            let variant = &variants[(k + rep) % variants.len()];
+            let load_before = load();
+            let started = unix_time();
+            let out = run::<P>(variant, &params, seed, check && rep == 0)?;
+            let finished = unix_time();
+            let extra = if out.extra.is_empty() {
+                String::new()
+            } else {
+                format!(",{}", out.extra)
+            };
+            println!(
+                "{{\"variant\":\"{variant}\",\"prime\":\"{}\",\"log_n\":{},\"rep\":{},\"warmup\":{},\"order\":{k},\"seed\":{seed},\"prover_ms\":{:.4},\"verifier_ms\":{:.4},\"prover_phases\":{},\"verifier_phases\":{}{extra},\"checked\":{},\"backend\":\"{}\",\"threads\":1,\"machine\":\"{}\",\"rustc\":\"{}\",\"commit\":\"{}\",\"started\":{started:.3},\"finished\":{finished:.3},\"load_before\":{load_before},\"load_after\":{}}}",
+                args.prime,
+                args.log_n,
+                rep,
+                rep == 0,
+                out.prover.total(),
+                out.verifier.total(),
+                phases_json(&out.prover),
+                phases_json(&out.verifier),
+                check && rep == 0 && variant != "oracle",
+                dispatch::backend().name(),
+                args.machine.replace('"', "'"),
+                rustc.replace('"', "'"),
+                args.commit,
+                load(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -143,41 +308,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let rustc = command("rustc", &["--version"]);
     let result = match args.prime.as_str() {
-        "p64" => run::<P64>(&args),
-        "p128" => run::<P128>(&args),
+        "p64" => bench::<P64>(&args, &rustc),
+        "p128" => bench::<P128>(&args, &rustc),
         other => Err(format!("unknown prime {other}")),
     };
     match result {
-        Ok((prover, verifier)) => {
-            println!(
-                "{{\"machine\":\"{}\",\"backend\":\"{}\",\"threads\":{},\"mode\":\"{}\",\"prime\":\"{}\",\"log_n\":{},\"prover_ms\":{:.3},\"verifier_ms\":{:.3},\"peak_rss_bytes\":null}}",
-                args.machine.replace('"', "'"),
-                dispatch::backend().name(),
-                threads(),
-                args.mode,
-                args.prime,
-                args.log_n,
-                prover,
-                verifier
-            );
-            ExitCode::SUCCESS
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fastbool-bench: {e}");
             ExitCode::FAILURE
         }
-    }
-}
-
-/// Worker threads the kernels may use.
-fn threads() -> usize {
-    if cfg!(feature = "parallel") {
-        std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-    } else {
-        1
     }
 }
