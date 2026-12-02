@@ -61,7 +61,7 @@ fn parse() -> Result<Args, String> {
         reps: 5,
         seed: 1,
         commit: "unknown".into(),
-        machine: command("sysctl", &["-n", "machdep.cpu.brand_string"]),
+        machine: machine(),
         memory: false,
     };
     let mut it = std::env::args().skip(1);
@@ -95,14 +95,43 @@ fn command(program: &str, args: &[&str]) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// The 1-, 5- and 15-minute load averages, from `sysctl vm.loadavg`.
+/// The CPU model: `sysctl machdep.cpu.brand_string` on macOS, the
+/// `model name` line of `/proc/cpuinfo` on Linux.
+fn machine() -> String {
+    if cfg!(target_os = "macos") {
+        return command("sysctl", &["-n", "machdep.cpu.brand_string"]);
+    }
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|info| {
+            info.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, name)| name.trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// The 1-, 5- and 15-minute load averages as a JSON array: from
+/// `sysctl vm.loadavg` on macOS, `/proc/loadavg` on Linux, and `null` when
+/// neither is readable.
 fn load() -> String {
-    let raw = command("sysctl", &["-n", "vm.loadavg"]);
+    let raw = if cfg!(target_os = "macos") {
+        command("sysctl", &["-n", "vm.loadavg"])
+    } else {
+        std::fs::read_to_string("/proc/loadavg").unwrap_or_default()
+    };
     let nums: Vec<&str> = raw
         .trim_matches(|c| c == '{' || c == '}' || c == ' ')
         .split_whitespace()
+        .take(3)
+        .filter(|x| x.parse::<f64>().is_ok())
         .collect();
-    format!("[{}]", nums.join(","))
+    if nums.len() == 3 {
+        format!("[{}]", nums.join(","))
+    } else {
+        "null".into()
+    }
 }
 
 fn unix_time() -> f64 {

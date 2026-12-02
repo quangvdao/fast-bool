@@ -187,7 +187,8 @@ pub fn dense_layer_i64(
 /// See [`reference::xor_gram`].
 pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
     match backend() {
-        Backend::Reference | Backend::Portable => reference::xor_gram(blocks),
+        Backend::Reference => reference::xor_gram(blocks),
+        Backend::Portable => bits::xor_gram(blocks),
         #[cfg(target_arch = "aarch64")]
         Backend::Sme2 => {
             crate::sme::xor_gram(blocks).unwrap_or_else(|| crate::neon::xor_gram(blocks))
@@ -195,7 +196,7 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
         #[cfg(target_arch = "aarch64")]
         Backend::Neon => crate::neon::xor_gram(blocks),
         #[cfg(not(target_arch = "aarch64"))]
-        _ => reference::xor_gram(blocks),
+        _ => bits::xor_gram(blocks),
     }
 }
 

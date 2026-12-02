@@ -12,48 +12,66 @@ use fastbool_field::{ExtensionField, Field, PrimeField};
 /// eight, tabulates the 256 subset sums of each group, and builds each
 /// output from one table entry per group, indexed by the byte of source
 /// bits at that position. Needs `n / weights.len()` to be a multiple of 64.
+///
+/// Each table entry is stored as four 32-bit limbs ([`Field::to_limbs`]).
+/// An output adds the limbs of its entries into four 64-bit sums, which the
+/// compiler vectorizes, and is rebuilt once with [`Field::from_limb_sums`].
+/// A tile first transposes 64 words of every group's rows, reading each row
+/// sequentially, and then sums group by group.
 pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
+    const TILE_WORDS: usize = 64;
     let count = weights.len();
     assert!(count > 0 && n % count == 0);
     let tail = n / count;
     assert!(tail % 64 == 0, "materialize needs whole-word blocks");
+    assert!(words.len() * 64 >= n);
     let tail_words = tail / 64;
     let groups = count.div_ceil(8);
-    let mut tables = vec![E::ZERO; groups * 256];
-    for (g, table) in tables.chunks_mut(256).enumerate() {
-        let w = &weights[8 * g..(8 * g + 8).min(count)];
-        for m in 1..256usize {
-            let low = m.trailing_zeros() as usize;
-            table[m] = if low < w.len() {
-                table[m & (m - 1)] + w[low]
-            } else {
-                table[m & (m - 1)]
-            };
-        }
-    }
+    let tables: Vec<[[u32; 4]; 256]> = weights
+        .chunks(8)
+        .map(|w| {
+            let mut sums = [E::ZERO; 256];
+            for m in 1..(1usize << w.len()) {
+                sums[m] = sums[m & (m - 1)] + w[m.trailing_zeros() as usize];
+            }
+            sums.map(E::to_limbs)
+        })
+        .collect();
     let mut xs = Vec::with_capacity(tail);
-    let mut wide = [E::Wide::default(); 64];
-    for wi in 0..tail_words {
-        wide.fill(E::Wide::default());
+    let mut masks = vec![[0u8; 64]; groups * TILE_WORDS];
+    let mut nonzero = vec![false; groups * TILE_WORDS];
+    let mut live = Vec::with_capacity(groups);
+    for first in (0..tail_words).step_by(TILE_WORDS) {
+        let tile_words = TILE_WORDS.min(tail_words - first);
         for g in 0..groups {
-            let rows: [u64; 8] = std::array::from_fn(|k| {
-                let u = 8 * g + k;
-                if u < count {
-                    words[u * tail_words + wi]
-                } else {
-                    0
+            let row_count = (count - 8 * g).min(8);
+            for lw in 0..tile_words {
+                let mut rows = [0u64; 8];
+                for (k, row) in rows.iter_mut().enumerate().take(row_count) {
+                    *row = words[(8 * g + k) * tail_words + first + lw];
                 }
-            });
-            if rows == [0; 8] {
-                continue;
-            }
-            let table = &tables[g * 256..][..256];
-            let bytes = byte_columns(&rows);
-            for (acc, &b) in wide.iter_mut().zip(&bytes) {
-                E::wide_add(acc, table[b as usize]);
+                let any = rows != [0; 8];
+                nonzero[g * TILE_WORDS + lw] = any;
+                if any {
+                    masks[g * TILE_WORDS + lw] = byte_columns(&rows);
+                }
             }
         }
-        xs.extend(wide.iter().map(|&w| E::wide_value(w)));
+        for lw in 0..tile_words {
+            live.clear();
+            live.extend((0..groups).filter(|&g| nonzero[g * TILE_WORDS + lw]));
+            let mut sums = [[0u64; 4]; 64];
+            for &g in &live {
+                let table = &tables[g];
+                for (sum, &m) in sums.iter_mut().zip(&masks[g * TILE_WORDS + lw]) {
+                    let limbs = &table[usize::from(m)];
+                    for (s, &l) in sum.iter_mut().zip(limbs) {
+                        *s += u64::from(l);
+                    }
+                }
+            }
+            xs.extend(sums.iter().map(|&s| E::from_limb_sums(s)));
+        }
     }
     xs
 }

@@ -134,24 +134,88 @@ impl TernaryPlanes {
     }
 }
 
+/// Bytes of plane words that one pass of [`first_layer_planes`] keeps hot:
+/// both planes of every row over one range of words. 768 KiB fits the
+/// per-core L2 cache of current x86 server cores.
+const PLANE_CHUNK_BYTES: usize = 768 << 10;
+
 /// First layer from planes, portable: `out[row * blocks + b]` is row `row`
 /// dotted with source block `b` (`blocks = source.len() / words`).
+///
+/// The loops read the source once. The outer loop splits the words of a
+/// row into ranges whose planes, over all rows, fit in L2. Within a range,
+/// tiles of four rows by four source blocks share each load of a source
+/// word across four rows and each load of a plane word across four blocks,
+/// and the compiler vectorizes the word loop of a tile.
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     let words = planes.words;
-    assert_eq!(source.len() % words, 0);
+    assert!(words > 0 && source.len() % words == 0);
     let blocks = source.len() / words;
-    assert_eq!(out.len(), planes.rows * blocks);
-    for row in 0..planes.rows {
-        let inactive = &planes.inactive[row * words..][..words];
-        let negative = &planes.negative[row * words..][..words];
-        let bias = planes.negative_counts[row] as i64;
-        for (b, value) in out[row * blocks..][..blocks].iter_mut().enumerate() {
-            let x = &source[b * words..][..words];
-            let mut count = 0u64;
-            for k in 0..words {
-                count += u64::from(((x[k] & !inactive[k]) ^ negative[k]).count_ones());
+    let rows = planes.rows;
+    assert_eq!(out.len(), rows * blocks);
+    for (row, out) in out.chunks_mut(blocks.max(1)).enumerate() {
+        out.fill(-(planes.negative_counts[row] as i64));
+    }
+    let chunk = (PLANE_CHUNK_BYTES / (16 * rows.max(1)) / 8 * 8).clamp(8, words.max(8));
+    for first in (0..words).step_by(chunk) {
+        let len = chunk.min(words - first);
+        let range = Range { first, len };
+        let mut b = 0;
+        while b < blocks {
+            let s = if b + 4 <= blocks { 4 } else { 1 };
+            let mut row = 0;
+            while row < rows {
+                let r = if row + 4 <= rows { 4 } else { 1 };
+                match (r, s) {
+                    (4, 4) => tile::<4, 4>(planes, source, blocks, row, b, range, out),
+                    (4, 1) => tile::<4, 1>(planes, source, blocks, row, b, range, out),
+                    (1, 4) => tile::<1, 4>(planes, source, blocks, row, b, range, out),
+                    _ => tile::<1, 1>(planes, source, blocks, row, b, range, out),
+                }
+                row += r;
             }
-            *value = count as i64 - bias;
+            b += s;
+        }
+    }
+}
+
+/// A range of words within each row and block.
+#[derive(Clone, Copy)]
+struct Range {
+    first: usize,
+    len: usize,
+}
+
+/// Add the counts of rows `row..row + R` against blocks `b..b + S` over
+/// the words in `range` to `out`.
+#[inline(always)]
+fn tile<const R: usize, const S: usize>(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    blocks: usize,
+    row: usize,
+    b: usize,
+    range: Range,
+    out: &mut [i64],
+) {
+    let (words, len) = (planes.words, range.len);
+    let x: [&[u64]; S] = std::array::from_fn(|s| &source[(b + s) * words + range.first..][..len]);
+    let inactive: [&[u64]; R] =
+        std::array::from_fn(|r| &planes.inactive[(row + r) * words + range.first..][..len]);
+    let negative: [&[u64]; R] =
+        std::array::from_fn(|r| &planes.negative[(row + r) * words + range.first..][..len]);
+    let mut counts = [[0u64; S]; R];
+    for k in 0..len {
+        for r in 0..R {
+            let (a, n) = (inactive[r][k], negative[r][k]);
+            for s in 0..S {
+                counts[r][s] += u64::from(((x[s][k] & !a) ^ n).count_ones());
+            }
+        }
+    }
+    for r in 0..R {
+        for s in 0..S {
+            out[(row + r) * blocks + b + s] += counts[r][s] as i64;
         }
     }
 }

@@ -73,6 +73,62 @@ pub fn bit_planes64(bytes: &[u8]) -> [u64; 8] {
     planes
 }
 
+/// Bytes of block words that one pass of [`xor_gram`] keeps hot: every
+/// block over one range of words, small enough for a per-core L2 cache.
+const GRAM_CHUNK_BYTES: usize = 256 << 10;
+
+/// See [`crate::reference::xor_gram`].
+///
+/// The loops read each block once. The outer loop splits the words into
+/// ranges whose slices, over all blocks, fit in L2. Within a range, tiles
+/// of four blocks by four blocks on or above the diagonal share each load
+/// across four distances, and the compiler vectorizes the word loop of a
+/// tile. The lower triangle is copied from the upper one at the end.
+pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
+    let k = blocks.len();
+    let mut gram = vec![0u64; k * k];
+    let Some(first) = blocks.first() else {
+        return gram;
+    };
+    let words = first.len();
+    assert!(blocks.iter().all(|b| b.len() == words), "blocks must have equal length");
+    let chunk = (GRAM_CHUNK_BYTES / (8 * k) / 8 * 8).clamp(8, words.max(8));
+    for start in (0..words).step_by(chunk) {
+        let len = chunk.min(words - start);
+        for u0 in (0..k).step_by(4) {
+            // Clamp past the last block; those entries are not stored.
+            let a: [&[u64]; 4] = std::array::from_fn(|i| &blocks[(u0 + i).min(k - 1)][start..][..len]);
+            for v0 in (u0..k).step_by(4) {
+                let c: [&[u64]; 4] =
+                    std::array::from_fn(|j| &blocks[(v0 + j).min(k - 1)][start..][..len]);
+                let mut d = [[0u64; 4]; 4];
+                for w in 0..len {
+                    for i in 0..4 {
+                        let x = a[i][w];
+                        for j in 0..4 {
+                            d[i][j] += u64::from((x ^ c[j][w]).count_ones());
+                        }
+                    }
+                }
+                for (i, row) in d.iter().enumerate() {
+                    for (j, &dist) in row.iter().enumerate() {
+                        let (u, v) = (u0 + i, v0 + j);
+                        if u <= v && v < k {
+                            gram[u * k + v] += dist;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for u in 0..k {
+        for v in u + 1..k {
+            gram[v * k + u] = gram[u * k + v];
+        }
+    }
+    gram
+}
+
 /// Byte patterns of eight words: bit `u` of `out[p]` is bit `p` of
 /// `rows[u]`.
 #[inline]
