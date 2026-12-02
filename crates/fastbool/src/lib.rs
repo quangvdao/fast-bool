@@ -33,6 +33,7 @@ pub mod transcript;
 pub mod witness;
 
 pub use fastbool_field as field;
+pub use fastbool_kernels as kernels;
 pub use opening::{Commitment, MockCommitment};
 pub use params::Parameters;
 pub use projection::Projection;
