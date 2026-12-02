@@ -225,6 +225,31 @@ mod tests {
     }
 
     #[test]
+    fn pattern_gather_matches_on_every_backend() {
+        use crate::dispatch;
+        // 16 slices of 8 bytes (the scalar fallback) and of 64 bytes.
+        for n in [128usize, 1024] {
+            let bytes: Vec<u8> = words(n, 21)
+                .iter()
+                .flat_map(|&w| (0..64).map(move |i| (w >> i & 1) as u8))
+                .take(n)
+                .collect();
+            let expected = crate::bits::gather_patterns16(&bytes).unwrap();
+            for (t, &p) in expected.iter().enumerate() {
+                for u in 0..16 {
+                    assert_eq!(u16::from(bytes[u * n / 16 + t]), p >> u & 1);
+                }
+            }
+            let mut bad = bytes.clone();
+            bad[n - 1] = 2;
+            each_backend(|b| {
+                assert_eq!(dispatch::gather_patterns16(&bytes).unwrap(), expected, "{}", b.name());
+                assert!(dispatch::gather_patterns16(&bad).is_none(), "{}", b.name());
+            });
+        }
+    }
+
+    #[test]
     fn field_kernels_match_plain_arithmetic() {
         use crate::field::*;
         use crate::planes::selectors_to_coeffs;

@@ -14,6 +14,12 @@ The published baseline is `baseline` (four pattern rounds);
 rounds) at n = 2^PHASE_N only appear in a comment, as the depth check. Peak-memory rows (`"memory": true`) give
 `fb-peak-mib-P-N` and `base-peak-mib-P-N`: the prover process's maximum
 resident set size in MiB, including the byte-per-bit source.
+
+`--backends ROWS.jsonl` adds a comparison across kernel backends (sme2,
+neon, portable) at n = 2^PHASE_N: `B-fb-prover-P`, `B-base-prover-P`
+(medians, rounded for prose) and `B-speedup-P` for backend B and prime P,
+plus `B-speedup-P-floor` as a word. The main rows must all use one
+backend, which `backend` records.
 """
 
 import glob
@@ -78,8 +84,13 @@ def rounded(ms):
 
 def main(argv):
     out_path = os.path.join(ROOT, "results/bench/numbers.tex")
-    if argv[:1] == ["--out"]:
-        out_path, argv = argv[1], argv[2:]
+    backend_path = None
+    while argv[:1] in (["--out"], ["--backends"]):
+        if argv[0] == "--out":
+            out_path = argv[1]
+        else:
+            backend_path = argv[1]
+        argv = argv[2:]
     paths = argv or sorted(glob.glob(os.path.join(ROOT, "results/bench/*.jsonl")))
     rows, memory = load(paths)
     groups = {}
@@ -92,6 +103,10 @@ def main(argv):
 
     out = {}
     first = rows[0]
+    backends = {r.get("backend") for r in rows}
+    if len(backends) != 1:
+        sys.exit(f"the main rows use several backends: {sorted(map(str, backends))}")
+    out["backend"] = str(backends.pop())
     out["machine"] = first["machine"]
     match = re.search(r"\d+\.\d+\.\d+", first["rustc"])
     out["rustc"] = match.group(0) if match else first["rustc"]
@@ -167,6 +182,24 @@ def main(argv):
                 if (variant, prime, n) in peaks:
                     mib = max(peaks[(variant, prime, n)]) / 2**20
                     out[f"{short}-peak-mib-{prime}-{n}"] = f"{mib:.0f}"
+
+    if backend_path:
+        extra, _ = load([backend_path])
+        by = {}
+        for r in extra:
+            if r["log_n"] == PHASE_N:
+                by.setdefault((r["backend"], r["variant"], r["prime"]), []).append(r["prover_ms"])
+        for b in ["sme2", "neon", "portable"]:
+            for prime in PRIMES:
+                if (b, "fastbool", prime) not in by or (b, "baseline", prime) not in by:
+                    continue
+                fb = statistics.median(by[(b, "fastbool", prime)])
+                base_ms = statistics.median(by[(b, "baseline", prime)])
+                out[f"{b}-fb-prover-{prime}"] = rounded(fb)
+                out[f"{b}-base-prover-{prime}"] = rounded(base_ms)
+                out[f"{b}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
+                out[f"{b}-speedup-{prime}-floor"] = number_word(math.floor(base_ms / fb))
+        paths = paths + [backend_path]
 
     path = out_path
     with open(path, "w") as f:

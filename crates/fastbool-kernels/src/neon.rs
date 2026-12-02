@@ -367,3 +367,37 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     }
     xs
 }
+
+/// [`crate::bits::gather_patterns16`] with NEON: each step loads 16 bytes
+/// from each of the 16 slices and writes 16 patterns.
+pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
+    let tail = bytes.len() / 16;
+    if tail % 16 != 0 {
+        return crate::bits::gather_patterns16(bytes);
+    }
+    let mut out = vec![0u16; tail];
+    let src = bytes.as_ptr();
+    let dst = out.as_mut_ptr().cast::<u8>();
+    // SAFETY: NEON is part of the AArch64 baseline. Each load reads bytes
+    // `u * tail + t .. u * tail + t + 16` with `u < 16` and `t + 16 <= tail`,
+    // inside `bytes`. Each store writes the 32 bytes of `out[t..t + 16]`.
+    // Interleaving `lo` and `hi` gives little-endian `u16` patterns.
+    let bad = unsafe {
+        let mut bad = vdupq_n_u8(0);
+        for t in (0..tail).step_by(16) {
+            let mut lo = vdupq_n_u8(0);
+            let mut hi = vdupq_n_u8(0);
+            for u in 0..8 {
+                let x = vld1q_u8(src.add(u * tail + t));
+                let y = vld1q_u8(src.add((u + 8) * tail + t));
+                bad = vorrq_u8(bad, vorrq_u8(x, y));
+                let shift = vdupq_n_s8(u as i8);
+                lo = vorrq_u8(lo, vshlq_u8(x, shift));
+                hi = vorrq_u8(hi, vshlq_u8(y, shift));
+            }
+            vst2q_u8(dst.add(2 * t), uint8x16x2_t(lo, hi));
+        }
+        vmaxvq_u8(bad)
+    };
+    (bad <= 1).then_some(out)
+}

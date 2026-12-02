@@ -30,7 +30,7 @@ use crate::transcript::Transcript;
 use crate::witness::Witness;
 use crate::Error;
 use fastbool_field::{Field, Prime};
-use fastbool_kernels::{bits, field};
+use fastbool_kernels::{bits, dispatch, field};
 
 /// Rounds answered from the pattern histogram in the default prover: four
 /// rounds (16-bit patterns, 2^15 bins, 65,536-entry table), which leave
@@ -41,8 +41,11 @@ pub const PATTERN_ROUNDS: usize = 4;
 const LOW_BITS: usize = 12;
 
 /// Address bits covered by the inner `eq` table of a histogram with
-/// 32,768 bins: blocks long enough that few bins repeat per block.
-const WIDE_LOW_BITS: usize = 16;
+/// 32,768 bins. Each block of `2^WIDE_LOW_BITS` patterns ends with one
+/// multiplication per bin, so blocks much longer than the bin count keep
+/// those multiplications rare: at `n = 2^30`, blocks of `2^20` patterns
+/// make the histogram about five times faster than blocks of `2^16`.
+const WIDE_LOW_BITS: usize = 20;
 
 /// The baseline messages, without the commitment opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,27 +114,18 @@ fn histogram<E: Field, Pt: Pattern>(patterns: &[Pt], tau_tail: &[E]) -> Vec<E> {
         }
         return h;
     }
-    // Many bins: sum each block into the bins it touches, then scale only
-    // those by the block's outer weight.
+    // Many bins: blocks of `2^WIDE_LOW_BITS` patterns touch nearly every
+    // bin, so scale every bin once per block.
     let (high, low) = split_eq(tau_tail, WIDE_LOW_BITS);
     let mut local = vec![E::Wide::default(); bins];
-    let mut seen = vec![false; bins];
-    let mut touched = Vec::with_capacity(bins.min(low.len()));
     for (block, &outer) in patterns.chunks_exact(low.len()).zip(&high) {
         for (&p, &w) in block.iter().zip(&low) {
-            let c = p.class();
-            if !seen[c] {
-                seen[c] = true;
-                touched.push(c);
-            }
-            E::wide_add(&mut local[c], w);
+            E::wide_add(&mut local[p.class()], w);
         }
-        for &c in &touched {
-            h[c] += outer * E::wide_value(local[c]);
-            local[c] = E::Wide::default();
-            seen[c] = false;
+        for (bin, sum) in h.iter_mut().zip(local.iter_mut()) {
+            *bin += outer * E::wide_value(*sum);
+            *sum = E::Wide::default();
         }
-        touched.clear();
     }
     h
 }
@@ -309,7 +303,7 @@ pub fn patterns_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, Error> {
 /// startup (see [`fastbool_kernels::bits::gather_patterns16`]).
 pub fn patterns16_from_bytes(bytes: &[u8]) -> Result<Vec<u16>, Error> {
     check_length(bytes.len(), 4)?;
-    bits::gather_patterns16(bytes).ok_or_else(|| Error::Input("an entry is not a bit".into()))
+    dispatch::gather_patterns16(bytes).ok_or_else(|| Error::Input("an entry is not a bit".into()))
 }
 
 /// Prove the zero-check for a source of length `2^log_n` given by its

@@ -122,6 +122,15 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
     }
 }
 
+/// See [`bits::gather_patterns16`].
+pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
+    match backend() {
+        #[cfg(target_arch = "aarch64")]
+        Backend::Neon | Backend::Sme2 => crate::neon::gather_patterns16(bytes),
+        _ => bits::gather_patterns16(bytes),
+    }
+}
+
 /// See [`reference::first_layer`]; the caller supplies the rows as planes.
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     match backend() {
