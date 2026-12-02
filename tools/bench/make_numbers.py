@@ -54,6 +54,28 @@ def verifier(ms):
     return f"{ms:.{decimals}f}"
 
 
+def number_word(k):
+    """`k` as a word from zero to ten, as digits above."""
+    words = "zero one two three four five six seven eight nine ten".split()
+    return words[k] if 0 <= k <= 10 else str(k)
+
+
+def rounded(ms):
+    """A time for prose, with its unit: two significant digits, in
+    microseconds below 1 ms, milliseconds below 1 s, and seconds above."""
+    if ms <= 0:
+        return "0"
+    if ms < 1:
+        value, unit = ms * 1e3, r"\,\textmu s"
+    elif ms < 1e3:
+        value, unit = ms, r"\,ms"
+    else:
+        value, unit = ms / 1e3, r"\,s"
+    digits = 1 - math.floor(math.log10(value))
+    value = round(value, digits)
+    return f"{value:.{max(digits, 0)}f}{unit}"
+
+
 def main(argv):
     out_path = os.path.join(ROOT, "results/bench/numbers.tex")
     if argv[:1] == ["--out"]:
@@ -109,10 +131,13 @@ def main(argv):
                     out[stem] = fmt(statistics.median(xs))
                     out[stem + "-lo"] = fmt(min(xs))
                     out[stem + "-hi"] = fmt(max(xs))
+                    out[stem + "-rounded"] = rounded(statistics.median(xs))
             speedup = medians[("base", "prover")] / medians[("fb", "prover")]
             slowdown = medians[("fb", "verifier")] / medians[("base", "verifier")]
             out[f"prover-speedup-{prime}-{n}"] = f"{speedup:.2f}"
             out[f"verifier-slowdown-{prime}-{n}"] = f"{slowdown:.1f}"
+            # For prose such as "more than six times faster".
+            out[f"prover-speedup-{prime}-{n}-floor"] = number_word(math.floor(speedup))
 
     def phase(variant, side, name):
         g = groups[(variant, "p64", PHASE_N)]
