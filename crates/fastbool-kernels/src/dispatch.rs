@@ -300,7 +300,12 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
     let (count, words) = (blocks.len(), blocks.first().map_or(0, |b| b.len()));
     // The SME2 kernel takes whole strips of 128 words and rows of at most
     // `XOR_GRAM_MAX_WORDS`; longer rows are split even on one thread.
-    let chunk = par::chunk_len(words, 128, 128).min(1 << 25);
+    let min_words = if backend() == Backend::Sme2 && count >= 128 {
+        words.div_ceil(par::threads().min(8))
+    } else {
+        128
+    };
+    let chunk = par::chunk_len(words, min_words.max(128), 128).min(1 << 25);
     if chunk >= words {
         return gram(blocks);
     }

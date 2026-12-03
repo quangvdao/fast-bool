@@ -243,7 +243,7 @@ pub fn xor_popcount_four(a: &[u64], partners: [&[u64]; 4]) -> [u64; 4] {
 }
 
 /// 4x4 block of Hamming distances over `len` words, sharing each load across
-/// four partners and flushing byte accumulators via `vpadalq_u8` into `u16`.
+/// four partners and accumulating pairwise popcounts directly into 16-bit lanes.
 ///
 /// # Safety
 /// Every pointer in `a` and `b` must address `len` readable `u64` words.
@@ -254,33 +254,24 @@ unsafe fn xor_gram_tile4x4(a: [*const u64; 4], b: [*const u64; 4], len: usize) -
     unsafe {
         while i + 2 <= len {
             let mut tot = [[vdupq_n_u16(0); 4]; 4];
-            let mut strips = 0usize;
-            while i + 2 <= len && strips < 128 {
-                let vectors = ((len - i) / 2).min(31);
-                let mut acc = [[vdupq_n_u8(0); 4]; 4];
-                for _ in 0..vectors {
-                    let y0 = vld1q_u64(b[0].add(i));
-                    let y1 = vld1q_u64(b[1].add(i));
-                    let y2 = vld1q_u64(b[2].add(i));
-                    let y3 = vld1q_u64(b[3].add(i));
-                    let y = [y0, y1, y2, y3];
-                    for r in 0..4 {
-                        let x = vld1q_u64(a[r].add(i));
-                        for c in 0..4 {
-                            acc[r][c] = vaddq_u8(
-                                acc[r][c],
-                                vcntq_u8(vreinterpretq_u8_u64(veorq_u64(x, y[c]))),
-                            );
-                        }
-                    }
-                    i += 2;
-                }
+            // Each widening pair adds at most 16 to a 16-bit lane.
+            let vectors = ((len - i) / 2).min(4095);
+            for _ in 0..vectors {
+                let y0 = vld1q_u64(b[0].add(i));
+                let y1 = vld1q_u64(b[1].add(i));
+                let y2 = vld1q_u64(b[2].add(i));
+                let y3 = vld1q_u64(b[3].add(i));
+                let y = [y0, y1, y2, y3];
                 for r in 0..4 {
+                    let x = vld1q_u64(a[r].add(i));
                     for c in 0..4 {
-                        tot[r][c] = vpadalq_u8(tot[r][c], acc[r][c]);
+                        tot[r][c] = vpadalq_u8(
+                            tot[r][c],
+                            vcntq_u8(vreinterpretq_u8_u64(veorq_u64(x, y[c]))),
+                        );
                     }
                 }
-                strips += 1;
+                i += 2;
             }
             for r in 0..4 {
                 for c in 0..4 {
@@ -372,33 +363,18 @@ pub fn byte_columns(rows: &[u64; 8]) -> [u8; 64] {
     // SAFETY: NEON is part of the AArch64 baseline; the only memory access
     // stores 64 bytes into `out`.
     unsafe {
-        let r: [uint8x8_t; 8] = std::array::from_fn(|i| vreinterpret_u8_u64(vdup_n_u64(rows[i])));
-        let mut a = [vdup_n_u8(0); 8];
-        for p in 0..4 {
-            let z = vtrn_u8(r[2 * p], r[2 * p + 1]);
-            a[2 * p] = z.0;
-            a[2 * p + 1] = z.1;
-        }
-        let mut b = [vdup_n_u16(0); 8];
-        for base in [0, 4] {
-            for j in 0..2 {
-                let z = vtrn_u16(
-                    vreinterpret_u16_u8(a[base + j]),
-                    vreinterpret_u16_u8(a[base + j + 2]),
-                );
-                b[base + j] = z.0;
-                b[base + j + 2] = z.1;
-            }
-        }
-        let mut cols = [vdup_n_u64(0); 8];
-        for j in 0..4 {
-            let z = vtrn_u32(vreinterpret_u32_u16(b[j]), vreinterpret_u32_u16(b[j + 4]));
-            cols[j] = vreinterpret_u64_u32(z.0);
-            cols[j + 4] = vreinterpret_u64_u32(z.1);
-        }
+        let p = rows.as_ptr().cast::<u8>();
+        let table = uint8x16x4_t(
+            vld1q_u8(p),
+            vld1q_u8(p.add(16)),
+            vld1q_u8(p.add(32)),
+            vld1q_u8(p.add(48)),
+        );
+        let first = vld1q_u8([0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57].as_ptr());
         let mut out = [0u8; 64];
         for j in 0..4 {
-            let masks = bit_transpose(vcombine_u64(cols[2 * j], cols[2 * j + 1]));
+            let cols = vqtbl4q_u8(table, vaddq_u8(first, vdupq_n_u8(2 * j as u8)));
+            let masks = bit_transpose(vreinterpretq_u64_u8(cols));
             vst1q_u8(out.as_mut_ptr().add(16 * j), vreinterpretq_u8_u64(masks));
         }
         out
@@ -422,6 +398,9 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     assert!(words.len() * 64 >= n);
     let tail_words = tail / 64;
     let groups = count.div_ceil(8);
+    let ext2 = std::any::TypeId::of::<E>() == std::any::TypeId::of::<fastbool_field::Ext2>();
+    let fp128 = std::any::TypeId::of::<E>() == std::any::TypeId::of::<fastbool_field::Fp128>();
+    let vector_reduce = (ext2 || fp128) && groups <= (1 << 26);
     let tables: Vec<[[u32; 4]; 256]> = weights
         .chunks(8)
         .map(|w| {
@@ -429,7 +408,14 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
             for m in 1..(1usize << w.len()) {
                 sums[m] = sums[m & (m - 1)] + w[m.trailing_zeros() as usize];
             }
-            sums.map(E::to_limbs)
+            sums.map(|x| {
+                let [a, b, c, d] = x.to_limbs();
+                if vector_reduce {
+                    [a, c, b, d]
+                } else {
+                    [a, b, c, d]
+                }
+            })
         })
         .collect();
     let chunk = crate::par::chunk_len(tail, 64 * TILE_WORDS, 64 * TILE_WORDS);
@@ -472,6 +458,43 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
                                 lo[j] = vaddw_u32(lo[j], vget_low_u32(x));
                                 hi[j] = vaddw_high_u32(hi[j], x);
                             }
+                        }
+                        if vector_reduce {
+                            for j in 0..8 {
+                                // Each lane sums the low and high 32-bit halves of a
+                                // 64-bit limb. Its carry is at most the group count.
+                                let low = vaddq_u64(lo[j], vshlq_n_u64::<32>(hi[j]));
+                                let carry =
+                                    vsubq_u64(vshrq_n_u64::<32>(hi[j]), vcltq_u64(low, lo[j]));
+                                if ext2 {
+                                    let fold = vmull_n_u32(vmovn_u64(carry), 59);
+                                    let sum = vaddq_u64(low, fold);
+                                    let reduced = vaddq_u64(sum, vdupq_n_u64(59));
+                                    let adjust =
+                                        vorrq_u64(vcltq_u64(sum, low), vcltq_u64(reduced, sum));
+                                    let result = vbslq_u64(adjust, reduced, sum);
+                                    // Ext2 is repr(C) with two transparent canonical Fp64 limbs.
+                                    xs.push(std::mem::transmute_copy(&result));
+                                } else {
+                                    let low_word = vgetq_lane_u64::<0>(low);
+                                    let (high_word, wrap) = vgetq_lane_u64::<1>(low)
+                                        .overflowing_add(vgetq_lane_u64::<0>(carry));
+                                    let excess = vgetq_lane_u64::<1>(carry) + u64::from(wrap);
+                                    let value =
+                                        u128::from(low_word) | (u128::from(high_word) << 64);
+                                    // excess <= 2^26+1, so this product fits in one word.
+                                    let c = 0x6a23_801f_u128;
+                                    let (sum, wrap) = value.overflowing_add(u128::from(excess) * c);
+                                    let (reduced, canonicalize) = sum.overflowing_add(c);
+                                    let result = if wrap || canonicalize { reduced } else { sum };
+                                    // Fp128 stores its canonical low and high words in this order.
+                                    xs.push(std::mem::transmute_copy(&[
+                                        result as u64,
+                                        (result >> 64) as u64,
+                                    ]));
+                                }
+                            }
+                            continue;
                         }
                         for j in 0..8 {
                             xs.push(E::from_limb_sums([
