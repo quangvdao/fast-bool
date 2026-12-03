@@ -346,6 +346,10 @@ fn fill_subset_sums<E: Field>(weights: &[E], table: &mut [E]) {
 /// was faster at `n <= 2^22` on the M4 Max.
 const PAIR_ROUND_RATIO: usize = 8;
 
+/// Both the scalar and IFMA kernels on the EPYC benefit from fusing the
+/// next quadratic sum into the fold. The M4 Max runs the two passes faster separately.
+const FUSE_DENSE_ROUNDS: bool = cfg!(target_arch = "x86_64");
+
 /// Advance per-block defect sums `D_j` (length `2 * half`) to `D_{j+1}`
 /// (length `half`) using the identity for `z = (1 - r) x + r y`:
 /// `z(z - 1) = (1 - r) x(x - 1) + r y(y - 1) - r(1 - r) (y - x)^2`.
@@ -401,16 +405,19 @@ where
         drop(patterns);
         return state.dense::<F>(xs, Vec::new(), None);
     };
-    let split16 = Pt::ROUNDS == 4
-        && Pt::as_u16_slice(&patterns).is_some()
-        && dispatch::uses_ifma::<E>();
     let (lo, hi) = patterns.split_at(patterns.len() / 2);
+    let pairs16 = if Pt::ROUNDS == 4 {
+        Pt::as_u16_slice(lo).zip(Pt::as_u16_slice(hi))
+    } else {
+        None
+    };
 
-    // The IFMA pair kernels gather from two 256-entry tables in L1.
-    // Scalar field arithmetic on the M4 Max is faster with one full-table lookup.
+    // For the first pair sum, both machines benefit from two 256-entry
+    // tables. Without telescoping, the defect lookup needs the full table.
     let mut weights = eq_table(&state.point);
-    let split_t = split16.then(|| split_pattern_tables(&weights));
-    let full_table = (!split16 || telescope_depth == 0).then(|| subset_sums(&weights));
+    let split_t = (pairs16.is_some() && telescope_depth > 0)
+        .then(|| split_pattern_tables(&weights));
+    let full_table = split_t.is_none().then(|| subset_sums(&weights));
 
     let (q, next_defects) = if telescope_depth >= 1 {
         let bins = 1usize << ((1 << Pt::ROUNDS) - 1);
@@ -447,8 +454,7 @@ where
             || vec![E::ZERO; half_blocks],
             |range| {
                 let mut sums = vec![E::ZERO; half_blocks];
-                if let (Some((t_lo, t_hi)), Some(lo16), Some(hi16)) =
-                    (&split_t, Pt::as_u16_slice(lo), Pt::as_u16_slice(hi))
+                if let (Some((t_lo, t_hi)), Some((lo16, hi16))) = (&split_t, pairs16)
                 {
                     for idx in range {
                         let b = idx / sub_high;
@@ -532,19 +538,16 @@ where
     // Fuse `xs` materialization with Round 5's `eq_weighted_q2_blocks` when
     // Round 5 is telescoped, avoiding a full read pass over `xs`.
     let j5 = state.point.len();
-    let can_fuse_r5 = split16
-        && defects.len() >= 2
+    let can_fuse_r5 = defects.len() >= 2
         && lo.len() >= 2
         && lo.len().is_multiple_of(2)
         && !state.prefix.is_zero()
         && !state.tau[j5].is_zero();
 
-    let (xs, cached_s5) = if split16 {
+    let (xs, cached_s5) = if let Some((lo16, hi16)) = pairs16.filter(|_| FUSE_DENSE_ROUNDS) {
         let (l_lo, l_hi) = split_pattern_tables(&weights);
         let (r_lo, r_hi) = split_pattern_tables(&right_weights);
-        if let (true, Some(lo16), Some(hi16)) =
-            (can_fuse_r5, Pt::as_u16_slice(lo), Pt::as_u16_slice(hi))
-        {
+        if can_fuse_r5 {
             let half = lo.len() / 2;
             let half_blocks = defects.len() / 2;
             let rem_bits = half_blocks.trailing_zeros() as usize;
@@ -669,7 +672,7 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
 
     /// Run the remaining rounds over the dense table `xs`, using per-block
     /// defect sums `defects` (when non-empty) to skip computing `q[0]` and
-    /// fusing each IFMA fold with the next round's quadratic or defect sum.
+    /// on x86-64, fusing each fold with the next round's quadratic or defect sum.
     fn dense<F: fastbool_field::PrimeField>(
         &mut self,
         mut xs: Vec<E>,
@@ -679,7 +682,6 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
     where
         E: fastbool_field::ExtensionField<F>,
     {
-        let fuse_dense = dispatch::uses_ifma::<E>();
         let mut cached_q: Option<[E; 3]> = None;
         while xs.len() > 1 {
             let j = self.point.len();
@@ -721,7 +723,7 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
                 }
                 self.send::<F>(q)
             };
-            if fuse_dense && xs.len() >= 4 {
+            if FUSE_DENSE_ROUNDS && xs.len() >= 4 {
                 let j_next = self.point.len();
                 let has_inverse = !self.prefix.is_zero() && !self.tau[j_next].is_zero();
                 if defects.len() >= 2 && has_inverse {
