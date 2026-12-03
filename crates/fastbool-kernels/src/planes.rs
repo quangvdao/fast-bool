@@ -341,9 +341,18 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
 #[cfg(target_arch = "x86_64")]
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     first_layer_words(planes, source, out, |x, inactive, negative| {
-        x.iter().zip(inactive).zip(negative)
-            .map(|((&x, &a), &n)| i64::from(((x & !a) ^ n).count_ones()))
-            .sum()
+        #[cfg(not(target_feature = "popcnt"))]
+        {
+            crate::bits::count_xor_words::<true>(x, negative, inactive) as i64
+        }
+        #[cfg(target_feature = "popcnt")]
+        {
+            x.iter()
+                .zip(inactive)
+                .zip(negative)
+                .map(|((&x, &a), &n)| i64::from(((x & !a) ^ n).count_ones()))
+                .sum()
+        }
     });
 }
 
@@ -365,15 +374,22 @@ pub(crate) fn first_layer_words(
     for (dst, &negative) in out.chunks_exact_mut(blocks).zip(&planes.negative_counts) {
         dst.fill(-(negative as i64));
     }
-    // Reuse both planes of every row from L2 across successive source blocks.
-    let chunk = ((768 << 10) / 16 / planes.rows.max(1)).clamp(1, words);
+    // Eight source slices and both planes of one row fit in 40 KiB at
+    // the largest word chunk. Each plane load serves eight projections.
+    let chunk = words.min(512);
     for start in (0..words).step_by(chunk) {
         let end = (start + chunk).min(words);
-        for (b, block) in source.chunks_exact(words).enumerate() {
+        for first in (0..blocks).step_by(8) {
+            let width = 8.min(blocks - first);
             for row in 0..planes.rows {
                 let range = row * words + start..row * words + end;
-                out[row * blocks + b] += count(&block[start..end],
-                    &planes.inactive[range.clone()], &planes.negative[range]);
+                let inactive = &planes.inactive[range.clone()];
+                let negative = &planes.negative[range];
+                let dst = &mut out[row * blocks + first..][..width];
+                for (j, sum) in dst.iter_mut().enumerate() {
+                    let offset = (first + j) * words;
+                    *sum += count(&source[offset + start..offset + end], inactive, negative);
+                }
             }
         }
     }

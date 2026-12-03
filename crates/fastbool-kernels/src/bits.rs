@@ -330,9 +330,70 @@ pub fn gather_patterns_packed(words: &[u64], n: usize) -> Vec<u8> {
 /// Count pairwise distances in native words on x86.
 #[cfg(target_arch = "x86_64")]
 pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
-    xor_gram_words(blocks, |a, b| {
-        a.iter().zip(b).map(|(&x, &y)| u64::from((x ^ y).count_ones())).sum()
-    })
+    #[cfg(not(target_feature = "popcnt"))]
+    {
+        xor_gram_words(blocks, |a, b| count_xor_words::<false>(a, b, &[]))
+    }
+    #[cfg(target_feature = "popcnt")]
+    {
+        xor_gram_words(blocks, |a, b| {
+            a.iter().zip(b).map(|(&x, &y)| u64::from((x ^ y).count_ones())).sum()
+        })
+    }
+}
+
+/// A carry-save adder adds three one-bit digits at each bit position.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+#[inline(always)]
+fn carry(low: &mut u64, a: u64, b: u64) -> u64 {
+    let ab = a ^ b;
+    let high = (a & b) | (*low & ab);
+    *low ^= ab;
+    high
+}
+
+/// Sum word popcounts on CPUs without a compile-time POPCNT guarantee.
+/// Four binary counters run side by side. For every sixteen input words
+/// per counter, only the carry out of the eights plane needs a popcount.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+pub(crate) fn count_xor_words<const MASKED: bool>(x: &[u64], y: &[u64], inactive: &[u64]) -> u64 {
+    assert_eq!(x.len(), y.len());
+    assert!(!MASKED || inactive.len() == x.len());
+    let (blocks, tail) = x.as_chunks::<64>();
+    let (rhs, rhs_tail) = y.as_chunks::<64>();
+    let masks = inactive.as_chunks::<64>().0;
+    let mut planes = [[0u64; 4]; 4];
+    let mut sixteens = [0u64; 4];
+    for (block, (x, y)) in blocks.iter().zip(rhs).enumerate() {
+        let mask = if MASKED { &masks[block] } else { x };
+        for lane in 0..4 {
+            let word = |k: usize| {
+                let i = 4 * k + lane;
+                (if MASKED { x[i] & !mask[i] } else { x[i] }) ^ y[i]
+            };
+            let mut eights = [0; 2];
+            for (half, eight) in eights.iter_mut().enumerate() {
+                let k = half * 8;
+                let t0 = carry(&mut planes[0][lane], word(k), word(k + 1));
+                let t1 = carry(&mut planes[0][lane], word(k + 2), word(k + 3));
+                let f0 = carry(&mut planes[1][lane], t0, t1);
+                let t2 = carry(&mut planes[0][lane], word(k + 4), word(k + 5));
+                let t3 = carry(&mut planes[0][lane], word(k + 6), word(k + 7));
+                let f1 = carry(&mut planes[1][lane], t2, t3);
+                *eight = carry(&mut planes[2][lane], f0, f1);
+            }
+            sixteens[lane] += u64::from(carry(&mut planes[3][lane], eights[0], eights[1]).count_ones());
+        }
+    }
+    let mut count = 16 * sixteens.iter().sum::<u64>();
+    for (i, plane) in planes.iter().enumerate() {
+        count += plane.iter().map(|w| u64::from(w.count_ones())).sum::<u64>() << i;
+    }
+    for (i, (&x, &y)) in tail.iter().zip(rhs_tail).enumerate() {
+        let v = if MASKED { x & !inactive[blocks.len() * 64 + i] } else { x };
+        count += u64::from((v ^ y).count_ones());
+    }
+    count
 }
 
 #[cfg(target_arch = "x86_64")]
