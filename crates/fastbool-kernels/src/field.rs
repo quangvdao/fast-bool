@@ -389,6 +389,32 @@ pub fn prefix_contract<F: PrimeField, E: ExtensionField<F>>(
     // Chunks of whole channels, each reading at least MIN_CHUNK inputs.
     let min = MIN_CHUNK.div_ceil(tail * radix).max(1);
     let chunk = par::chunk_len(channels, min, 1) * radix;
+    // Fast branchless 4-limb signed-multiply path when inputs fit in `i32`
+    // and `bound * tail < 2^30`: shifting each u32 limb by -2^31 into `i32`
+    // lets LLVM emit `smlal.2d`, keeping `|sum l_i32 * p_i32| < 2^61 < i64::MAX`
+    // and `|sum p| < 2^30` so `(sum p) << 31` cannot overflow `i64`.
+    let bound = par::map_reduce(
+        prefix.len(),
+        par::chunk_len(prefix.len(), MIN_CHUNK, 1),
+        || 0,
+        |range| prefix[range].iter().map(|x| x.unsigned_abs()).max().unwrap_or(0),
+        u64::max,
+    );
+    if bound <= i32::MAX as u64 && (bound as u128) * (tail as u128) < (1u128 << 30) {
+        let w_shifted: Vec<[i32; 4]> = weights
+            .iter()
+            .map(|&w| w.to_limbs().map(|l| l.wrapping_sub(1u32 << 31) as i32))
+            .collect();
+        return par::collect(channels * radix, chunk, |range, h| {
+            prefix_contract_signed_chunk(
+                prefix,
+                radix,
+                &w_shifted,
+                range.start / radix..range.end / radix,
+                h,
+            );
+        });
+    }
     par::collect(channels * radix, chunk, |range, h| {
         let mut acc = vec![E::Acc::default(); radix];
         for ch in range.start / radix..range.end / radix {
@@ -404,6 +430,64 @@ pub fn prefix_contract<F: PrimeField, E: ExtensionField<F>>(
     })
 }
 
+/// Plain helper so LLVM keeps the shifted weights and accumulators in
+/// registers and vectorizes the inner `i32 * i32 -> i64` accumulation.
+fn prefix_contract_signed_chunk<E: Field>(
+    prefix: &[i64],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: Range<usize>,
+    h: &mut par::Sink<'_, E>,
+) {
+    let tail = w_shifted.len();
+    let mut s0 = vec![0i64; radix];
+    let mut s1 = vec![0i64; radix];
+    let mut s2 = vec![0i64; radix];
+    let mut s3 = vec![0i64; radix];
+    let mut sp = vec![0i64; radix];
+    let mut row32 = vec![0i32; radix];
+    for ch in ch_range {
+        s0.fill(0);
+        s1.fill(0);
+        s2.fill(0);
+        s3.fill(0);
+        sp.fill(0);
+        for (t, &ws) in w_shifted.iter().enumerate() {
+            let row = &prefix[(ch * tail + t) * radix..][..radix];
+            for (d, &p) in row32.iter_mut().zip(row) {
+                *d = p as i32;
+            }
+            let (l0, l1, l2, l3) = (
+                i64::from(ws[0]),
+                i64::from(ws[1]),
+                i64::from(ws[2]),
+                i64::from(ws[3]),
+            );
+            for a in 0..radix {
+                let p = i64::from(row32[a]);
+                sp[a] += p;
+                s0[a] += l0 * p;
+                s1[a] += l1 * p;
+                s2[a] += l2 * p;
+                s3[a] += l3 * p;
+            }
+        }
+        for a in 0..radix {
+            let bias = sp[a] << 31;
+            let raw = [s0[a] + bias, s1[a] + bias, s2[a] + bias, s3[a] + bias];
+            let mut pos = [0u64; 4];
+            let mut neg = [0u64; 4];
+            for i in 0..4 {
+                if raw[i] >= 0 {
+                    pos[i] = raw[i] as u64;
+                } else {
+                    neg[i] = raw[i].unsigned_abs();
+                }
+            }
+            h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
+        }
+    }
+}
 /// See [`crate::reference::dense_layer`] on `i64`. When every partial sum
 /// fits in `i32` (checked from the input range) the dot products run on
 /// `i32` lanes over a gathered row of `c_in * radix` inputs; otherwise this
