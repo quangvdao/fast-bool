@@ -20,7 +20,8 @@ backends and machines. LABEL defaults to the rows' backend (sme2, neon,
 portable); name it when two files share a backend, such as the portable
 code built for two x86 levels. For each label B and prime P it writes, at
 n = 2^PHASE_N, `B-fb-prover-P`, `B-base-prover-P` (medians, rounded for
-prose), `B-speedup-P`, `B-speedup-P-floor` as a word, and `B-fb-depth`;
+prose), `B-speedup-P`, `B-speedup-P-floor` as a word, `B-fb-verifier-P`,
+`B-base-verifier-P` and `B-fb-depth`;
 at every size N, `B-fb-prover-P-N`, `B-base-prover-P-N` and
 `B-speedup-P-N`; and `B-machine`. It also writes `sizes-B-P.dat` beside
 the output, with columns `logn base fb`. The main rows must all use one
@@ -269,6 +270,9 @@ def main(argv):
                     out[f"{label}-base-prover-{prime}"] = rounded(base_ms)
                     out[f"{label}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
                     out[f"{label}-speedup-{prime}-floor"] = number_word(math.floor(base_ms / fb))
+                    for short, variant in [("fb", "fastbool"), ("base", "baseline")]:
+                        ms = statistics.median(r["verifier_ms"] for r in by[(variant, prime, n)])
+                        out[f"{label}-{short}-verifier-{prime}"] = verifier(ms)
                     depths = {r["startup_depth"] for r in by[("fastbool", prime, n)]}
                     out[f"{label}-fb-depth"] = number_word(depths.pop())
             with open(os.path.join(out_dir, f"sizes-{label}-{prime}.dat"), "w") as f:
