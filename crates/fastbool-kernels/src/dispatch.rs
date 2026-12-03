@@ -236,6 +236,16 @@ pub fn dense_layer_i64(
         Backend::Reference => {
             reference::dense_layer(groups, c_in, c_out, radix, coeffs, input, out)
         }
+        #[cfg(target_arch = "aarch64")]
+        Backend::Sme2 => {
+            if !crate::sme::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out) {
+                crate::neon::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        Backend::Neon => {
+            crate::neon::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out)
+        }
         _ => field::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out),
     }
 }

@@ -360,7 +360,8 @@ pub fn contract_selectors<E: Field>(
                 for g in group_range.clone() {
                     for block in 0..blocks {
                         let lut = &luts[g * blocks + block];
-                        let row = &bytes[((g * blocks + block) * c_in + i) * radix + start..][..len];
+                        let row =
+                            &bytes[((g * blocks + block) * c_in + i) * radix + start..][..len];
                         for (w, &byte) in acc.iter_mut().zip(row) {
                             E::wide_add(w, lut[decode[byte as usize] as usize]);
                         }
@@ -397,7 +398,13 @@ pub fn prefix_contract<F: PrimeField, E: ExtensionField<F>>(
         prefix.len(),
         par::chunk_len(prefix.len(), MIN_CHUNK, 1),
         || 0,
-        |range| prefix[range].iter().map(|x| x.unsigned_abs()).max().unwrap_or(0),
+        |range| {
+            prefix[range]
+                .iter()
+                .map(|x| x.unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        },
         u64::max,
     );
     if bound <= i32::MAX as u64 && (bound as u128) * (tail as u128) < (1u128 << 30) {
@@ -506,7 +513,13 @@ pub fn dense_layer_i64(
         input.len(),
         par::chunk_len(input.len(), MIN_CHUNK, 1),
         || 0,
-        |range| input[range].iter().map(|x| x.unsigned_abs()).max().unwrap_or(0),
+        |range| {
+            input[range]
+                .iter()
+                .map(|x| x.unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        },
         u64::max,
     );
     if (bound as u128) * (k as u128) >= 1 << 31 {
@@ -517,24 +530,157 @@ pub fn dense_layer_i64(
     assert_eq!(input.len(), groups * c_in * remaining);
     let next = remaining / radix;
     assert_eq!(out.len(), groups * c_out * next);
+    if bound <= i16::MAX as u64 {
+        dense_layer_i16_tiled(
+            groups, c_in, c_out, radix, remaining, next, coeffs, input, out,
+        );
+        return;
+    }
     let wide: Vec<i32> = coeffs.iter().map(|&c| i32::from(c)).collect();
     // Each chunk of `rem` writes its columns of the `[group][output]` rows.
-    par::column_chunks(out, groups * c_out, next, par::chunk_len(next, 16, 1), |range, columns| {
-        let mut row = vec![0i32; k];
-        for g in 0..groups {
-            for rem in range.clone() {
-                for i in 0..c_in {
-                    let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
-                    for (d, &x) in row[i * radix..][..radix].iter_mut().zip(src) {
-                        *d = x as i32;
+    par::column_chunks(
+        out,
+        groups * c_out,
+        next,
+        par::chunk_len(next, 16, 1),
+        |range, columns| {
+            let mut row = vec![0i32; k];
+            for g in 0..groups {
+                for rem in range.clone() {
+                    for i in 0..c_in {
+                        let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
+                        for (d, &x) in row[i * radix..][..radix].iter_mut().zip(src) {
+                            *d = x as i32;
+                        }
+                    }
+                    for o in 0..c_out {
+                        let c = &wide[(g * c_out + o) * k..][..k];
+                        let s: i32 = c.iter().zip(&row).map(|(&c, &x)| c * x).sum();
+                        columns.row(g * c_out + o)[rem - range.start] = i64::from(s);
                     }
                 }
-                for o in 0..c_out {
-                    let c = &wide[(g * c_out + o) * k..][..k];
-                    let s: i32 = c.iter().zip(&row).map(|(&c, &x)| c * x).sum();
-                    columns.row(g * c_out + o)[rem - range.start] = i64::from(s);
+            }
+        },
+    );
+}
+
+/// 2x4 tiled `i16 x i16 -> i32` dense layer in portable Rust, parallelized over
+/// output columns with [`crate::par::column_chunks`].
+#[allow(clippy::too_many_arguments)]
+fn dense_layer_i16_tiled(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    remaining: usize,
+    next: usize,
+    coeffs: &[i8],
+    input: &[i64],
+    out: &mut [i64],
+) {
+    let k = c_in * radix;
+    let c_mat: Vec<i16> = coeffs.iter().map(|&c| i16::from(c)).collect();
+    par::column_chunks(
+        out,
+        groups * c_out,
+        next,
+        par::chunk_len(next, 16, 4),
+        |range, columns| {
+            let mut x_tile = vec![0i16; 4 * k];
+            for g in 0..groups {
+                let c_group = &c_mat[g * c_out * k..];
+                let mut rem = range.start;
+                while rem + 4 <= range.end {
+                    for r in 0..4 {
+                        let dst_row = &mut x_tile[r * k..][..k];
+                        for i in 0..c_in {
+                            let src =
+                                &input[(g * c_in + i) * remaining + (rem + r) * radix..][..radix];
+                            for (d, &x) in dst_row[i * radix..][..radix].iter_mut().zip(src) {
+                                *d = x as i16;
+                            }
+                        }
+                    }
+                    let x0 = &x_tile[0..k];
+                    let x1 = &x_tile[k..2 * k];
+                    let x2 = &x_tile[2 * k..3 * k];
+                    let x3 = &x_tile[3 * k..4 * k];
+                    let off = rem - range.start;
+                    let mut o = 0;
+                    while o + 2 <= c_out {
+                        let c0 = &c_group[o * k..][..k];
+                        let c1 = &c_group[(o + 1) * k..][..k];
+                        let (mut a00, mut a01, mut a02, mut a03) = (0i32, 0i32, 0i32, 0i32);
+                        let (mut a10, mut a11, mut a12, mut a13) = (0i32, 0i32, 0i32, 0i32);
+                        for p in 0..k {
+                            let k0 = i32::from(c0[p]);
+                            let k1 = i32::from(c1[p]);
+                            let v0 = i32::from(x0[p]);
+                            let v1 = i32::from(x1[p]);
+                            let v2 = i32::from(x2[p]);
+                            let v3 = i32::from(x3[p]);
+                            a00 += k0 * v0;
+                            a01 += k0 * v1;
+                            a02 += k0 * v2;
+                            a03 += k0 * v3;
+                            a10 += k1 * v0;
+                            a11 += k1 * v1;
+                            a12 += k1 * v2;
+                            a13 += k1 * v3;
+                        }
+                        let d0 = &mut columns.row(g * c_out + o)[off..][..4];
+                        d0[0] = i64::from(a00);
+                        d0[1] = i64::from(a01);
+                        d0[2] = i64::from(a02);
+                        d0[3] = i64::from(a03);
+                        let d1 = &mut columns.row(g * c_out + o + 1)[off..][..4];
+                        d1[0] = i64::from(a10);
+                        d1[1] = i64::from(a11);
+                        d1[2] = i64::from(a12);
+                        d1[3] = i64::from(a13);
+                        o += 2;
+                    }
+                    while o < c_out {
+                        let c0 = &c_group[o * k..][..k];
+                        let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
+                        for p in 0..k {
+                            let k0 = i32::from(c0[p]);
+                            a0 += k0 * i32::from(x0[p]);
+                            a1 += k0 * i32::from(x1[p]);
+                            a2 += k0 * i32::from(x2[p]);
+                            a3 += k0 * i32::from(x3[p]);
+                        }
+                        let d0 = &mut columns.row(g * c_out + o)[off..][..4];
+                        d0[0] = i64::from(a0);
+                        d0[1] = i64::from(a1);
+                        d0[2] = i64::from(a2);
+                        d0[3] = i64::from(a3);
+                        o += 1;
+                    }
+                    rem += 4;
+                }
+                while rem < range.end {
+                    let dst_row = &mut x_tile[..k];
+                    for i in 0..c_in {
+                        let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
+                        for (d, &x) in dst_row[i * radix..][..radix].iter_mut().zip(src) {
+                            *d = x as i16;
+                        }
+                    }
+                    let x0 = &x_tile[..k];
+                    let off = rem - range.start;
+                    for o in 0..c_out {
+                        let co = &c_group[o * k..][..k];
+                        let s: i32 = co
+                            .iter()
+                            .zip(x0)
+                            .map(|(&c, &x)| i32::from(c) * i32::from(x))
+                            .sum();
+                        columns.row(g * c_out + o)[off] = i64::from(s);
+                    }
+                    rem += 1;
                 }
             }
-        }
-    });
+        },
+    );
 }

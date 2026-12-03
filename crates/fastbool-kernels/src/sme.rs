@@ -148,6 +148,67 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     }
 }
 
+/// Whether this machine supports SME2 `i16 -> i32` `SMOPA` (`FEAT_SME_I16I32`).
+fn supports_i16i32() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use std::sync::OnceLock;
+        static SUPPORTS: OnceLock<bool> = OnceLock::new();
+        *SUPPORTS.get_or_init(|| {
+            // SAFETY: sysctlbyname reads a named integer into a local buffer.
+            available() && unsafe { sysctl_flag(c"hw.optional.arm.SME_I16I32") }
+        })
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Dense ternary layer on `i64` accelerated with SME2 `i16 -> i32` `SMOPA`
+/// outer products. Returns `false` when SME2 `i16 -> i32` is unavailable or
+/// inputs exceed the `i16 -> i32` range.
+pub fn dense_layer_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i64],
+    out: &mut [i64],
+) -> bool {
+    let k = c_in * radix;
+    if !supports_i16i32() || k == 0 || c_out == 0 {
+        return false;
+    }
+    let bound = crate::par::map_reduce(
+        input.len(),
+        crate::par::chunk_len(input.len(), 1 << 14, 1),
+        || 0,
+        |range| {
+            input[range]
+                .iter()
+                .map(|x| x.unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        },
+        u64::max,
+    );
+    if bound > i16::MAX as u64 || (bound as u128) * (k as u128) >= 1 << 31 {
+        return false;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        arm::dense_layer_i16(groups, c_in, c_out, radix, coeffs, input, out);
+        true
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let _ = (groups, c_in, c_out, radix, coeffs, input, out);
+        false
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod arm {
     use super::*;
@@ -1478,5 +1539,265 @@ mod arm {
             |(), ()| (),
         );
         xs
+    }
+
+    #[repr(C)]
+    struct DenseArgs {
+        a_tiles: *const i16, // +0: [m_pairs][k_pairs][2][32] i16 (128 B per k_pair)
+        b_tiles: *const i16, // +8: [n_pairs][k_pairs][2][32] i16 (128 B per k_pair)
+        dst: *mut i64,       // +16: [c_out][next] i64
+        k_pairs: usize,      // +24: k.div_ceil(2)
+        m_pairs: usize,      // +32: c_out.div_ceil(32)
+        n_pairs: usize,      // +40: full 32-col blocks = next / 32
+        rows: usize,         // +48: c_out
+        dst_stride: usize,   // +56: next * 8 (bytes)
+    }
+
+    /// Compute `dst = A * B^T` for `n_pairs` 32-column strips in one `smstart`..`smstop`,
+    /// using 2-way `i16 -> i32` `SMOPA` into four 16x16 `i32` ZA tiles.
+    #[inline(never)]
+    unsafe fn dense_smopa_all(args: &DenseArgs) {
+        if args.n_pairs == 0 || args.m_pairs == 0 {
+            return;
+        }
+        // SAFETY: caller ensures `a_tiles` holds `m_pairs * k_pairs * 64` i16s,
+        // `b_tiles` holds `n_pairs * k_pairs * 64` i16s, and `dst` holds
+        // `rows * (dst_stride / 8)` i64s with `n_pairs * 32 <= dst_stride / 8`.
+        unsafe {
+            asm!(
+                ".arch_extension sme2",
+                "smstart",
+                "ptrue p0.h",
+                "ptrue p1.s",
+                "ptrue p4.d",
+                "ldr x0, [{args}, #8]",   // b_strip
+                "ldr x1, [{args}, #16]",  // dst_col
+                "ldr x2, [{args}, #40]",  // n_rem = n_pairs
+                "ldr x14, [{args}, #48]", // rows
+                "ldr x15, [{args}, #56]", // dst_stride
+                "10:",
+                "ldr x3, [{args}, #0]",   // a_ptr
+                "ldr x4, [{args}, #32]",  // m_rem = m_pairs
+                "mov x5, #0",             // row_idx = 0
+                "mov x10, x1",            // row_dst = dst_col
+                "20:",
+                "zero {{za}}",
+                "mov x7, x0",             // b_ptr = b_strip
+                "ldr x6, [{args}, #24]",  // k_rem = k_pairs
+                "21:",
+                "ld1h {{z0.h}}, p0/z, [x7]",
+                "ld1h {{z1.h}}, p0/z, [x7, #1, mul vl]",
+                "ld1h {{z2.h}}, p0/z, [x3]",
+                "ld1h {{z3.h}}, p0/z, [x3, #1, mul vl]",
+                "smopa za0.s, p0/m, p0/m, z2.h, z0.h",
+                "smopa za1.s, p0/m, p0/m, z2.h, z1.h",
+                "smopa za2.s, p0/m, p0/m, z3.h, z0.h",
+                "smopa za3.s, p0/m, p0/m, z3.h, z1.h",
+                "add x7, x7, #128",
+                "add x3, x3, #128",
+                "subs x6, x6, #1",
+                "b.ne 21b",
+
+                // Unpack za0/za1 (first 16 rows) and za2/za3 (next 16 rows) to i64
+                "mov w12, #0",
+                "22:",
+                "cmp x5, x14",
+                "b.hs 24f",
+                "mova z0.s, p1/m, za0h.s[w12, 0]",
+                "mova z1.s, p1/m, za1h.s[w12, 0]",
+                "sunpklo z2.d, z0.s",
+                "sunpkhi z3.d, z0.s",
+                "sunpklo z4.d, z1.s",
+                "sunpkhi z5.d, z1.s",
+                "st1d {{z2.d}}, p4, [x10]",
+                "st1d {{z3.d}}, p4, [x10, #1, mul vl]",
+                "st1d {{z4.d}}, p4, [x10, #2, mul vl]",
+                "st1d {{z5.d}}, p4, [x10, #3, mul vl]",
+                "add x10, x10, x15",
+                "add x5, x5, #1",
+                "add w12, w12, #1",
+                "cmp w12, #16",
+                "b.lt 22b",
+
+                "mov w12, #0",
+                "23:",
+                "cmp x5, x14",
+                "b.hs 24f",
+                "mova z0.s, p1/m, za2h.s[w12, 0]",
+                "mova z1.s, p1/m, za3h.s[w12, 0]",
+                "sunpklo z2.d, z0.s",
+                "sunpkhi z3.d, z0.s",
+                "sunpklo z4.d, z1.s",
+                "sunpkhi z5.d, z1.s",
+                "st1d {{z2.d}}, p4, [x10]",
+                "st1d {{z3.d}}, p4, [x10, #1, mul vl]",
+                "st1d {{z4.d}}, p4, [x10, #2, mul vl]",
+                "st1d {{z5.d}}, p4, [x10, #3, mul vl]",
+                "add x10, x10, x15",
+                "add x5, x5, #1",
+                "add w12, w12, #1",
+                "cmp w12, #16",
+                "b.lt 23b",
+
+                "24:",
+                "subs x4, x4, #1",
+                "b.ne 20b",
+
+                // Advance b_strip by k_pairs * 128, dst_col by 32 * 8 = 256
+                "ldr x6, [{args}, #24]",
+                "add x0, x0, x6, lsl #7",
+                "add x1, x1, #256",
+                "subs x2, x2, #1",
+                "b.ne 10b",
+
+                "smstop",
+                args = in(reg) args as *const DenseArgs,
+                out("x0") _, out("x1") _, out("x2") _, out("x3") _,
+                out("x4") _, out("x5") _, out("x6") _, out("x7") _,
+                out("x10") _, out("x12") _, out("x14") _, out("x15") _,
+                out("p0") _, out("p1") _, out("p4") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack)
+            );
+        }
+    }
+
+    pub(super) fn dense_layer_i16(
+        groups: usize,
+        c_in: usize,
+        c_out: usize,
+        radix: usize,
+        coeffs: &[i8],
+        input: &[i64],
+        out: &mut [i64],
+    ) {
+        let k = c_in * radix;
+        assert_eq!(coeffs.len(), groups * c_out * k);
+        let remaining = input.len() / (groups * c_in);
+        assert_eq!(input.len(), groups * c_in * remaining);
+        let next = remaining / radix;
+        assert_eq!(out.len(), groups * c_out * next);
+        let k_pairs = k.div_ceil(2);
+        let m_pairs = c_out.div_ceil(2 * LANES);
+        let a_group_len = m_pairs * k_pairs * 4 * LANES;
+        let mut a_all = vec![0i16; groups * a_group_len];
+        for g in 0..groups {
+            let a_tiles = &mut a_all[g * a_group_len..(g + 1) * a_group_len];
+            for o in 0..c_out {
+                let mp = o / (2 * LANES);
+                let half = (o / LANES) % 2;
+                let lane = o % LANES;
+                let src = &coeffs[(g * c_out + o) * k..][..k];
+                let mut kp = 0;
+                while 2 * kp + 1 < k {
+                    let base = (mp * k_pairs + kp) * 4 * LANES + half * 2 * LANES + 2 * lane;
+                    a_tiles[base] = i16::from(src[2 * kp]);
+                    a_tiles[base + 1] = i16::from(src[2 * kp + 1]);
+                    kp += 1;
+                }
+                if k % 2 == 1 {
+                    let base = (mp * k_pairs + kp) * 4 * LANES + half * 2 * LANES + 2 * lane;
+                    a_tiles[base] = i16::from(src[2 * kp]);
+                }
+            }
+        }
+        let chunk = crate::par::chunk_len(next, 32, 32);
+        crate::par::column_chunks(out, groups * c_out, next, chunk, |range, columns| {
+            let len = range.len();
+            let n_pairs = len / (2 * LANES);
+            let mut b_tiles = vec![0i16; n_pairs.max(1) * k_pairs * 4 * LANES];
+            let mut local = vec![0i64; c_out * len];
+            for g in 0..groups {
+                let a_tiles = &a_all[g * a_group_len..(g + 1) * a_group_len];
+                if n_pairs > 0 {
+                    b_tiles.fill(0);
+                    for np in 0..n_pairs {
+                        for s in 0..2 * LANES {
+                            let rem = range.start + np * 2 * LANES + s;
+                            let half = s / LANES;
+                            let lane = s % LANES;
+                            let mut k_idx = 0;
+                            for i in 0..c_in {
+                                let src =
+                                    &input[(g * c_in + i) * remaining + rem * radix..][..radix];
+                                for &v in src {
+                                    let kp = k_idx / 2;
+                                    let sub = k_idx % 2;
+                                    let base = (np * k_pairs + kp) * 4 * LANES
+                                        + half * 2 * LANES
+                                        + 2 * lane
+                                        + sub;
+                                    b_tiles[base] = v as i16;
+                                    k_idx += 1;
+                                }
+                            }
+                        }
+                    }
+                    let args = DenseArgs {
+                        a_tiles: a_tiles.as_ptr(),
+                        b_tiles: b_tiles.as_ptr(),
+                        dst: local.as_mut_ptr(),
+                        k_pairs,
+                        m_pairs,
+                        n_pairs,
+                        rows: c_out,
+                        dst_stride: len * 8,
+                    };
+                    // SAFETY: all buffers match `args` dimensions.
+                    unsafe { dense_smopa_all(&args) };
+                }
+                let done = n_pairs * 2 * LANES;
+                if done < len {
+                    let tail_n = len - done;
+                    let tail_b = &mut b_tiles[..k_pairs * 4 * LANES];
+                    tail_b.fill(0);
+                    for s in 0..tail_n {
+                        let rem = range.start + done + s;
+                        let half = s / LANES;
+                        let lane = s % LANES;
+                        let mut k_idx = 0;
+                        for i in 0..c_in {
+                            let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
+                            for &v in src {
+                                let kp = k_idx / 2;
+                                let sub = k_idx % 2;
+                                let base = kp * 4 * LANES + half * 2 * LANES + 2 * lane + sub;
+                                tail_b[base] = v as i16;
+                                k_idx += 1;
+                            }
+                        }
+                    }
+                    let mut tail_dst = vec![0i64; c_out * 2 * LANES];
+                    let args = DenseArgs {
+                        a_tiles: a_tiles.as_ptr(),
+                        b_tiles: tail_b.as_ptr(),
+                        dst: tail_dst.as_mut_ptr(),
+                        k_pairs,
+                        m_pairs,
+                        n_pairs: 1,
+                        rows: c_out,
+                        dst_stride: 2 * LANES * 8,
+                    };
+                    // SAFETY: `tail_b` holds one 32-col strip and `tail_dst` holds `c_out * 32` i64s.
+                    unsafe { dense_smopa_all(&args) };
+                    for o in 0..c_out {
+                        local[o * len + done..][..tail_n]
+                            .copy_from_slice(&tail_dst[o * 2 * LANES..][..tail_n]);
+                    }
+                }
+                for o in 0..c_out {
+                    columns
+                        .row(g * c_out + o)
+                        .copy_from_slice(&local[o * len..][..len]);
+                }
+            }
+        });
     }
 }

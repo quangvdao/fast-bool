@@ -599,3 +599,177 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
     });
     (!bad.into_inner()).then_some(words)
 }
+
+/// See [`crate::field::dense_layer_i64`], accelerated with NEON `vmlal_s16`
+/// on 4x4 tiles when inputs fit in `i16` and partial sums fit in `i32`.
+pub fn dense_layer_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i64],
+    out: &mut [i64],
+) {
+    let k = c_in * radix;
+    let bound = crate::par::map_reduce(
+        input.len(),
+        crate::par::chunk_len(input.len(), 1 << 14, 1),
+        || 0,
+        |range| {
+            input[range]
+                .iter()
+                .map(|x| x.unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        },
+        u64::max,
+    );
+    if bound > i16::MAX as u64 || (bound as u128) * (k as u128) >= 1 << 31 {
+        return crate::field::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out);
+    }
+    assert_eq!(coeffs.len(), groups * c_out * k);
+    let remaining = input.len() / (groups * c_in);
+    assert_eq!(input.len(), groups * c_in * remaining);
+    let next = remaining / radix;
+    assert_eq!(out.len(), groups * c_out * next);
+    let k_pad = k.next_multiple_of(8);
+    let mut c_mat = vec![0i16; groups * c_out * k_pad];
+    for g in 0..groups {
+        for o in 0..c_out {
+            let src = &coeffs[(g * c_out + o) * k..][..k];
+            let dst = &mut c_mat[(g * c_out + o) * k_pad..][..k];
+            for (d, &c) in dst.iter_mut().zip(src) {
+                *d = i16::from(c);
+            }
+        }
+    }
+    crate::par::column_chunks(
+        out,
+        groups * c_out,
+        next,
+        crate::par::chunk_len(next, 16, 4),
+        |range, columns| {
+            let mut x_tile = vec![0i16; 4 * k_pad];
+            for g in 0..groups {
+                let c_group = &c_mat[g * c_out * k_pad..];
+                let mut rem = range.start;
+                while rem + 4 <= range.end {
+                    for r in 0..4 {
+                        let dst_row = &mut x_tile[r * k_pad..][..k];
+                        for i in 0..c_in {
+                            let src =
+                                &input[(g * c_in + i) * remaining + (rem + r) * radix..][..radix];
+                            for (d, &x) in dst_row[i * radix..][..radix].iter_mut().zip(src) {
+                                *d = x as i16;
+                            }
+                        }
+                    }
+                    let xp = [
+                        x_tile.as_ptr(),
+                        x_tile.as_ptr().wrapping_add(k_pad),
+                        x_tile.as_ptr().wrapping_add(2 * k_pad),
+                        x_tile.as_ptr().wrapping_add(3 * k_pad),
+                    ];
+                    let off = rem - range.start;
+                    let mut o = 0;
+                    while o + 4 <= c_out {
+                        let cp = [
+                            c_group.as_ptr().wrapping_add(o * k_pad),
+                            c_group.as_ptr().wrapping_add((o + 1) * k_pad),
+                            c_group.as_ptr().wrapping_add((o + 2) * k_pad),
+                            c_group.as_ptr().wrapping_add((o + 3) * k_pad),
+                        ];
+                        // SAFETY: NEON is mandatory on AArch64; `k_pad` is a multiple of 8
+                        // and every pointer addresses `k_pad` valid `i16` elements.
+                        let sums = unsafe {
+                            let mut a = [[vdupq_n_s32(0); 4]; 4];
+                            let mut p = 0;
+                            while p < k_pad {
+                                let xv0 = vld1q_s16(xp[0].add(p));
+                                let xv1 = vld1q_s16(xp[1].add(p));
+                                let xv2 = vld1q_s16(xp[2].add(p));
+                                let xv3 = vld1q_s16(xp[3].add(p));
+                                let xlo = [
+                                    vget_low_s16(xv0),
+                                    vget_low_s16(xv1),
+                                    vget_low_s16(xv2),
+                                    vget_low_s16(xv3),
+                                ];
+                                let xfull = [xv0, xv1, xv2, xv3];
+                                for oi in 0..4 {
+                                    let cv = vld1q_s16(cp[oi].add(p));
+                                    let clo = vget_low_s16(cv);
+                                    for ri in 0..4 {
+                                        let t = vmlal_s16(a[oi][ri], clo, xlo[ri]);
+                                        a[oi][ri] = vmlal_high_s16(t, cv, xfull[ri]);
+                                    }
+                                }
+                                p += 8;
+                            }
+                            let mut res = [[0i64; 4]; 4];
+                            for oi in 0..4 {
+                                for ri in 0..4 {
+                                    res[oi][ri] = i64::from(vaddvq_s32(a[oi][ri]));
+                                }
+                            }
+                            res
+                        };
+                        for (oi, row) in sums.iter().enumerate() {
+                            columns.row(g * c_out + o + oi)[off..][..4].copy_from_slice(row);
+                        }
+                        o += 4;
+                    }
+                    while o < c_out {
+                        let cp = c_group.as_ptr().wrapping_add(o * k_pad);
+                        // SAFETY: `cp` and `xp[0..4]` each hold `k_pad` valid `i16` elements.
+                        let sums = unsafe {
+                            let mut a = [vdupq_n_s32(0); 4];
+                            let mut p = 0;
+                            while p < k_pad {
+                                let cv = vld1q_s16(cp.add(p));
+                                let clo = vget_low_s16(cv);
+                                for ri in 0..4 {
+                                    let xv = vld1q_s16(xp[ri].add(p));
+                                    let t = vmlal_s16(a[ri], clo, vget_low_s16(xv));
+                                    a[ri] = vmlal_high_s16(t, cv, xv);
+                                }
+                                p += 8;
+                            }
+                            [
+                                i64::from(vaddvq_s32(a[0])),
+                                i64::from(vaddvq_s32(a[1])),
+                                i64::from(vaddvq_s32(a[2])),
+                                i64::from(vaddvq_s32(a[3])),
+                            ]
+                        };
+                        columns.row(g * c_out + o)[off..][..4].copy_from_slice(&sums);
+                        o += 1;
+                    }
+                    rem += 4;
+                }
+                while rem < range.end {
+                    let dst_row = &mut x_tile[..k];
+                    for i in 0..c_in {
+                        let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
+                        for (d, &x) in dst_row[i * radix..][..radix].iter_mut().zip(src) {
+                            *d = x as i16;
+                        }
+                    }
+                    let x0 = &x_tile[..k_pad];
+                    let off = rem - range.start;
+                    for o in 0..c_out {
+                        let co = &c_group[o * k_pad..][..k_pad];
+                        let s: i32 = co
+                            .iter()
+                            .zip(x0)
+                            .map(|(&c, &x)| i32::from(c) * i32::from(x))
+                            .sum();
+                        columns.row(g * c_out + o)[off] = i64::from(s);
+                    }
+                    rem += 1;
+                }
+            }
+        },
+    );
+}
