@@ -156,6 +156,38 @@ pub fn xor_gram(rows: &[&[u64]]) -> Option<Vec<u64>> {
     }
 }
 
+/// Gather sixteen byte slices into little-endian patterns in streaming SVE.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
+    let tail = bytes.len() / 16;
+    if !tail.is_multiple_of(64) || !available() {
+        return crate::neon::gather_patterns16(bytes);
+    }
+    let mut out = Vec::<u16>::with_capacity(tail);
+    let invalid = crate::par::chunks_mut(
+        &mut out.spare_capacity_mut()[..tail],
+        crate::par::chunk_len(tail, 1 << 14, 64),
+        || false,
+        |start, slots| {
+            // SAFETY: Each of the sixteen slices contains start + slots.len()
+            // bytes. The chunk holds a multiple of 64 writable u16 values.
+            // This kernel uses 64-byte streaming vectors without enabling ZA.
+            unsafe {
+                arm::gather16(
+                    bytes[start..].as_ptr(),
+                    tail,
+                    slots.as_mut_ptr().cast(),
+                    slots.len(),
+                )
+            }
+        },
+        |a, b| a || b,
+    );
+    // SAFETY: The kernel initialized all 64 patterns per iteration in each chunk.
+    unsafe { out.set_len(tail) };
+    (!invalid).then_some(out)
+}
+
 /// Whether the SME2 UMOPA materialize kernel handles this field and weight count.
 pub fn supports_materialize<E: Field>(count: usize) -> bool {
     let ty = std::any::TypeId::of::<E>();
@@ -535,6 +567,64 @@ mod arm {
                 options(nostack)
             );
         }
+    }
+
+    pub(super) unsafe fn gather16(
+        src: *const u8,
+        stride: usize,
+        dst: *mut u16,
+        count: usize,
+    ) -> bool {
+        debug_assert!(count > 0 && count.is_multiple_of(64));
+        let invalid: u32;
+        // SAFETY: The caller checked the streaming vector length. No ZA state
+        // is accessed. Each iteration reads 64 bytes at each row pointer and
+        // writes 64 interleaved u16s. All vector registers are clobbered by SMSTART.
+        unsafe {
+            asm!(
+                ".arch_extension sme2",
+                "smstart sm",
+                "ptrue p0.b",
+                "dup z3.b, #0",
+                "20:",
+                "mov x9, {src}",
+                ".irp acc, z0, z1",
+                "ld1b {{z2.b}}, p0/z, [x9]",
+                "orr z3.d, z3.d, z2.d",
+                r"mov \acc\().d, z2.d",
+                ".irp bit, 1, 2, 3, 4, 5, 6, 7",
+                "add x9, x9, {stride}",
+                "ld1b {{z2.b}}, p0/z, [x9]",
+                "orr z3.d, z3.d, z2.d",
+                r"lsl z2.b, z2.b, #\bit",
+                r"orr \acc\().d, \acc\().d, z2.d",
+                ".endr",
+                "add x9, x9, {stride}",
+                ".endr",
+                "st2b {{z0.b, z1.b}}, p0, [{dst}]",
+                "add {src}, {src}, #64",
+                "add {dst}, {dst}, #128",
+                "subs {count}, {count}, #64",
+                "b.ne 20b",
+                "cmphi p1.b, p0/z, z3.b, #1",
+                "ptest p0, p1.b",
+                "cset {invalid:w}, ne",
+                "smstop sm",
+                src = inout(reg) src => _, dst = inout(reg) dst => _,
+                count = inout(reg) count => _, stride = in(reg) stride,
+                invalid = lateout(reg) invalid, out("x9") _, out("p0") _, out("p1") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack),
+            );
+        }
+        invalid != 0
     }
 
     #[repr(C)]
