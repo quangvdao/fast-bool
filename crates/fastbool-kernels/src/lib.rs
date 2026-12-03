@@ -24,6 +24,9 @@ pub mod planes;
 pub mod reference;
 #[allow(unsafe_code)]
 pub mod sme;
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod x86;
 
 pub use dispatch::{backend, force_backend, Backend};
 

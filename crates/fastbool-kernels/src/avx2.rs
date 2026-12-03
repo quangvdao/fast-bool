@@ -78,47 +78,50 @@ unsafe fn gather_chunk(
     range: std::ops::Range<usize>,
     sink: &mut par::Sink<'_, u16>,
 ) -> bool {
-    const TILE: usize = 32;
-    let zero = _mm256_setzero_si256();
-    let mut seen = zero;
-    for start in (range.clone()).step_by(TILE * 32) {
-        let nvec = (range.end - start).min(TILE * 32) / 32;
-        let mut nibbles = [[zero; TILE]; 4];
-        // Read four streams at a time to limit cache conflicts at power-of-two strides.
-        for (group, tile) in nibbles.iter_mut().enumerate() {
-            for (v, value) in tile[..nvec].iter_mut().enumerate() {
-                let at = 4 * group * stride + start + v * 32;
-                let mut nibble = zero;
-                for row in (0..4).rev() {
-                    // SAFETY: The last vector ends within its row and row + 4*group < 16.
-                    let x =
-                        unsafe { _mm256_loadu_si256(bytes.as_ptr().add(at + row * stride).cast()) };
-                    seen = _mm256_or_si256(seen, x);
-                    nibble = _mm256_or_si256(_mm256_add_epi8(nibble, nibble), x);
+    let mut seen = _mm256_setzero_si256();
+    for start in range.clone().step_by(64) {
+        let vectors = (range.end - start).min(64) / 32;
+        let dst = sink.spare_ptr_mut(32 * vectors);
+        let mut low = [_mm256_setzero_si256(); 2];
+        // Read one cache line from each of eight rows before accessing the
+        // other eight rows, which map to the same cache sets at power-of-two strides.
+        for half in 0..2 {
+            for (v, lo) in low[..vectors].iter_mut().enumerate() {
+                let at = 8 * half * stride + start + 32 * v;
+                let load = |row: usize| {
+                    // SAFETY: row < 8 at every call. Each vector lies entirely
+                    // in row (8 * half + row) of the input.
+                    unsafe { _mm256_loadu_si256(bytes.as_ptr().add(at + row * stride).cast()) }
+                };
+                let [a, b, c, d, e, f, g, h] = std::array::from_fn(load);
+                let or = _mm256_or_si256;
+                seen = or(seen, or(or(or(a, b), or(c, d)), or(or(e, f), or(g, h))));
+                let ab = or(a, _mm256_slli_epi16::<1>(b));
+                let cd = or(_mm256_slli_epi16::<2>(c), _mm256_slli_epi16::<3>(d));
+                let ef = or(_mm256_slli_epi16::<4>(e), _mm256_slli_epi16::<5>(f));
+                let gh = or(_mm256_slli_epi16::<6>(g), _mm256_slli_epi16::<7>(h));
+                let bits = or(or(ab, cd), or(ef, gh));
+                if half == 0 {
+                    *lo = bits;
+                } else {
+                    let a = _mm256_unpacklo_epi8(*lo, bits);
+                    let b = _mm256_unpackhi_epi8(*lo, bits);
+                    // SAFETY: Each v initializes 32 u16 slots in the reservation.
+                    unsafe {
+                        _mm256_storeu_si256(
+                            dst.add(32 * v).cast(),
+                            _mm256_permute2x128_si256::<0x20>(a, b),
+                        );
+                        _mm256_storeu_si256(
+                            dst.add(32 * v + 16).cast(),
+                            _mm256_permute2x128_si256::<0x31>(a, b),
+                        );
+                    }
                 }
-                *value = nibble;
             }
         }
-        let dst = sink.spare_ptr_mut(nvec * 32);
-        for v in 0..nvec {
-            let lo = _mm256_or_si256(nibbles[0][v], _mm256_slli_epi16::<4>(nibbles[1][v]));
-            let hi = _mm256_or_si256(nibbles[2][v], _mm256_slli_epi16::<4>(nibbles[3][v]));
-            let a = _mm256_unpacklo_epi8(lo, hi);
-            let b = _mm256_unpackhi_epi8(lo, hi);
-            // SAFETY: Each iteration initializes its own 32 u16 slots within the reservation.
-            unsafe {
-                _mm256_storeu_si256(
-                    dst.add(32 * v).cast(),
-                    _mm256_permute2x128_si256::<0x20>(a, b),
-                );
-                _mm256_storeu_si256(
-                    dst.add(32 * v + 16).cast(),
-                    _mm256_permute2x128_si256::<0x31>(a, b),
-                );
-            }
-        }
-        // SAFETY: The stores above initialized exactly these slots.
-        unsafe { sink.advance(nvec * 32) };
+        // SAFETY: The second pass initialized every reserved slot.
+        unsafe { sink.advance(vectors * 32) };
     }
     _mm256_testz_si256(seen, _mm256_set1_epi8(-2)) == 0
 }

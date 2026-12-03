@@ -393,8 +393,8 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
 /// Accumulate `weights[i]` into `bins[min(p, !p)]` for 16-bit baseline patterns.
 pub fn histogram_add_u16<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [E::Wide]) {
     #[cfg(target_arch = "x86_64")]
-    if backend() == Backend::Avx512 {
-        return crate::avx512::histogram_add_u16(patterns, weights, bins);
+    if matches!(backend(), Backend::Avx2 | Backend::Avx512) {
+        return crate::x86::histogram_add_u16(patterns, weights, bins);
     }
     assert_eq!(patterns.len(), weights.len());
     assert!(bins.len() >= 32768);
