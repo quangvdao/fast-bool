@@ -13,6 +13,8 @@ pub fn sha3_available() -> bool {
 
 /// Rows-by-sources grid of `popcount((x & !inactive) ^ negative)` over
 /// `len` words, with `BCAX` computing `negative ^ (x & !inactive)`.
+/// Flushes byte accumulators into `uint16x8_t` with `vpadalq_u8` every 31
+/// vectors and reduces horizontally to `u64` only every 128 strips (or end).
 ///
 /// # Safety
 /// The CPU must support SHA3, and every pointer must address `len` words.
@@ -27,23 +29,35 @@ unsafe fn grid_sha3<const R: usize, const S: usize>(
     let mut word = 0;
     unsafe {
         while word + 2 <= len {
-            let vectors = ((len - word) / 2).min(31);
-            let mut bytes = [[vdupq_n_u8(0); S]; R];
-            for _ in 0..vectors {
-                let x: [uint64x2_t; S] = std::array::from_fn(|s| vld1q_u64(sources[s].add(word)));
+            let mut tot = [[vdupq_n_u16(0); S]; R];
+            let mut strips = 0usize;
+            while word + 2 <= len && strips < 128 {
+                let vectors = ((len - word) / 2).min(31);
+                let mut bytes = [[vdupq_n_u8(0); S]; R];
+                for _ in 0..vectors {
+                    let x: [uint64x2_t; S] =
+                        std::array::from_fn(|s| vld1q_u64(sources[s].add(word)));
+                    for r in 0..R {
+                        let a = vld1q_u64(inactive[r].add(word));
+                        let n = vld1q_u64(negative[r].add(word));
+                        for s in 0..S {
+                            let signed = vbcaxq_u64(n, x[s], a);
+                            bytes[r][s] =
+                                vaddq_u8(bytes[r][s], vcntq_u8(vreinterpretq_u8_u64(signed)));
+                        }
+                    }
+                    word += 2;
+                }
                 for r in 0..R {
-                    let a = vld1q_u64(inactive[r].add(word));
-                    let n = vld1q_u64(negative[r].add(word));
                     for s in 0..S {
-                        let signed = vbcaxq_u64(n, x[s], a);
-                        bytes[r][s] = vaddq_u8(bytes[r][s], vcntq_u8(vreinterpretq_u8_u64(signed)));
+                        tot[r][s] = vpadalq_u8(tot[r][s], bytes[r][s]);
                     }
                 }
-                word += 2;
+                strips += 1;
             }
             for r in 0..R {
                 for s in 0..S {
-                    counts[r][s] += u64::from(vaddlvq_u8(bytes[r][s]));
+                    counts[r][s] += u64::from(vaddlvq_u16(tot[r][s]));
                 }
             }
         }
@@ -60,7 +74,7 @@ unsafe fn grid_sha3<const R: usize, const S: usize>(
     counts
 }
 
-/// The same grid with `AND`, `BIC`-free `EOR`: for CPUs without SHA3.
+/// The same grid with `BIC` + `EOR`: for CPUs without SHA3.
 ///
 /// # Safety
 /// Every pointer must address `len` words.
@@ -74,23 +88,35 @@ unsafe fn grid_plain<const R: usize, const S: usize>(
     let mut word = 0;
     unsafe {
         while word + 2 <= len {
-            let vectors = ((len - word) / 2).min(31);
-            let mut bytes = [[vdupq_n_u8(0); S]; R];
-            for _ in 0..vectors {
-                let x: [uint64x2_t; S] = std::array::from_fn(|s| vld1q_u64(sources[s].add(word)));
+            let mut tot = [[vdupq_n_u16(0); S]; R];
+            let mut strips = 0usize;
+            while word + 2 <= len && strips < 128 {
+                let vectors = ((len - word) / 2).min(31);
+                let mut bytes = [[vdupq_n_u8(0); S]; R];
+                for _ in 0..vectors {
+                    let x: [uint64x2_t; S] =
+                        std::array::from_fn(|s| vld1q_u64(sources[s].add(word)));
+                    for r in 0..R {
+                        let a = vld1q_u64(inactive[r].add(word));
+                        let n = vld1q_u64(negative[r].add(word));
+                        for s in 0..S {
+                            let signed = veorq_u64(vbicq_u64(x[s], a), n);
+                            bytes[r][s] =
+                                vaddq_u8(bytes[r][s], vcntq_u8(vreinterpretq_u8_u64(signed)));
+                        }
+                    }
+                    word += 2;
+                }
                 for r in 0..R {
-                    let a = vld1q_u64(inactive[r].add(word));
-                    let n = vld1q_u64(negative[r].add(word));
                     for s in 0..S {
-                        let signed = veorq_u64(vbicq_u64(x[s], a), n);
-                        bytes[r][s] = vaddq_u8(bytes[r][s], vcntq_u8(vreinterpretq_u8_u64(signed)));
+                        tot[r][s] = vpadalq_u8(tot[r][s], bytes[r][s]);
                     }
                 }
-                word += 2;
+                strips += 1;
             }
             for r in 0..R {
                 for s in 0..S {
-                    counts[r][s] += u64::from(vaddlvq_u8(bytes[r][s]));
+                    counts[r][s] += u64::from(vaddlvq_u16(tot[r][s]));
                 }
             }
         }
@@ -215,20 +241,101 @@ pub fn xor_popcount_four(a: &[u64], partners: [&[u64]; 4]) -> [u64; 4] {
     result
 }
 
-/// See [`crate::reference::xor_gram`].
+/// 4x4 block of Hamming distances over `len` words, sharing each load across
+/// four partners and flushing byte accumulators via `vpadalq_u8` into `u16`.
+///
+/// # Safety
+/// Every pointer in `a` and `b` must address `len` readable `u64` words.
+#[inline(never)]
+unsafe fn xor_gram_tile4x4(a: [*const u64; 4], b: [*const u64; 4], len: usize) -> [[u64; 4]; 4] {
+    let mut out = [[0u64; 4]; 4];
+    let mut i = 0usize;
+    unsafe {
+        while i + 2 <= len {
+            let mut tot = [[vdupq_n_u16(0); 4]; 4];
+            let mut strips = 0usize;
+            while i + 2 <= len && strips < 128 {
+                let vectors = ((len - i) / 2).min(31);
+                let mut acc = [[vdupq_n_u8(0); 4]; 4];
+                for _ in 0..vectors {
+                    let y0 = vld1q_u64(b[0].add(i));
+                    let y1 = vld1q_u64(b[1].add(i));
+                    let y2 = vld1q_u64(b[2].add(i));
+                    let y3 = vld1q_u64(b[3].add(i));
+                    let y = [y0, y1, y2, y3];
+                    for r in 0..4 {
+                        let x = vld1q_u64(a[r].add(i));
+                        for c in 0..4 {
+                            acc[r][c] = vaddq_u8(
+                                acc[r][c],
+                                vcntq_u8(vreinterpretq_u8_u64(veorq_u64(x, y[c]))),
+                            );
+                        }
+                    }
+                    i += 2;
+                }
+                for r in 0..4 {
+                    for c in 0..4 {
+                        tot[r][c] = vpadalq_u8(tot[r][c], acc[r][c]);
+                    }
+                }
+                strips += 1;
+            }
+            for r in 0..4 {
+                for c in 0..4 {
+                    out[r][c] += u64::from(vaddlvq_u16(tot[r][c]));
+                }
+            }
+        }
+        if i < len {
+            for r in 0..4 {
+                let x = *a[r].add(i);
+                for c in 0..4 {
+                    out[r][c] += u64::from((x ^ *b[c].add(i)).count_ones());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// See [`crate::reference::xor_gram`]. Processes L2-sized word chunks with
+/// 4x4 NEON tiles (0.5 loads per product, single DRAM pass over all blocks)
+/// and skips the zero diagonal.
 pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
+    const CHUNK_BYTES: usize = 2 << 20;
     let k = blocks.len();
     let mut gram = vec![0u64; k * k];
-    for u in 0..k {
-        let mut v = u;
-        while v < k {
-            let partners: [&[u64]; 4] = std::array::from_fn(|j| blocks[(v + j).min(k - 1)]);
-            let d = xor_popcount_four(blocks[u], partners);
-            for j in 0..4.min(k - v) {
-                gram[u * k + v + j] = d[j];
-                gram[(v + j) * k + u] = d[j];
+    let Some(first) = blocks.first() else {
+        return gram;
+    };
+    let words = first.len();
+    assert!(blocks.iter().all(|b| b.len() == words));
+    let chunk = (CHUNK_BYTES / (8 * k.max(1)) / 62 * 62).clamp(62, words.max(62));
+    for start in (0..words).step_by(chunk) {
+        let len = chunk.min(words - start);
+        for u0 in (0..k).step_by(4) {
+            let a: [*const u64; 4] =
+                std::array::from_fn(|r| blocks[(u0 + r).min(k - 1)][start..].as_ptr());
+            for v0 in (u0..k).step_by(4) {
+                let b: [*const u64; 4] =
+                    std::array::from_fn(|c| blocks[(v0 + c).min(k - 1)][start..].as_ptr());
+                // SAFETY: every block has `words` elements and `start + len <= words`.
+                let d = unsafe { xor_gram_tile4x4(a, b, len) };
+                for r in 0..4 {
+                    for c in 0..4 {
+                        let (u, v) = (u0 + r, v0 + c);
+                        if u < v && v < k {
+                            gram[u * k + v] += d[r][c];
+                        }
+                    }
+                }
             }
-            v += 4;
+        }
+    }
+    for u in 0..k {
+        for v in u + 1..k {
+            gram[v * k + u] = gram[u * k + v];
         }
     }
     gram
