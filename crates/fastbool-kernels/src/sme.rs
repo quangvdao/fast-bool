@@ -108,11 +108,10 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
 }
 
 /// Pairwise Hamming distances, or `None` when SME2 is missing or the rows
-/// are not a multiple of 8192 bits.
+/// are not a multiple of 512 bits.
 pub fn xor_gram(rows: &[&[u64]]) -> Option<Vec<u64>> {
     let words64 = rows.first()?.len();
-    if !available() || words64 == 0 || words64 % 128 != 0 || rows.iter().any(|r| r.len() != words64)
-    {
+    if !available() || words64 == 0 || words64 % 8 != 0 || rows.iter().any(|r| r.len() != words64) {
         return None;
     }
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -217,10 +216,6 @@ mod arm {
     /// Rows per ZA tile and sources per ZA tile (512-bit vectors of u32).
     const LANES: usize = 16;
 
-    /// Sources per row that the first layer collects before writing them
-    /// out; a multiple of `2 * LANES`.
-    const SPAN: usize = 128;
-
     pub(super) unsafe fn streaming_vector_bytes() -> u64 {
         let bytes: u64;
         // SAFETY: RDSVL is an SME instruction usable outside streaming mode.
@@ -235,137 +230,163 @@ mod arm {
         bytes
     }
 
-    /// Transpose 16 rows of `k` u32 words (row stride `k`) at `src` into
-    /// 16-word vectors, the vector of word `w` at `dst + w * dst_stride`
-    /// bytes.
-    #[inline(never)]
-    unsafe fn transpose_tile(src: *const u32, dst: *mut u32, k: usize, dst_stride: usize) {
-        // SAFETY: caller provides 16 readable rows of k words and k writable
-        // vectors at the stride; k is a positive multiple of 16.
-        unsafe {
-            asm!(
-                ".arch_extension sme2",
-                "smstart",
-                "ptrue p0.s",
-                "2:",
-                "mov w12, #0",
-                "mov x10, {src}",
-                "3:",
-                "ld1w {{za0h.s[w12, 0]}}, p0/z, [x10]",
-                "add x10, x10, {stride}",
-                "add w12, w12, #1",
-                "cmp w12, #16",
-                "b.lt 3b",
-                "mov w12, #0",
-                "4:",
-                "st1w {{za0v.s[w12, 0]}}, p0, [{dst}]",
-                "add {dst}, {dst}, {dst_stride}",
-                "add w12, w12, #1",
-                "cmp w12, #16",
-                "b.lt 4b",
-                "add {src}, {src}, #64",
-                "subs {chunks}, {chunks}, #1",
-                "b.ne 2b",
-                "smstop",
-                src = inout(reg) src => _,
-                dst = inout(reg) dst => _,
-                chunks = inout(reg) k / 16 => _,
-                stride = in(reg) k * 4,
-                dst_stride = in(reg) dst_stride,
-                out("x10") _, out("x12") _, out("p0") _,
-                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
-                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
-                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
-                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
-                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
-                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
-                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
-                options(nostack)
-            );
-        }
+    #[repr(C)]
+    struct BlockSpec {
+        src: *const u32, // +0: 32 * k u32s
+        dst: *mut i64,   // +8: dst + col (row 0 pointer)
     }
 
-    /// The first-layer outputs of up to two row tiles (`rows` rows, at most
-    /// 32) and two source tiles over `k` words (k even). With more than 16
-    /// rows, `pq` holds, per word, the vectors P0, P1, Q0, Q1 of two row
-    /// tiles; otherwise it holds P, Q of one. `x` holds, per word, the
-    /// vectors X0, X1 of the two source tiles, so each word's operands load
-    /// with one multi-vector load each. Row `r`'s 32 outputs
-    /// (acc + bias[r]) / 2 go to `out + r * out_stride` bytes as i64; the
-    /// kernel computes them in streaming mode, since reading tiles that SME
-    /// stored from the core is slow.
+    #[repr(C)]
+    struct FirstLayerBlocksArgs {
+        specs: *const BlockSpec, // +0
+        n_specs: usize,          // +8
+        xs: *mut u32,            // +16: scratch 32 * k u32s
+        pq: *const u32,          // +24: FirstLayer::pq
+        bias: *const i64,        // +32: FirstLayer::bias
+        k: usize,                // +40: 2 * words64 (multiple of 16)
+        rows: usize,             // +48: planes.rows
+        dst_stride: usize,       // +56: next * 8 bytes
+    }
+
+    /// Run all non-zero 32-source blocks inside a single `smstart`..`smstop`:
+    /// lockstep 2-tile transpose (`za0h` + `za1h` -> full 128 B cache-line writes),
+    /// interleaved single-vector loads with `BMOPA`/`BMOPS` (two-tile and odd
+    /// one-tile groups), and direct 256-byte streaming-mode `st1d` writes.
     #[inline(never)]
-    unsafe fn block(
-        pq: *const u32,
-        x: *const u32,
-        k: usize,
-        bias: *const i64,
-        rows: usize,
-        out: *mut i64,
-        out_stride: usize,
-    ) {
-        // SAFETY: caller provides 64k (rows > 16) or 32k readable words
-        // behind `pq`, 32k behind `x`, `rows` biases, and `rows` writable
-        // runs of 32 i64 at the stride; k is positive and even and
-        // 0 < rows <= 32.
+    unsafe fn first_layer_blocks(args: &FirstLayerBlocksArgs) {
+        if args.n_specs == 0 {
+            return;
+        }
+        // SAFETY: caller ensures every `specs[i].src` holds `32 * k` u32s,
+        // `specs[i].dst` has `rows` rows of 32 writable i64s at `dst_stride`,
+        // `xs` holds `32 * k` u32s, `pq` matches `FirstLayer::new`, `bias` has
+        // `rows` i64s, and `k` is a positive multiple of 16.
         unsafe {
             asm!(
                 ".arch_extension sme2",
                 "smstart",
-                "zero {{za}}",
                 "ptrue p0.s",
                 "ptrue p1.d",
-                "ptrue pn8.s",
-                "cmp {rows}, #16",
-                "b.ls 3f",
-                // Two row tiles, two words per iteration: za0, za1 hold
-                // rows 0-15 and za2, za3 rows 16-31.
-                "2:",
-                "ld1w {{z0.s-z3.s}}, pn8/z, [{pq}]",
-                "ld1w {{z4.s-z7.s}}, pn8/z, [{x}]",
-                "ld1w {{z8.s-z11.s}}, pn8/z, [{pq}, #4, mul vl]",
-                "bmopa za0.s, p0/m, p0/m, z0.s, z4.s",
-                "bmopa za1.s, p0/m, p0/m, z0.s, z5.s",
-                "bmopa za2.s, p0/m, p0/m, z1.s, z4.s",
-                "bmopa za3.s, p0/m, p0/m, z1.s, z5.s",
-                "bmops za0.s, p0/m, p0/m, z2.s, z4.s",
-                "bmops za1.s, p0/m, p0/m, z2.s, z5.s",
-                "bmops za2.s, p0/m, p0/m, z3.s, z4.s",
-                "bmops za3.s, p0/m, p0/m, z3.s, z5.s",
-                "bmopa za0.s, p0/m, p0/m, z8.s, z6.s",
-                "bmopa za1.s, p0/m, p0/m, z8.s, z7.s",
-                "bmopa za2.s, p0/m, p0/m, z9.s, z6.s",
-                "bmopa za3.s, p0/m, p0/m, z9.s, z7.s",
-                "bmops za0.s, p0/m, p0/m, z10.s, z6.s",
-                "bmops za1.s, p0/m, p0/m, z10.s, z7.s",
-                "bmops za2.s, p0/m, p0/m, z11.s, z6.s",
-                "bmops za3.s, p0/m, p0/m, z11.s, z7.s",
-                "add {pq}, {pq}, #512",
-                "add {x}, {x}, #256",
-                "subs {k}, {k}, #1",
-                "b.ne 2b",
-                "b 5f",
-                // One row tile, two words per iteration: even words go to
-                // za0, za1 and odd words to za2, za3, which are then added
-                // into za0, za1.
-                "3:",
-                "ld1w {{z0.s-z3.s}}, pn8/z, [{pq}]",
-                "ld1w {{z4.s-z7.s}}, pn8/z, [{x}]",
-                "bmopa za0.s, p0/m, p0/m, z0.s, z4.s",
-                "bmopa za1.s, p0/m, p0/m, z0.s, z5.s",
-                "bmopa za2.s, p0/m, p0/m, z2.s, z6.s",
-                "bmopa za3.s, p0/m, p0/m, z2.s, z7.s",
-                "bmops za0.s, p0/m, p0/m, z1.s, z4.s",
-                "bmops za1.s, p0/m, p0/m, z1.s, z5.s",
-                "bmops za2.s, p0/m, p0/m, z3.s, z6.s",
-                "bmops za3.s, p0/m, p0/m, z3.s, z7.s",
-                "add {pq}, {pq}, #256",
-                "add {x}, {x}, #256",
-                "subs {k}, {k}, #1",
-                "b.ne 3b",
+
+                "ldr x16, [{args}, #0]",       // spec_ptr
+                "ldr x17, [{args}, #8]",       // spec_rem
+                "ldr x14, [{args}, #40]",      // k
+                "ldr x15, [{args}, #48]",      // total rows
+
+                "10:",
+                "ldr x0, [x16, #0]",           // src_b
+                "ldr x1, [x16, #8]",           // dst_b
+                "add x16, x16, #16",
+
+                // Phase 1: lockstep 2-tile transpose into xs[w][2][16]
+                "mov x3, x0",                  // src_chunk
+                "ldr x4, [{args}, #16]",       // xp = xs
+                "lsr x6, x14, #4",             // chunks = k / 16
+                "lsl x5, x14, #2",             // src_row_stride = k * 4
+                "11:",
                 "mov w12, #0",
-                "4:",
+                "mov x7, x3",
+                "add x9, x3, x5, lsl #4",      // second 16 rows
+                "12:",
+                "ld1w {{za0h.s[w12, 0]}}, p0/z, [x7]",
+                "ld1w {{za1h.s[w12, 0]}}, p0/z, [x9]",
+                "add x7, x7, x5",
+                "add x9, x9, x5",
+                "add w12, w12, #1",
+                "cmp w12, #16",
+                "b.lt 12b",
+                "mov w12, #0",
+                "add x10, x4, #64",
+                "13:",
+                "st1w {{za0v.s[w12, 0]}}, p0, [x4]",
+                "st1w {{za1v.s[w12, 0]}}, p0, [x10]",
+                "add x4, x4, #128",
+                "add x10, x10, #128",
+                "add w12, w12, #1",
+                "cmp w12, #16",
+                "b.lt 13b",
+                "add x3, x3, #64",
+                "subs x6, x6, #1",
+                "b.ne 11b",
+
+                // Phase 2: row-group loop (32 rows per group, optional odd <=16)
+                "ldr x3, [{args}, #24]",       // pq_ptr
+                "ldr x11, [{args}, #32]",      // bias_ptr
+                "mov x10, x1",                 // row_dst = dst_b
+                "mov x9, x15",                 // rem_rows = total rows
+                "ldr x13, [{args}, #56]",      // dst_stride
+
+                "20:",
+                "cbz x9, 90f",
+                "cmp x9, #32",
+                "mov x8, #32",
+                "csel x8, x9, x8, lo",         // group_rows = min(rem_rows, 32)
+                "zero {{za}}",
+                "ldr x7, [{args}, #16]",       // xp = xs
+                "lsr x6, x14, #1",             // k / 2
+                "cmp x8, #16",
+                "b.ls 30f",
+
+                // Two row tiles, interleaved single-vector loads (two words / iter)
+                "21:",
+                "ld1w {{z0.s}}, p0/z, [x7]",
+                "ld1w {{z1.s}}, p0/z, [x7, #1, mul vl]",
+                "ld1w {{z2.s}}, p0/z, [x3]",
+                "ld1w {{z3.s}}, p0/z, [x3, #1, mul vl]",
+                "ld1w {{z4.s}}, p0/z, [x3, #2, mul vl]",
+                "ld1w {{z5.s}}, p0/z, [x3, #3, mul vl]",
+                "bmopa za0.s, p0/m, p0/m, z2.s, z0.s",
+                "bmopa za1.s, p0/m, p0/m, z2.s, z1.s",
+                "bmopa za2.s, p0/m, p0/m, z3.s, z0.s",
+                "bmopa za3.s, p0/m, p0/m, z3.s, z1.s",
+                "bmops za0.s, p0/m, p0/m, z4.s, z0.s",
+                "bmops za1.s, p0/m, p0/m, z4.s, z1.s",
+                "bmops za2.s, p0/m, p0/m, z5.s, z0.s",
+                "bmops za3.s, p0/m, p0/m, z5.s, z1.s",
+                "ld1w {{z0.s}}, p0/z, [x7, #2, mul vl]",
+                "ld1w {{z1.s}}, p0/z, [x7, #3, mul vl]",
+                "ld1w {{z2.s}}, p0/z, [x3, #4, mul vl]",
+                "ld1w {{z3.s}}, p0/z, [x3, #5, mul vl]",
+                "ld1w {{z4.s}}, p0/z, [x3, #6, mul vl]",
+                "ld1w {{z5.s}}, p0/z, [x3, #7, mul vl]",
+                "bmopa za0.s, p0/m, p0/m, z2.s, z0.s",
+                "bmopa za1.s, p0/m, p0/m, z2.s, z1.s",
+                "bmopa za2.s, p0/m, p0/m, z3.s, z0.s",
+                "bmopa za3.s, p0/m, p0/m, z3.s, z1.s",
+                "bmops za0.s, p0/m, p0/m, z4.s, z0.s",
+                "bmops za1.s, p0/m, p0/m, z4.s, z1.s",
+                "bmops za2.s, p0/m, p0/m, z5.s, z0.s",
+                "bmops za3.s, p0/m, p0/m, z5.s, z1.s",
+                "add x7, x7, #256",
+                "add x3, x3, #512",
+                "subs x6, x6, #1",
+                "b.ne 21b",
+                "b 50f",
+
+                // Odd last <=16 row tile (two words / iter into za0..za3)
+                "30:",
+                "ld1w {{z0.s}}, p0/z, [x7]",
+                "ld1w {{z1.s}}, p0/z, [x7, #1, mul vl]",
+                "ld1w {{z2.s}}, p0/z, [x3]",
+                "ld1w {{z3.s}}, p0/z, [x3, #1, mul vl]",
+                "bmopa za0.s, p0/m, p0/m, z2.s, z0.s",
+                "bmopa za1.s, p0/m, p0/m, z2.s, z1.s",
+                "bmops za0.s, p0/m, p0/m, z3.s, z0.s",
+                "bmops za1.s, p0/m, p0/m, z3.s, z1.s",
+                "ld1w {{z0.s}}, p0/z, [x7, #2, mul vl]",
+                "ld1w {{z1.s}}, p0/z, [x7, #3, mul vl]",
+                "ld1w {{z2.s}}, p0/z, [x3, #2, mul vl]",
+                "ld1w {{z3.s}}, p0/z, [x3, #3, mul vl]",
+                "bmopa za2.s, p0/m, p0/m, z2.s, z0.s",
+                "bmopa za3.s, p0/m, p0/m, z2.s, z1.s",
+                "bmops za2.s, p0/m, p0/m, z3.s, z0.s",
+                "bmops za3.s, p0/m, p0/m, z3.s, z1.s",
+                "add x7, x7, #256",
+                "add x3, x3, #256",
+                "subs x6, x6, #1",
+                "b.ne 30b",
+                "mov w12, #0",
+                "31:",
                 "mova z0.s, p0/m, za0h.s[w12, 0]",
                 "mova z1.s, p0/m, za2h.s[w12, 0]",
                 "add z0.s, z0.s, z1.s",
@@ -376,24 +397,18 @@ mod arm {
                 "mova za1h.s[w12, 0], p0/m, z0.s",
                 "add w12, w12, #1",
                 "cmp w12, #16",
-                "b.lt 4b",
-                // Row r: widen its two 16-source slices to i64, add the
-                // bias, halve (the sum is even: see the module
-                // documentation) and store.
-                "5:",
+                "b.lt 31b",
+
+                // Epilogue: unpack first <=16 rows (za0, za1) and next <=16 (za2, za3)
+                "50:",
                 "mov w12, #0",
-                "6:",
-                "cmp w12, #16",
-                "b.hs 7f",
+                "51:",
+                "cmp w12, w8",
+                "b.hs 55f",
+                "ld1rd {{z6.d}}, p1/z, [x11]",
+                "add x11, x11, #8",
                 "mova z0.s, p0/m, za0h.s[w12, 0]",
                 "mova z1.s, p0/m, za1h.s[w12, 0]",
-                "b 8f",
-                "7:",
-                "sub w13, w12, #16",
-                "mova z0.s, p0/m, za2h.s[w13, 0]",
-                "mova z1.s, p0/m, za3h.s[w13, 0]",
-                "8:",
-                "ld1rd {{z6.d}}, p1/z, [{bias}]",
                 "sunpklo z2.d, z0.s",
                 "sunpkhi z3.d, z0.s",
                 "sunpklo z4.d, z1.s",
@@ -406,25 +421,61 @@ mod arm {
                 "asr z3.d, p1/m, z3.d, #1",
                 "asr z4.d, p1/m, z4.d, #1",
                 "asr z5.d, p1/m, z5.d, #1",
-                "st1d {{z2.d}}, p1, [{out}]",
-                "st1d {{z3.d}}, p1, [{out}, #1, mul vl]",
-                "st1d {{z4.d}}, p1, [{out}, #2, mul vl]",
-                "st1d {{z5.d}}, p1, [{out}, #3, mul vl]",
-                "add {bias}, {bias}, #8",
-                "add {out}, {out}, {out_stride}",
+                "st1d {{z2.d}}, p1, [x10]",
+                "st1d {{z3.d}}, p1, [x10, #1, mul vl]",
+                "st1d {{z4.d}}, p1, [x10, #2, mul vl]",
+                "st1d {{z5.d}}, p1, [x10, #3, mul vl]",
+                "add x10, x10, x13",
                 "add w12, w12, #1",
-                "cmp w12, {rows:w}",
-                "b.lo 6b",
+                "cmp w12, #16",
+                "b.lt 51b",
+
+                "cmp w8, #16",
+                "b.ls 55f",
+                "sub w5, w8, #16",
+                "mov w12, #0",
+                "52:",
+                "cmp w12, w5",
+                "b.hs 55f",
+                "ld1rd {{z6.d}}, p1/z, [x11]",
+                "add x11, x11, #8",
+                "mova z0.s, p0/m, za2h.s[w12, 0]",
+                "mova z1.s, p0/m, za3h.s[w12, 0]",
+                "sunpklo z2.d, z0.s",
+                "sunpkhi z3.d, z0.s",
+                "sunpklo z4.d, z1.s",
+                "sunpkhi z5.d, z1.s",
+                "add z2.d, z2.d, z6.d",
+                "add z3.d, z3.d, z6.d",
+                "add z4.d, z4.d, z6.d",
+                "add z5.d, z5.d, z6.d",
+                "asr z2.d, p1/m, z2.d, #1",
+                "asr z3.d, p1/m, z3.d, #1",
+                "asr z4.d, p1/m, z4.d, #1",
+                "asr z5.d, p1/m, z5.d, #1",
+                "st1d {{z2.d}}, p1, [x10]",
+                "st1d {{z3.d}}, p1, [x10, #1, mul vl]",
+                "st1d {{z4.d}}, p1, [x10, #2, mul vl]",
+                "st1d {{z5.d}}, p1, [x10, #3, mul vl]",
+                "add x10, x10, x13",
+                "add w12, w12, #1",
+                "b 52b",
+
+                "55:",
+                "sub x9, x9, x8",
+                "b 20b",
+
+                "90:",
+                "subs x17, x17, #1",
+                "b.ne 10b",
+
                 "smstop",
-                pq = inout(reg) pq => _,
-                x = inout(reg) x => _,
-                k = inout(reg) k / 2 => _,
-                bias = inout(reg) bias => _,
-                rows = in(reg) rows,
-                out = inout(reg) out => _,
-                out_stride = in(reg) out_stride,
-                out("x12") _, out("x13") _,
-                out("p0") _, out("p1") _, out("p8") _,
+                args = in(reg) args as *const FirstLayerBlocksArgs,
+                out("x0") _, out("x1") _, out("x3") _, out("x4") _,
+                out("x5") _, out("x6") _, out("x7") _, out("x8") _,
+                out("x9") _, out("x10") _, out("x11") _, out("x12") _,
+                out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _,
+                out("p0") _, out("p1") _,
                 out("v0") _, out("v1") _, out("v2") _, out("v3") _,
                 out("v4") _, out("v5") _, out("v6") _, out("v7") _,
                 out("v8") _, out("v9") _, out("v10") _, out("v11") _,
@@ -438,86 +489,94 @@ mod arm {
         }
     }
 
-    /// Transpose `strip` words starting at element offset `offset` of each of
-    /// the 16 rows `ptrs` into 16-word vectors, the vector of word `w` at
-    /// `dst + w * dst_stride` bytes.
-    #[inline(never)]
-    unsafe fn transpose_rows(
-        ptrs: &[*const u32; 16],
-        offset: usize,
-        dst: *mut u32,
-        strip: usize,
-        dst_stride: usize,
-    ) {
-        // SAFETY: each pointer has `offset + strip` readable words and `dst`
-        // has `strip` writable vectors at the stride; strip is a positive
-        // multiple of 16.
-        unsafe {
-            asm!(
-                ".arch_extension sme2",
-                "smstart",
-                "ptrue p0.s",
-                "2:",
-                "mov w12, #0",
-                "3:",
-                "ldr x10, [{ptrs}, x12, lsl #3]",
-                "ld1w {{za0h.s[w12, 0]}}, p0/z, [x10, {off}, lsl #2]",
-                "add w12, w12, #1",
-                "cmp w12, #16",
-                "b.lt 3b",
-                "mov w12, #0",
-                "4:",
-                "st1w {{za0v.s[w12, 0]}}, p0, [{dst}]",
-                "add {dst}, {dst}, {dst_stride}",
-                "add w12, w12, #1",
-                "cmp w12, #16",
-                "b.lt 4b",
-                "add {off}, {off}, #16",
-                "subs {chunks}, {chunks}, #1",
-                "b.ne 2b",
-                "smstop",
-                ptrs = in(reg) ptrs.as_ptr(),
-                off = inout(reg) offset => _,
-                dst = inout(reg) dst => _,
-                chunks = inout(reg) strip / 16 => _,
-                dst_stride = in(reg) dst_stride,
-                out("x10") _, out("x12") _, out("p0") _,
-                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
-                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
-                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
-                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
-                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
-                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
-                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
-                options(nostack)
-            );
-        }
+    #[repr(C)]
+    struct GramPair2x2 {
+        a0_off: usize, // byte offset into buffer
+        a1_off: usize,
+        b0_off: usize,
+        b1_off: usize,
+        c00: *mut i32,
+        c01: *mut i32,
+        c10: *mut i32,
+        c11: *mut i32,
     }
 
-    /// For a pair of row tiles (a0, a1) at `a` and a pair (b0, b1) at `b`,
-    /// each word's two vectors adjacent and the words `stride` bytes apart:
-    /// acc[2i + j][r][c] += sum_w xnorpop(a_i[w][r], b_j[w][c]), with the four
-    /// 16x16 i32 accumulators loaded into and stored back from ZA.
+    #[repr(C)]
+    struct XorGramArgs {
+        ptrs: *const *const u32,   // +0: tiles * 16 row pointers
+        buffer: *mut u32,          // +8: tiles * strip * 16 u32s
+        pairs: *const GramPair2x2, // +16
+        tiles: usize,              // +24
+        num_pairs: usize,          // +32
+        strip: usize,              // +40 (multiple of 16)
+        strips: usize,             // +48
+    }
+
+    /// Run all strips of `xor_gram` in a single `smstart`..`smstop`, with 2x2 ZA
+    /// tile outer products and 2x unrolled inner BMOPA loop.
     #[inline(never)]
-    unsafe fn gram22(
-        a: *const u32,
-        b: *const u32,
-        stride: usize,
-        acc: [*mut i32; 4],
-        strip: usize,
-    ) {
-        // SAFETY: a and b have `strip` pairs of vectors at the stride; acc_j
-        // has 256 writable i32; strip > 0.
+    unsafe fn xor_gram_all_strips(args: &XorGramArgs) {
+        if args.strips == 0 || args.num_pairs == 0 {
+            return;
+        }
+        // SAFETY: caller ensures `ptrs` holds `tiles * 16` valid pointers with
+        // `strips * strip` readable u32s, `buffer` holds `tiles * strip * 16`
+        // u32s, and every `GramPair2x2` points inside `buffer` and `acc`.
         unsafe {
             asm!(
                 ".arch_extension sme2",
                 "smstart",
                 "ptrue p0.s",
-                "ptrue pn8.s",
+                "mov x0, #0",             // strip_idx
+                "mov x1, #0",             // word_off = strip_idx * strip
+                "ldr x2, [{args}, #48]",  // strips
+                "10:",
+                // Phase 1: transpose `tiles` groups of 16 rows at `word_off`
+                "ldr x3, [{args}, #0]",   // ptrs_t
+                "ldr x4, [{args}, #8]",   // dst = buffer
+                "ldr x5, [{args}, #24]",  // t_rem = tiles
+                "11:",
+                "mov x6, x1",             // off = word_off
+                "ldr x7, [{args}, #40]",  // strip
+                "lsr x7, x7, #4",         // chunks = strip / 16
+                "12:",
                 "mov w12, #0",
-                "mov x10, {c0}", "mov x11, {c1}", "mov x13, {c2}", "mov x14, {c3}",
-                "1:",
+                "13:",
+                "ldr x9, [x3, x12, lsl #3]",
+                "ld1w {{za0h.s[w12, 0]}}, p0/z, [x9, x6, lsl #2]",
+                "add w12, w12, #1",
+                "cmp w12, #16",
+                "b.lt 13b",
+                "mov w12, #0",
+                "14:",
+                "st1w {{za0v.s[w12, 0]}}, p0, [x4]",
+                "add x4, x4, #64",
+                "add w12, w12, #1",
+                "cmp w12, #16",
+                "b.lt 14b",
+                "add x6, x6, #16",
+                "subs x7, x7, #1",
+                "b.ne 12b",
+                "add x3, x3, #128",       // 16 * 8 bytes
+                "subs x5, x5, #1",
+                "b.ne 11b",
+
+                // Phase 2: 2x2 ZA tile pairs
+                "ldr x3, [{args}, #16]",  // pair_ptr
+                "ldr x4, [{args}, #32]",  // p_rem = num_pairs
+                "ldr x15, [{args}, #8]",  // buf_base
+                "20:",
+                "ldr x5, [x3, #32]",      // c00
+                "ldr x6, [x3, #40]",      // c01
+                "ldr x7, [x3, #48]",      // c10
+                "ldr x9, [x3, #56]",      // c11
+                "cbnz x0, 21f",
+                "zero {{za}}",
+                "b 22f",
+                "21:",
+                "mov w12, #0",
+                "mov x10, x5", "mov x11, x6", "mov x13, x7", "mov x14, x9",
+                "210:",
                 "ld1w {{za0h.s[w12, 0]}}, p0/z, [x10]",
                 "ld1w {{za1h.s[w12, 0]}}, p0/z, [x11]",
                 "ld1w {{za2h.s[w12, 0]}}, p0/z, [x13]",
@@ -525,37 +584,69 @@ mod arm {
                 "add x10, x10, #64", "add x11, x11, #64", "add x13, x13, #64", "add x14, x14, #64",
                 "add w12, w12, #1",
                 "cmp w12, #16",
-                "b.lt 1b",
-                "2:",
-                "ld1w {{z0.s-z1.s}}, pn8/z, [{a}]",
-                "ld1w {{z2.s-z3.s}}, pn8/z, [{b}]",
+                "b.lt 210b",
+                "22:",
+                "ldr x10, [x3, #0]",      // a0_off
+                "ldr x11, [x3, #8]",      // a1_off
+                "ldr x13, [x3, #16]",     // b0_off
+                "ldr x14, [x3, #24]",     // b1_off
+                "add x10, x15, x10",
+                "add x11, x15, x11",
+                "add x13, x15, x13",
+                "add x14, x15, x14",
+                "ldr x12, [{args}, #40]", // strip
+                "lsr x12, x12, #1",       // strip / 2 (strip is multiple of 16)
+                "23:",
+                "ld1w {{z0.s}}, p0/z, [x10]",
+                "ld1w {{z1.s}}, p0/z, [x11]",
+                "ld1w {{z2.s}}, p0/z, [x13]",
+                "ld1w {{z3.s}}, p0/z, [x14]",
                 "bmopa za0.s, p0/m, p0/m, z0.s, z2.s",
                 "bmopa za1.s, p0/m, p0/m, z0.s, z3.s",
                 "bmopa za2.s, p0/m, p0/m, z1.s, z2.s",
                 "bmopa za3.s, p0/m, p0/m, z1.s, z3.s",
-                "add {a}, {a}, {stride}",
-                "add {b}, {b}, {stride}",
-                "subs {k}, {k}, #1",
-                "b.ne 2b",
+                "ld1w {{z0.s}}, p0/z, [x10, #1, mul vl]",
+                "ld1w {{z1.s}}, p0/z, [x11, #1, mul vl]",
+                "ld1w {{z2.s}}, p0/z, [x13, #1, mul vl]",
+                "ld1w {{z3.s}}, p0/z, [x14, #1, mul vl]",
+                "bmopa za0.s, p0/m, p0/m, z0.s, z2.s",
+                "bmopa za1.s, p0/m, p0/m, z0.s, z3.s",
+                "bmopa za2.s, p0/m, p0/m, z1.s, z2.s",
+                "bmopa za3.s, p0/m, p0/m, z1.s, z3.s",
+                "add x10, x10, #128",
+                "add x11, x11, #128",
+                "add x13, x13, #128",
+                "add x14, x14, #128",
+                "subs x12, x12, #1",
+                "b.ne 23b",
+
                 "mov w12, #0",
-                "3:",
-                "st1w {{za0h.s[w12, 0]}}, p0, [{c0}]",
-                "st1w {{za1h.s[w12, 0]}}, p0, [{c1}]",
-                "st1w {{za2h.s[w12, 0]}}, p0, [{c2}]",
-                "st1w {{za3h.s[w12, 0]}}, p0, [{c3}]",
-                "add {c0}, {c0}, #64", "add {c1}, {c1}, #64", "add {c2}, {c2}, #64", "add {c3}, {c3}, #64",
+                "24:",
+                "st1w {{za0h.s[w12, 0]}}, p0, [x5]",
+                "st1w {{za1h.s[w12, 0]}}, p0, [x6]",
+                "st1w {{za2h.s[w12, 0]}}, p0, [x7]",
+                "st1w {{za3h.s[w12, 0]}}, p0, [x9]",
+                "add x5, x5, #64", "add x6, x6, #64", "add x7, x7, #64", "add x9, x9, #64",
                 "add w12, w12, #1",
                 "cmp w12, #16",
-                "b.lt 3b",
+                "b.lt 24b",
+
+                "add x3, x3, #64",        // sizeof(GramPair2x2)
+                "subs x4, x4, #1",
+                "b.ne 20b",
+
+                "ldr x5, [{args}, #40]",  // strip
+                "add x1, x1, x5",         // word_off += strip
+                "add x0, x0, #1",         // strip_idx += 1
+                "cmp x0, x2",
+                "b.lt 10b",
+
                 "smstop",
-                a = inout(reg) a => _,
-                b = inout(reg) b => _,
-                stride = in(reg) stride,
-                c0 = inout(reg) acc[0] => _, c1 = inout(reg) acc[1] => _,
-                c2 = inout(reg) acc[2] => _, c3 = inout(reg) acc[3] => _,
-                k = inout(reg) strip => _,
-                out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _,
-                out("p0") _, out("p8") _,
+                args = in(reg) args as *const XorGramArgs,
+                out("x0") _, out("x1") _, out("x2") _, out("x3") _,
+                out("x4") _, out("x5") _, out("x6") _, out("x7") _,
+                out("x9") _, out("x10") _, out("x11") _, out("x12") _,
+                out("x13") _, out("x14") _, out("x15") _, out("p0") _,
                 out("v0") _, out("v1") _, out("v2") _, out("v3") _,
                 out("v4") _, out("v5") _, out("v6") _, out("v7") _,
                 out("v8") _, out("v9") _, out("v10") _, out("v11") _,
@@ -570,65 +661,59 @@ mod arm {
     }
 
     pub(super) fn xor_gram(rows: &[&[u64]], words64: usize) -> Vec<u64> {
-        // Words per strip: each SME call enters and leaves streaming mode,
-        // so longer strips make fewer calls. Strips are multiples of 256.
-        const STRIP: usize = 1024;
         let count = rows.len();
-        // Row tiles, padded to pairs; padding rows repeat the last row.
-        let tiles = 2 * count.div_ceil(2 * LANES);
+        let tiles = count.div_ceil(LANES);
         let k32 = 2 * words64;
+        // Pick the largest power-of-two strip (multiple of 16) dividing k32
+        // whose transposed buffer fits comfortably in L2 (~1 MiB).
+        let target = (16_384 / tiles.max(1)).clamp(16, 2048);
+        let mut strip = 16usize;
+        while strip * 2 <= target && k32 % (strip * 2) == 0 {
+            strip *= 2;
+        }
+        let strips = k32 / strip;
         let pointers: Vec<*const u32> = (0..tiles * LANES)
             .map(|r| rows[r.min(count - 1)].as_ptr().cast::<u32>())
             .collect();
-        // The strip in `buffer` holds, per word, one vector per tile.
-        let stride = tiles * LANES * 4;
-        let cell = |a: usize, b: usize| (a * tiles + b) * LANES * LANES;
-        let acc = {
-            let mut acc = vec![0i32; tiles * tiles * LANES * LANES];
-            let mut buffer = vec![0u32; STRIP * tiles * LANES];
-            for start in (0..k32).step_by(STRIP) {
-                let strip = STRIP.min(k32 - start);
-                for t in 0..tiles {
-                    let ptrs: [*const u32; 16] = std::array::from_fn(|i| pointers[t * LANES + i]);
-                    // SAFETY: every row has k32 words, and `strip` is a
-                    // positive multiple of 256.
-                    unsafe {
-                        transpose_rows(
-                            &ptrs,
-                            start,
-                            buffer.as_mut_ptr().add(t * LANES),
-                            strip,
-                            stride,
-                        );
-                    }
-                }
-                // Pairs of tiles (2a, 2a + 1) against (2b, 2b + 1) for a <= b.
-                for a in (0..tiles).step_by(2) {
-                    for b in (a..tiles).step_by(2) {
-                        let base = acc.as_mut_ptr();
-                        let c = [
-                            cell(a, b),
-                            cell(a, b + 1),
-                            cell(a + 1, b),
-                            cell(a + 1, b + 1),
-                        ];
-                        let tile = |t: usize| buffer.as_ptr().wrapping_add(t * LANES);
-                        // SAFETY: the vectors lie inside `buffer`, the
-                        // accumulators inside `acc`.
-                        unsafe {
-                            gram22(
-                                tile(a),
-                                tile(b),
-                                stride,
-                                c.map(|c| base.wrapping_add(c)),
-                                strip,
-                            )
-                        };
-                    }
-                }
+        let mut acc = vec![0i32; (tiles * tiles + 1) * LANES * LANES];
+        let mut buffer = vec![0u32; tiles * strip * LANES];
+        let acc_base = acc.as_mut_ptr();
+        let scratch = acc_base.wrapping_add(tiles * tiles * LANES * LANES);
+        let tile_off = |t: usize| t.min(tiles - 1) * strip * LANES * 4;
+        let cell_ptr = |a: usize, b: usize| {
+            if a < tiles && b < tiles && a <= b {
+                acc_base.wrapping_add((a * tiles + b) * LANES * LANES)
+            } else {
+                scratch
             }
-            acc
         };
+        let mut pairs = Vec::new();
+        for a in (0..tiles).step_by(2) {
+            for b in (a..tiles).step_by(2) {
+                pairs.push(GramPair2x2 {
+                    a0_off: tile_off(a),
+                    a1_off: tile_off(a + 1),
+                    b0_off: tile_off(b),
+                    b1_off: tile_off(b + 1),
+                    c00: cell_ptr(a, b),
+                    c01: cell_ptr(a, b + 1),
+                    c10: cell_ptr(a + 1, b),
+                    c11: cell_ptr(a + 1, b + 1),
+                });
+            }
+        }
+        let args = XorGramArgs {
+            ptrs: pointers.as_ptr(),
+            buffer: buffer.as_mut_ptr(),
+            pairs: pairs.as_ptr(),
+            tiles,
+            num_pairs: pairs.len(),
+            strip,
+            strips,
+        };
+        // SAFETY: all pointers in `args` stay live and valid for this call.
+        unsafe { xor_gram_all_strips(&args) };
+
         let bits = 32 * k32 as u64;
         let mut out = vec![0u64; count * count];
         for a in 0..tiles {
@@ -639,7 +724,8 @@ mod arm {
                         if u >= count || v >= count {
                             continue;
                         }
-                        let xnor = u64::from(acc[cell(a, b) + i * LANES + l] as u32);
+                        let cell = (a * tiles + b) * LANES * LANES + i * LANES + l;
+                        let xnor = u64::from(acc[cell] as u32);
                         let distance = bits - xnor;
                         out[u * count + v] = distance;
                         out[v * count + u] = distance;
@@ -735,75 +821,75 @@ mod arm {
             let next = source.len() / words64;
             assert_eq!(source.len(), next * words64);
             assert_eq!(dst.len(), rows * next);
-            let (pq, bias) = (&self.pq, &self.bias);
             // SAFETY: a u64 slice reinterpreted as twice as many u32 words in
             // little-endian order, matching `to_u32` in `new`.
             let src32: &[u32] = unsafe {
                 std::slice::from_raw_parts(source.as_ptr().cast::<u32>(), source.len() * 2)
             };
-            let mut xs = vec![0u32; 2 * LANES * k];
-            let mut padded = vec![0u32; 2 * LANES * k];
-            // The rows of `dst` lie `next` items apart. Writing 16 items to
-            // each row per block missed the TLB on most stores, so the
-            // blocks of SPAN sources go to `stage` first, and each row's run
-            // is then copied at once.
-            let mut stage = vec![0i64; rows * SPAN];
-            for start in (0..next).step_by(SPAN) {
-                let len = (next - start).min(SPAN);
-                for first in (start..start + len).step_by(2 * LANES) {
-                    let count = (start + len - first).min(2 * LANES);
-                    let col = first - start;
-                    let span = &source[first * words64..(first + count) * words64];
-                    if span.iter().all(|&w| w == 0) {
-                        // Every row dotted with an all-zero block is zero.
-                        for row in 0..rows {
-                            stage[row * SPAN + col..][..count].fill(0);
-                        }
-                        continue;
+            let full_blocks = next / (2 * LANES);
+            let mut specs = Vec::with_capacity(full_blocks);
+            for b in 0..full_blocks {
+                let first = b * 2 * LANES;
+                let span = &source[first * words64..(first + 2 * LANES) * words64];
+                if span.iter().all(|&w| w == 0) {
+                    for row in 0..rows {
+                        dst[row * next + first..][..2 * LANES].fill(0);
                     }
-                    let base: &[u32] = if count == 2 * LANES {
-                        &src32[first * k..(first + count) * k]
-                    } else {
-                        padded.fill(0);
-                        padded[..count * k].copy_from_slice(&src32[first * k..(first + count) * k]);
-                        &padded
-                    };
-                    // SAFETY: `base` holds 32 rows of k words; `xs` holds 32*k
-                    // words, two vectors per word.
-                    unsafe {
-                        transpose_tile(base.as_ptr(), xs.as_mut_ptr(), k, 128);
-                        transpose_tile(
-                            base.as_ptr().add(LANES * k),
-                            xs.as_mut_ptr().add(LANES),
-                            k,
-                            128,
-                        );
-                    }
-                    // Groups of 32 rows; the last group has at most 16 rows
-                    // when the number of row tiles is odd, and `pq` then
-                    // holds one tile for it (see `new`).
-                    for first_row in (0..rows).step_by(2 * LANES) {
-                        let group = (rows - first_row).min(2 * LANES);
-                        // SAFETY: the group's planes start 2k vectors per
-                        // row tile in, `xs` has 2k vectors, `bias` has the
-                        // group's rows, and `stage` has 32 items from `col`
-                        // in each of them (SPAN and `col` are multiples of
-                        // 32).
-                        unsafe {
-                            block(
-                                pq.as_ptr().add(2 * (first_row / LANES) * k * LANES),
-                                xs.as_ptr(),
-                                k,
-                                bias.as_ptr().add(first_row),
-                                group,
-                                stage.as_mut_ptr().add(first_row * SPAN + col),
-                                SPAN * 8,
-                            )
-                        };
-                    }
+                } else {
+                    specs.push(BlockSpec {
+                        src: src32[first * k..].as_ptr(),
+                        dst: dst[first..].as_mut_ptr(),
+                    });
                 }
-                for (row, run) in stage.chunks_exact(SPAN).enumerate() {
-                    dst[row * next + start..][..len].copy_from_slice(&run[..len]);
+            }
+            let mut xs = vec![0u32; 2 * LANES * k];
+            if !specs.is_empty() {
+                let args = FirstLayerBlocksArgs {
+                    specs: specs.as_ptr(),
+                    n_specs: specs.len(),
+                    xs: xs.as_mut_ptr(),
+                    pq: self.pq.as_ptr(),
+                    bias: self.bias.as_ptr(),
+                    k,
+                    rows,
+                    dst_stride: next * 8,
+                };
+                // SAFETY: all specs point to full 32-source blocks inside `src32`
+                // and disjoint 32-column slices of `dst`.
+                unsafe { first_layer_blocks(&args) };
+            }
+            let done = full_blocks * 2 * LANES;
+            if done < next {
+                let count = next - done;
+                let span = &source[done * words64..];
+                if span.iter().all(|&w| w == 0) {
+                    for row in 0..rows {
+                        dst[row * next + done..][..count].fill(0);
+                    }
+                } else {
+                    let mut padded = vec![0u32; 2 * LANES * k];
+                    padded[..count * k].copy_from_slice(&src32[done * k..]);
+                    let mut tail_dst = vec![0i64; rows * 2 * LANES];
+                    let spec = BlockSpec {
+                        src: padded.as_ptr(),
+                        dst: tail_dst.as_mut_ptr(),
+                    };
+                    let args = FirstLayerBlocksArgs {
+                        specs: &spec,
+                        n_specs: 1,
+                        xs: xs.as_mut_ptr(),
+                        pq: self.pq.as_ptr(),
+                        bias: self.bias.as_ptr(),
+                        k,
+                        rows,
+                        dst_stride: 2 * LANES * 8,
+                    };
+                    // SAFETY: `padded` holds 32*k u32s and `tail_dst` holds rows*32 i64s.
+                    unsafe { first_layer_blocks(&args) };
+                    for row in 0..rows {
+                        dst[row * next + done..][..count]
+                            .copy_from_slice(&tail_dst[row * 2 * LANES..][..count]);
+                    }
                 }
             }
         }
