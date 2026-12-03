@@ -86,7 +86,7 @@ impl IoPattern {
             bytes: 32,
         });
         let outputs = parameters.outputs();
-        p.absorb(b"outputs", outputs * <P::F as Field>::ENCODED_BYTES);
+        p.absorb(b"outputs", outputs * 4);
         p.challenges(b"output-weights", outputs);
         for _ in 0..parameters.log_n {
             p.absorb(b"round", 2 * element);

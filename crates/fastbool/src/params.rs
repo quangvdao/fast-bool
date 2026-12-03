@@ -259,7 +259,10 @@ impl Parameters {
     /// 4. `Q < q`;
     /// 5. the canonical defect cannot wrap: `n Q < (q - Q)^2`;
     /// 6. no stage overflows: `c_{i-1} d_i (tau_i - 1) <= (q - 1)/2` with
-    ///    `tau_i = 2^(L-i) (2 isqrt(cap) + 1)` (`fastbool_params::radix::no_overflow`).
+    ///    `tau_i = 2^(L-i) (2 isqrt(cap) + 1)` (`fastbool_params::radix::no_overflow`);
+    /// 7. outputs travel as `i32`: `cap < 2^62`, so every output that passes
+    ///    the norm check has `|y| < 2^31`, and `q > 2^32`, so distinct `i32`
+    ///    values are distinct field elements.
     pub fn validate<F: PrimeField>(&self) -> Result<(), Error> {
         self.check_shape()?;
         let big = |x: u128| BigUint::from(x);
@@ -336,6 +339,11 @@ impl Parameters {
         if let Err(stage) = fastbool_params::radix::no_overflow(&q, &cap, &widths, &exps) {
             return fail(&format!("no-overflow bound at stage {}", stage + 1));
         }
+
+        // 7.
+        if self.cap >= 1 << 62 || F::MODULUS <= 1 << 32 {
+            return fail("i32 output encoding");
+        }
         Ok(())
     }
 
@@ -386,7 +394,12 @@ mod tests {
         let mut p = Parameters::balanced(24).unwrap();
         p.cap = 1u128 << 100;
         assert!(p.validate::<Fp64>().is_err());
-        assert!(p.validate::<Fp128>().is_ok());
+        // The 128-bit prime's other bounds allow this cap, but outputs up to
+        // 2^50 do not fit the i32 encoding.
+        let Err(Error::Parameters(message)) = p.validate::<Fp128>() else {
+            panic!("a cap of 2^100 must fail validation");
+        };
+        assert!(message.starts_with("i32 output encoding"), "{message}");
     }
 
     const P64_N27: &[u8] = include_bytes!("../../../params/p64/n27.json");

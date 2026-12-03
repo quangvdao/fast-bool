@@ -82,7 +82,7 @@ fn round_trip<P: Prime>(log_n: usize) {
     bad.rounds[2][0] += P::E::ONE;
     assert!(verify::<P>(&params, &bad, &narg).is_err());
     let mut bad = proof.clone();
-    bad.outputs[1] += P::F::ONE;
+    bad.outputs[1] += 1;
     assert!(verify::<P>(&params, &bad, &narg).is_err());
     let mut bad = proof.clone();
     bad.terminal += P::E::ONE;

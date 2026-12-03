@@ -27,7 +27,10 @@
 //! The defect uses Hamming-distance tables for the first `startup` rounds
 //! (see [`fastbool_kernels::reference::hamming_round`]); after them the
 //! source is folded once into a dense table of `n / 2^startup` field values.
-use crate::forward::{check_norms, forward, output_claim, Forward, Prefixes};
+use crate::forward::{
+    check_norms, decode_outputs, encode_outputs, forward, output_bytes, output_claim, Forward,
+    Prefixes,
+};
 use crate::params::Parameters;
 use crate::projection::Projection;
 use crate::timing::Timings;
@@ -344,8 +347,9 @@ pub struct OpeningClaim<E> {
 /// The FastBool messages, without the commitment opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReductionProof<P: Prime> {
-    /// `y = Pi s`, laid out `[group][output]`.
-    pub outputs: Vec<P::F>,
+    /// `y = Pi s`, laid out `[group][output]`, each output centered in
+    /// `(-q/2, q/2]` and sent as an `i32`.
+    pub outputs: Vec<i32>,
     /// `(c0, c2)` per round.
     pub rounds: Vec<[P::E; 2]>,
     /// The claimed `s~(point)`.
@@ -415,11 +419,11 @@ pub fn prove_reduction_timed<P: Prime>(
         Ok(forward)
     })?;
     timings.time("sumcheck", || {
-        let outputs = forward.outputs().to_vec();
-        transcript.absorb_fields(b"outputs", &outputs);
+        let outputs = encode_outputs(forward.outputs())?;
+        transcript.absorb(b"outputs", &output_bytes(&outputs));
         let lambda = transcript.challenge_vector::<P::F, P::E>(b"output-weights", outputs.len());
         let mut prover = Prover::<P>::new(witness, &projection, &forward, &lambda, startup)?;
-        let mut claim = output_claim(&outputs, &lambda);
+        let mut claim = output_claim(forward.outputs(), &lambda);
         let mut rounds = Vec::with_capacity(parameters.log_n);
         for _ in 0..parameters.log_n {
             let (c0, c2) = prover.coefficients()?;
@@ -477,11 +481,11 @@ pub fn verify_reduction_timed<P: Prime>(
     })?;
     let projection = timings.time("sample", || Projection::sample(parameters, seed))?;
     timings.time("rest", || {
-        check_norms(parameters, &proof.outputs)?;
-        transcript.absorb_fields(b"outputs", &proof.outputs);
-        let lambda =
-            transcript.challenge_vector::<P::F, P::E>(b"output-weights", proof.outputs.len());
-        let mut claim = output_claim(&proof.outputs, &lambda);
+        let outputs = decode_outputs::<P::F>(&proof.outputs);
+        check_norms(parameters, &outputs)?;
+        transcript.absorb(b"outputs", &output_bytes(&proof.outputs));
+        let lambda = transcript.challenge_vector::<P::F, P::E>(b"output-weights", outputs.len());
+        let mut claim = output_claim(&outputs, &lambda);
         let mut point = Vec::with_capacity(parameters.log_n);
         for &[c0, c2] in &proof.rounds {
             transcript.absorb_fields(b"round", &[c0, c2]);

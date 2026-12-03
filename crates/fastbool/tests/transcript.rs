@@ -60,7 +60,12 @@ fn fastbool_digest<P: Prime>() -> (String, String) {
     .unwrap();
     let mut rest: Vec<P::E> = proof.rounds.iter().flatten().copied().collect();
     rest.push(proof.terminal);
-    (digest(&proof.outputs), digest(&rest))
+    let outputs: Vec<P::F> = proof
+        .outputs
+        .iter()
+        .map(|&y| P::F::from_i64(y.into()))
+        .collect();
+    (digest(&outputs), digest(&rest))
 }
 
 fn baseline_digest<P: Prime>() -> String {
@@ -104,14 +109,14 @@ fn shake256_proofs_are_pinned() {
         fastbool_digest::<P64>(),
         pair(
             "3a248f52a4102461685fa869ea0fdbb1",
-            "a319e4031f7a9d17ac21f290abfc840b"
+            "0240908354fd5705a5a9152d264cddd4"
         )
     );
     assert_eq!(
         fastbool_digest::<P128>(),
         pair(
             "49a0f90c8c91901e139bedfccc350129",
-            "51cefa75bf9c29f0e7aea882812d8e9f"
+            "31f7a78c15cf811226c4267ad0a5c675"
         )
     );
     assert_eq!(baseline_digest::<P64>(), "a7658bb328225a4273532ed934fda597");

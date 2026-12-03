@@ -166,6 +166,33 @@ pub fn check_norms<F: PrimeField>(parameters: &Parameters, outputs: &[F]) -> Res
     Ok(())
 }
 
+/// The outputs as sent in a proof: each centered value as an `i32`.
+///
+/// [`Parameters::validate`] requires `cap < 2^62` and `q > 2^32`, so every
+/// output that passes [`check_norms`] fits, and each `i32` names one field
+/// element.
+pub fn encode_outputs<F: PrimeField>(outputs: &[F]) -> Result<Vec<i32>, Error> {
+    outputs
+        .iter()
+        .enumerate()
+        .map(|(i, y)| {
+            i32::try_from(y.centered())
+                .map_err(|_| Error::ProofShape(format!("output {i} does not fit in an i32")))
+        })
+        .collect()
+}
+
+/// The field elements that sent outputs stand for.
+pub fn decode_outputs<F: PrimeField>(outputs: &[i32]) -> Vec<F> {
+    outputs.iter().map(|&y| F::from_i64(y.into())).collect()
+}
+
+/// The transcript message for the sent outputs: each as 4 little-endian
+/// bytes.
+pub fn output_bytes(outputs: &[i32]) -> Vec<u8> {
+    outputs.iter().flat_map(|y| y.to_le_bytes()).collect()
+}
+
 /// `<lambda, y>`.
 pub fn output_claim<F: PrimeField, E: ExtensionField<F>>(outputs: &[F], lambda: &[E]) -> E {
     assert_eq!(outputs.len(), lambda.len());
@@ -217,5 +244,22 @@ mod tests {
         assert_eq!(check_norms(&p, &ys), Err(Error::NormTooLarge { group: 1 }));
         ys[45] = Fp64::from_i64(-(1 << 20));
         check_norms(&p, &ys).unwrap();
+    }
+
+    #[test]
+    fn outputs_round_trip_through_i32() {
+        let ys: Vec<Fp64> = [0, 1, -1, i32::MAX as i64, i32::MIN as i64]
+            .into_iter()
+            .map(Fp64::from_i64)
+            .collect();
+        let sent = encode_outputs(&ys).unwrap();
+        assert_eq!(sent, [0, 1, -1, i32::MAX, i32::MIN]);
+        assert_eq!(decode_outputs::<Fp64>(&sent), ys);
+        let bytes = [0, 0, 0, 0, 1, 0, 0, 0, 255, 255, 255, 255];
+        assert_eq!(output_bytes(&sent[..3]), bytes);
+        assert!(matches!(
+            encode_outputs(&[Fp64::from_i64(1 << 31)]),
+            Err(Error::ProofShape(_))
+        ));
     }
 }
