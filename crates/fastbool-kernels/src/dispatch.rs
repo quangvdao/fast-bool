@@ -127,6 +127,8 @@ pub fn backend() -> Backend {
 pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
     match backend() {
         Backend::Reference => reference::pack_bytes(bytes),
+        #[cfg(target_arch = "aarch64")]
+        Backend::Neon | Backend::Sme2 => crate::neon::pack_bytes(bytes),
         _ => bits::pack_bytes(bytes),
     }
 }

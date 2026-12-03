@@ -423,3 +423,72 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
     );
     (bad <= 1).then_some(out)
 }
+
+/// [`crate::bits::pack_bytes`] with NEON: packs 128 bytes into two 64-bit
+/// words per step with `vshlq_u8` and three stages of `vpaddq_u8`.
+pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let len = bytes.len().div_ceil(64);
+    let bad = AtomicBool::new(false);
+    let words = crate::par::collect(len, crate::par::chunk_len(len, 1 << 12, 2), |range, out| {
+        let src = &bytes[range.start * 64..bytes.len().min(range.end * 64)];
+        let pairs = src.len() / 128;
+        // SAFETY: NEON is part of the AArch64 baseline. The loop reads
+        // `128 * pairs <= src.len()` bytes from `src`.
+        let mut bad_max = unsafe {
+            let shifts = vld1q_s8([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7].as_ptr());
+            let mut bad0 = vdupq_n_u8(0);
+            let mut bad1 = vdupq_n_u8(0);
+            let mut sp = src.as_ptr();
+            for _ in 0..pairs {
+                let v0 = vld1q_u8(sp);
+                let v1 = vld1q_u8(sp.add(16));
+                let v2 = vld1q_u8(sp.add(32));
+                let v3 = vld1q_u8(sp.add(48));
+                let v4 = vld1q_u8(sp.add(64));
+                let v5 = vld1q_u8(sp.add(80));
+                let v6 = vld1q_u8(sp.add(96));
+                let v7 = vld1q_u8(sp.add(112));
+                sp = sp.add(128);
+
+                bad0 = vorrq_u8(bad0, vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
+                bad1 = vorrq_u8(bad1, vorrq_u8(vorrq_u8(v4, v5), vorrq_u8(v6, v7)));
+
+                let s0 = vshlq_u8(v0, shifts);
+                let s1 = vshlq_u8(v1, shifts);
+                let s2 = vshlq_u8(v2, shifts);
+                let s3 = vshlq_u8(v3, shifts);
+                let s4 = vshlq_u8(v4, shifts);
+                let s5 = vshlq_u8(v5, shifts);
+                let s6 = vshlq_u8(v6, shifts);
+                let s7 = vshlq_u8(v7, shifts);
+
+                let p01 = vpaddq_u8(s0, s1);
+                let p23 = vpaddq_u8(s2, s3);
+                let p45 = vpaddq_u8(s4, s5);
+                let p67 = vpaddq_u8(s6, s7);
+
+                let q03 = vpaddq_u8(p01, p23);
+                let q47 = vpaddq_u8(p45, p67);
+
+                let packed = vreinterpretq_u64_u8(vpaddq_u8(q03, q47));
+                out.push(vgetq_lane_u64::<0>(packed));
+                out.push(vgetq_lane_u64::<1>(packed));
+            }
+            vmaxvq_u8(vorrq_u8(bad0, bad1))
+        };
+        let rest = &src[pairs * 128..];
+        for chunk in rest.chunks(64) {
+            let mut word = 0u64;
+            for (i, &b) in chunk.iter().enumerate() {
+                bad_max |= b;
+                word |= u64::from(b & 1) << i;
+            }
+            out.push(word);
+        }
+        if bad_max > 1 {
+            bad.store(true, Ordering::Relaxed);
+        }
+    });
+    (!bad.into_inner()).then_some(words)
+}
