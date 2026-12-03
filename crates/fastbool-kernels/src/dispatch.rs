@@ -38,14 +38,17 @@ pub enum Backend {
     Sme2,
     /// x86-64 AVX-512 (F/BW/DQ/VL, VPOPCNTDQ, VNNI, BITALG, VBMI).
     Avx512,
+    /// x86-64 AVX2 with POPCNT and BMI2.
+    Avx2,
 }
 
 impl Backend {
     /// Every backend, most preferred first.
-    pub const ALL: [Backend; 5] = [
+    pub const ALL: [Backend; 6] = [
         Backend::Sme2,
         Backend::Neon,
         Backend::Avx512,
+        Backend::Avx2,
         Backend::Portable,
         Backend::Reference,
     ];
@@ -58,6 +61,7 @@ impl Backend {
             Backend::Neon => "neon",
             Backend::Sme2 => "sme2",
             Backend::Avx512 => "avx512",
+            Backend::Avx2 => "avx2",
         }
     }
 
@@ -72,6 +76,10 @@ impl Backend {
             Backend::Reference | Backend::Portable => true,
             Backend::Neon => cfg!(target_arch = "aarch64"),
             Backend::Sme2 => cfg!(target_arch = "aarch64") && crate::sme::available(),
+            #[cfg(target_arch = "x86_64")]
+            Backend::Avx2 => crate::avx2::available(),
+            #[cfg(not(target_arch = "x86_64"))]
+            Backend::Avx2 => false,
             Backend::Avx512 => {
                 #[cfg(target_arch = "x86_64")]
                 {
@@ -92,6 +100,7 @@ impl Backend {
             Backend::Neon => 3,
             Backend::Sme2 => 4,
             Backend::Avx512 => 5,
+            Backend::Avx2 => 6,
         }
     }
 
@@ -146,6 +155,8 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
         Backend::Neon | Backend::Sme2 => crate::neon::pack_bytes(bytes),
         #[cfg(target_arch = "x86_64")]
         Backend::Avx512 => crate::avx512::pack_bytes(bytes),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 => crate::avx2::pack_bytes(bytes),
         _ => bits::pack_bytes(bytes),
     }
 }
@@ -161,6 +172,8 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
         Backend::Neon => crate::neon::gather_patterns16(bytes),
         #[cfg(target_arch = "x86_64")]
         Backend::Avx512 => crate::avx512::gather_patterns16(bytes),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 => crate::avx2::gather_patterns16(bytes),
         _ => bits::gather_patterns16(bytes),
     }
 }
