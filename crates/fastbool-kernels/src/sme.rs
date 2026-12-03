@@ -1000,6 +1000,9 @@ mod arm {
     ) {
         let mask_ptr = BIT_MASK.0.as_ptr();
         let row_stride_bytes = groups8 * 8;
+        // SAFETY: materialize_range supplies groups8 * 8 padded row pointers,
+        // groups8 * 128 weight bytes, and scratch for eight words per row.
+        // Each block reads eight words per row and writes 512 field elements.
         unsafe {
             asm!(
                 ".arch_extension sme2",
@@ -1399,6 +1402,9 @@ mod arm {
         let mask_ptr = BIT_MASK.0.as_ptr();
         let row_stride_bytes = groups8 * 8;
         let c_val: u64 = 0x6A23_801F;
+        // SAFETY: materialize_range supplies groups8 * 8 padded row pointers,
+        // groups8 * 128 weight bytes, and scratch for eight words per row.
+        // Each block reads eight words per row and writes 512 field elements.
         unsafe {
             asm!(
                 ".arch_extension sme2",
@@ -1712,7 +1718,7 @@ mod arm {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn materialize_range<E: Field>(
+    fn materialize_range<E: Field>(
         words: &[u64],
         tail_words: usize,
         weights: &[E],
@@ -1721,7 +1727,7 @@ mod arm {
         buf: &mut [u64],
         start_word: usize,
         n_words: usize,
-        dst: &mut [E],
+        dst: &mut [std::mem::MaybeUninit<E>],
     ) {
         let count = weights.len();
         let groups8 = count.div_ceil(64) * 8;
@@ -1729,6 +1735,9 @@ mod arm {
         let blocks8 = n_words / 8;
         if blocks8 > 0 {
             let out_ptr = dst.as_mut_ptr().cast::<u64>();
+            // SAFETY: supports_materialize checked the field type and streaming vector length.
+            // Each group of eight input words initializes 512 contiguous outputs.
+            // The padded row pointers, weights, and scratch cover all groups.
             unsafe {
                 if is_ext2 {
                     umopa_materialize_ext2_blocks8(
@@ -1766,7 +1775,9 @@ mod arm {
                         bits &= bits - 1;
                     }
                 }
-                dst[lw * 64..(lw + 1) * 64].copy_from_slice(&acc);
+                for (slot, value) in dst[lw * 64..][..64].iter_mut().zip(acc) {
+                    slot.write(value);
+                }
             }
         }
     }
@@ -1787,10 +1798,10 @@ mod arm {
         } else {
             Vec::new()
         };
-        let mut xs = vec![E::ZERO; tail];
+        let mut xs = Vec::<E>::with_capacity(tail);
         let chunk_elems = crate::par::chunk_len(tail, 64 * 16, 64 * 16);
         crate::par::chunks_mut(
-            &mut xs,
+            &mut xs.spare_capacity_mut()[..tail],
             chunk_elems,
             || (),
             |start_elem, dst| {
@@ -1818,6 +1829,9 @@ mod arm {
             },
             |(), ()| (),
         );
+        // SAFETY: Every chunk covers whole words. The vector and scalar loops
+        // in materialize_range initialized all 64 outputs of every word.
+        unsafe { xs.set_len(tail) };
         xs
     }
 

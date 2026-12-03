@@ -27,6 +27,8 @@ unsafe fn grid_sha3<const R: usize, const S: usize>(
 ) -> [[u64; S]; R] {
     let mut counts = [[0u64; S]; R];
     let mut word = 0;
+    // SAFETY: Each input pointer addresses len readable words. The caller checked SHA3.
+    // Each vector load reads a complete pair. The scalar tail reads the last word.
     unsafe {
         while word + 2 <= len {
             let mut tot = [[vdupq_n_u16(0); S]; R];
@@ -86,6 +88,8 @@ unsafe fn grid_plain<const R: usize, const S: usize>(
 ) -> [[u64; S]; R] {
     let mut counts = [[0u64; S]; R];
     let mut word = 0;
+    // SAFETY: Each input pointer addresses len readable words.
+    // Each vector load reads a complete pair. The scalar tail reads the last word.
     unsafe {
         while word + 2 <= len {
             let mut tot = [[vdupq_n_u16(0); S]; R];
@@ -251,6 +255,8 @@ pub fn xor_popcount_four(a: &[u64], partners: [&[u64]; 4]) -> [u64; 4] {
 unsafe fn xor_gram_tile4x4(a: [*const u64; 4], b: [*const u64; 4], len: usize) -> [[u64; 4]; 4] {
     let mut out = [[0u64; 4]; 4];
     let mut i = 0usize;
+    // SAFETY: Each input pointer addresses len readable words.
+    // Each vector load reads a complete pair. The scalar tail reads the last word.
     unsafe {
         while i + 2 <= len {
             let mut tot = [[vdupq_n_u16(0); 4]; 4];
