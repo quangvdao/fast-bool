@@ -34,12 +34,12 @@ impl Fp64 {
     pub fn reduce_u128(x: u128) -> Self {
         // First fold: x < 2^128 becomes t < 60 * 2^64.
         let t = (x as u64) as u128 + u128::from(C) * (x >> 64);
-        // Second fold: t_hi <= 59, so C * t_hi < 2^12.
+        // Second fold: t_hi <= 59, so C * t_hi <= 3481.
         let (s, carry) = (t as u64).overflowing_add(C * (t >> 64) as u64);
-        // A carry means the true sum is s + 2^64 = s + 59 (mod p), and s is
-        // then below 59 * 59, so adding 59 cannot overflow.
-        let s = if carry { s + C } else { s };
-        Self(if s >= MODULUS { s - MODULUS } else { s })
+        // If carry, true sum = s + 2^64 = s + C (mod p) with s < 3481.
+        // If !carry and s >= p = 2^64 - C, then s + C wraps to s - p.
+        let (r, carry2) = s.overflowing_add(C);
+        Self(if carry || carry2 { r } else { s })
     }
 }
 
@@ -48,14 +48,8 @@ impl Add for Fp64 {
     #[inline]
     fn add(self, rhs: Self) -> Self {
         let (s, carry) = self.0.overflowing_add(rhs.0);
-        // On carry the true sum is s + 2^64 = s + 59 (mod p) with s < p - 59.
-        if carry {
-            Self(s + C)
-        } else if s >= MODULUS {
-            Self(s - MODULUS)
-        } else {
-            Self(s)
-        }
+        let (r, carry2) = s.overflowing_add(C);
+        Self(if carry || carry2 { r } else { s })
     }
 }
 
@@ -64,8 +58,8 @@ impl Sub for Fp64 {
     #[inline]
     fn sub(self, rhs: Self) -> Self {
         let (d, borrow) = self.0.overflowing_sub(rhs.0);
-        // On borrow, d = a - b + 2^64 and the answer is d - 59 = a - b + p.
-        Self(if borrow { d - C } else { d })
+        // On borrow, d = a - b + 2^64 > C and the answer is d - C = a - b + p.
+        Self(d.wrapping_sub(if borrow { C } else { 0 }))
     }
 }
 
@@ -135,8 +129,9 @@ impl Field for Fp64 {
 
     #[inline(always)]
     fn acc_merge(acc: &mut Fp64Acc, other: Fp64Acc) {
-        acc.lo += other.lo;
-        acc.hi += other.hi;
+        let (s, carry) = acc.lo.overflowing_add(other.lo);
+        acc.lo = s;
+        acc.hi = acc.hi + other.hi + u64::from(carry);
     }
 
     #[inline(always)]
@@ -155,34 +150,36 @@ impl Field for Fp64 {
     }
 }
 
-/// An unreduced sum `lo + 2^64 hi` of 128-bit products, kept as separate
-/// sums of their low and high halves so that `2^64` terms cannot overflow.
+/// An unreduced sum `lo + 2^128 hi` of 128-bit products, in three 64-bit
+/// limbs so that `2^64` terms cannot overflow and hot loops stay in registers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fp64Acc {
-    /// Sum of the low 64-bit halves.
+    /// Sum modulo `2^128`.
     pub lo: u128,
-    /// Sum of the high 64-bit halves.
-    pub hi: u128,
+    /// Number of `2^128` wraps.
+    pub hi: u64,
 }
 
 impl Fp64Acc {
     /// Add a 128-bit integer.
     #[inline(always)]
     pub fn add_wide(&mut self, x: u128) {
-        self.lo += u128::from(x as u64);
-        self.hi += x >> 64;
+        let (s, carry) = self.lo.overflowing_add(x);
+        self.lo = s;
+        self.hi += u64::from(carry);
     }
 
     /// Add a 64-bit integer.
     #[inline(always)]
     pub fn add_u64(&mut self, x: u64) {
-        self.lo += u128::from(x);
+        self.add_wide(u128::from(x));
     }
 
-    /// The residue of `lo + 2^64 hi`, using `2^64 = 59 (mod p)`.
+    /// The residue of `lo + 2^128 hi`, using `2^128 = 59^2 (mod p)`.
     #[inline]
     pub fn value(self) -> Fp64 {
-        Fp64::reduce_u128(self.lo) + Fp64::reduce_u128(self.hi) * Fp64(C)
+        Fp64::reduce_u128(self.lo)
+            + Fp64::reduce_u128(u128::from(self.hi) * u128::from(C * C))
     }
 }
 

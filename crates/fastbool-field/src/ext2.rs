@@ -180,23 +180,26 @@ impl Field for Ext2 {
         )
     }
 
-    /// Each coordinate of `r (y - x)` is a sum of two products, so add them
-    /// as 128-bit integers and reduce once:
-    /// `c0 = r0 d0 + 2 r1 d1` and `c1 = r0 d1 + r1 d0`.
+    /// Each coordinate of `x + r (y - x)` is a base element plus a sum of
+    /// two products. Accumulate all three in 128 bits and reduce once:
+    /// `c0 = x0 + r0 d0 + 2 r1 d1` and `c1 = x1 + r0 d1 + r1 d0`.
     #[inline(always)]
     fn fold_pair(x: Self, y: Self, r: Self) -> Self {
         let d = y - x;
         let r1_twice = r.c1 + r.c1;
-        let dot = |a: Fp64, b: Fp64, c: Fp64, e: Fp64| {
-            let p = u128::from(a.value()) * u128::from(b.value());
+        let fused_dot = |base: Fp64, a: Fp64, b: Fp64, c: Fp64, e: Fp64| {
+            // base + a*b <= (p - 1) * p < 2^128, so no overflow here.
+            let p = u128::from(a.value()) * u128::from(b.value()) + u128::from(base.value());
             let q = u128::from(c.value()) * u128::from(e.value());
             let (s, carry) = p.overflowing_add(q);
-            // 2^128 = 59^2 (mod p).
-            Fp64::reduce_u128(s) + Fp64::from_u64(if carry { 59 * 59 } else { 0 })
+            // If carry, p + q - 2^128 < 2^128 - 239 * 2^64, so (s >> 64) + 59
+            // cannot overflow u64, and 59 * 2^64 = 2^128 (mod p).
+            let s_hi = (s >> 64) as u64 + if carry { 59 } else { 0 };
+            Fp64::reduce_u128((s as u64) as u128 | (u128::from(s_hi) << 64))
         };
         Self::new(
-            x.c0 + dot(r.c0, d.c0, r1_twice, d.c1),
-            x.c1 + dot(r.c0, d.c1, r.c1, d.c0),
+            fused_dot(x.c0, r.c0, d.c0, r1_twice, d.c1),
+            fused_dot(x.c1, r.c0, d.c1, r.c1, d.c0),
         )
     }
 }
