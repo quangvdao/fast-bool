@@ -252,3 +252,56 @@ unsafe fn dense_dot4(coeffs: &[i16], tile: &[i16]) -> [i64; 4] {
         i64::from(lanes.into_iter().sum::<i32>())
     })
 }
+
+pub(crate) fn materialize<E: fastbool_field::Field>(
+    words: &[u64],
+    n: usize,
+    weights: &[E],
+) -> Vec<E> {
+    crate::field::materialize_with(
+        words,
+        n,
+        weights,
+        |words, stride, count, tables, range, out| {
+            // SAFETY: Dispatch verifies AVX2 before selecting this kernel.
+            unsafe { materialize_chunk(words, stride, count, tables, range, out) }
+        },
+    )
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn materialize_chunk<E: fastbool_field::Field>(
+    words: &[u64],
+    stride: usize,
+    count: usize,
+    tables: &[[[u32; 4]; 256]],
+    range: std::ops::Range<usize>,
+    out: &mut par::Sink<'_, E>,
+) {
+    let mut masks = vec![[0; 64]; tables.len()];
+    for wi in range {
+        for (g, mask) in masks.iter_mut().enumerate() {
+            let mut rows = [0; 8];
+            for (i, row) in rows[..(count - 8 * g).min(8)].iter_mut().enumerate() {
+                *row = words[(8 * g + i) * stride + wi];
+            }
+            *mask = crate::bits::byte_columns(&rows);
+        }
+        for start in (0..64).step_by(8) {
+            let mut sums = [_mm256_setzero_si256(); 8];
+            for (indices, table) in masks.iter().zip(tables) {
+                for (sum, &index) in sums.iter_mut().zip(&indices[start..start + 8]) {
+                    let entry = &table[usize::from(index)];
+                    // SAFETY: Each table entry contains four initialized u32 limbs.
+                    let limbs = unsafe { _mm_loadu_si128(entry.as_ptr().cast()) };
+                    *sum = _mm256_add_epi64(*sum, _mm256_cvtepu32_epi64(limbs));
+                }
+            }
+            for sum in sums {
+                // SAFETY: The vector contains the four initialized u64 limb sums in order.
+                let limbs = unsafe { std::mem::transmute::<__m256i, [u64; 4]>(sum) };
+                out.push(E::from_limb_sums(limbs));
+            }
+        }
+    }
+}

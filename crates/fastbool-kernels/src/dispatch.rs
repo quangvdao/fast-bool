@@ -381,6 +381,10 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
         Backend::Avx512 if (n / weights.len()).is_multiple_of(64) => {
             crate::avx512::materialize(words, n, weights)
         }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 if (n / weights.len()).is_multiple_of(64) => {
+            crate::avx2::materialize(words, n, weights)
+        }
         _ if (n / weights.len()).is_multiple_of(64) => field::materialize(words, n, weights),
         _ => reference::materialize(words, n, weights),
     }

@@ -22,6 +22,13 @@ use std::ops::Range;
 /// A tile first transposes 64 words of every group's rows, reading each row
 /// sequentially, and then sums group by group.
 pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
+    materialize_with(words, n, weights, materialize_words)
+}
+
+pub(crate) fn materialize_with<E: Field>(
+    words: &[u64], n: usize, weights: &[E],
+    kernel: impl Fn(&[u64], usize, usize, &[[[u32; 4]; 256]], Range<usize>, &mut par::Sink<'_, E>) + Sync,
+) -> Vec<E> {
     let count = weights.len();
     assert!(count > 0 && n.is_multiple_of(count));
     let tail = n / count;
@@ -41,7 +48,7 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     let chunk = par::chunk_len(tail, 64 * MATERIALIZE_TILE, 64 * MATERIALIZE_TILE);
     par::collect(tail, chunk, |range, xs| {
         let range = range.start / 64..range.end / 64;
-        materialize_words(words, tail_words, count, &tables, range, xs);
+        kernel(words, tail_words, count, &tables, range, xs);
     })
 }
 
