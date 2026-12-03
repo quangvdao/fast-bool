@@ -26,6 +26,12 @@
 //! 5. Run the remaining rounds densely with split `eq` tables. The linear
 //!    coefficient of `q` follows from the running claim, so each pair costs
 //!    two products instead of three.
+//! 6. For up to `MAX_TELESCOPE_DEPTH` dense rounds, take the constant
+//!    coefficient from per-block defect sums instead of per pair. Folding
+//!    `x, y` into `z = (1 - r) x + r y` gives
+//!    `z(z - 1) = (1 - r) x(x - 1) + r y(y - 1) - r(1 - r) (y - x)^2`, and
+//!    each round already sums `(y - x)^2` per block for its quadratic
+//!    coefficient. Sub-block histograms give the first defect sums.
 use crate::sumcheck::{eq_table, OpeningClaim};
 use crate::timing::Timings;
 use crate::transcript::Transcript;

@@ -20,6 +20,20 @@ neon, portable) at n = 2^PHASE_N: `B-fb-prover-P`, `B-base-prover-P`
 (medians, rounded for prose) and `B-speedup-P` for backend B and prime P,
 plus `B-speedup-P-floor` as a word. The main rows must all use one
 backend, which `backend` records.
+
+`--threads ROWS.jsonl` adds a thread sweep at n = 2^PHASE_N (a bench built
+with `--features parallel`): `T-fb-prover-P` and `T-base-prover-P` for each
+thread count T, `T-speedup-P` (baseline over FastBool), and the
+self-speedups `fb-scaling-P` and `base-scaling-P` from one thread to the
+most threads measured, `max-threads`. It also writes `threads-P.dat` beside
+the output: columns `threads base fb`, medians in milliseconds.
+
+`--sizes-mt ROWS.jsonl` adds the same comparison at every size with the
+most threads in those rows: `mt-fb-prover-P-N`, `mt-base-prover-P-N`
+(rounded for prose) and `mt-speedup-P-N`, and writes `sizes-P.dat`:
+columns `logn base fb basemt fbmt`, single-threaded medians from the main
+rows and multithreaded ones from these rows. Without it, `sizes-P.dat`
+has only the columns `logn base fb`.
 """
 
 import glob
@@ -84,12 +98,16 @@ def rounded(ms):
 
 def main(argv):
     out_path = os.path.join(ROOT, "results/bench/numbers.tex")
-    backend_path = None
-    while argv[:1] in (["--out"], ["--backends"]):
+    backend_path = threads_path = sizes_mt_path = None
+    while argv[:1] in (["--out"], ["--backends"], ["--threads"], ["--sizes-mt"]):
         if argv[0] == "--out":
             out_path = argv[1]
-        else:
+        elif argv[0] == "--backends":
             backend_path = argv[1]
+        elif argv[0] == "--threads":
+            threads_path = argv[1]
+        else:
+            sizes_mt_path = argv[1]
         argv = argv[2:]
     paths = argv or sorted(glob.glob(os.path.join(ROOT, "results/bench/*.jsonl")))
     rows, memory = load(paths)
@@ -111,6 +129,8 @@ def main(argv):
     match = re.search(r"\d+\.\d+\.\d+", first["rustc"])
     out["rustc"] = match.group(0) if match else first["rustc"]
     out["reps"] = str(min(len(g) for g in groups.values()))
+    # Repetitions at the headline size, which may pool several runs.
+    out[f"reps-{PHASE_N}"] = str(len(groups[("fastbool", "p64", PHASE_N)]))
 
     def times(variant, prime, n, field):
         return [r[field] for r in groups[(variant, prime, n)]]
@@ -154,6 +174,16 @@ def main(argv):
             out[f"verifier-slowdown-{prime}-{n}"] = f"{slowdown:.1f}"
             # For prose such as "more than six times faster".
             out[f"prover-speedup-{prime}-{n}-floor"] = number_word(math.floor(speedup))
+
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    sizes_dat = {prime: {} for prime in PRIMES}
+    for prime in PRIMES:
+        for n in SIZES:
+            if ("fastbool", prime, n) in groups and (base, prime, n) in groups:
+                sizes_dat[prime][n] = [
+                    statistics.median(times(base, prime, n, "prover_ms")),
+                    statistics.median(times("fastbool", prime, n, "prover_ms")),
+                ]
 
     def phase(variant, side, name):
         g = groups[(variant, "p64", PHASE_N)]
@@ -201,6 +231,66 @@ def main(argv):
                 out[f"{b}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
                 out[f"{b}-speedup-{prime}-floor"] = number_word(math.floor(base_ms / fb))
         paths = paths + [backend_path]
+
+    if threads_path:
+        extra, _ = load([threads_path])
+        by = {}
+        for r in extra:
+            if r["log_n"] == PHASE_N:
+                by.setdefault((r["variant"], r["prime"], r["threads"]), []).append(r["prover_ms"])
+        counts = sorted({t for (_, _, t) in by})
+        out["max-threads"] = str(counts[-1])
+        for prime in PRIMES:
+            lines = ["threads base fb"]
+            med = {}
+            for t in counts:
+                if ("fastbool", prime, t) not in by or ("baseline", prime, t) not in by:
+                    continue
+                fb = statistics.median(by[("fastbool", prime, t)])
+                base_ms = statistics.median(by[("baseline", prime, t)])
+                med[t] = (base_ms, fb)
+                out[f"{t}-fb-prover-{prime}"] = rounded(fb)
+                out[f"{t}-base-prover-{prime}"] = rounded(base_ms)
+                out[f"{t}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
+                lines.append(f"{t} {base_ms:.2f} {fb:.2f}")
+            lo, hi = counts[0], counts[-1]
+            if lo in med and hi in med:
+                out[f"base-scaling-{prime}"] = f"{med[lo][0] / med[hi][0]:.1f}"
+                out[f"fb-scaling-{prime}"] = f"{med[lo][1] / med[hi][1]:.1f}"
+            with open(os.path.join(out_dir, f"threads-{prime}.dat"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+        paths = paths + [threads_path]
+
+    if sizes_mt_path:
+        extra, _ = load([sizes_mt_path])
+        most = max(r["threads"] for r in extra)
+        by = {}
+        for r in extra:
+            if r["threads"] == most:
+                by.setdefault((r["variant"], r["prime"], r["log_n"]), []).append(r["prover_ms"])
+        out["mt-threads"] = str(most)
+        for prime in PRIMES:
+            for n in list(sizes_dat[prime]):
+                keys = [("baseline", prime, n), ("fastbool", prime, n)]
+                if any(k not in by for k in keys):
+                    del sizes_dat[prime][n]
+                    continue
+                base_mt = statistics.median(by[keys[0]])
+                fb_mt = statistics.median(by[keys[1]])
+                out[f"mt-fb-prover-{prime}-{n}"] = rounded(fb_mt)
+                out[f"mt-base-prover-{prime}-{n}"] = rounded(base_mt)
+                out[f"mt-speedup-{prime}-{n}"] = f"{base_mt / fb_mt:.1f}"
+                sizes_dat[prime][n] += [base_mt, fb_mt]
+        paths = paths + [sizes_mt_path]
+
+    for prime in PRIMES:
+        header = "logn base fb" + (" basemt fbmt" if sizes_mt_path else "")
+        lines = [header] + [
+            f"{n} " + " ".join(f"{v:.3f}" for v in vals)
+            for n, vals in sorted(sizes_dat[prime].items())
+        ]
+        with open(os.path.join(out_dir, f"sizes-{prime}.dat"), "w") as f:
+            f.write("\n".join(lines) + "\n")
 
     path = out_path
     with open(path, "w") as f:
