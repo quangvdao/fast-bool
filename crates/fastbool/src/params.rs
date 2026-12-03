@@ -194,10 +194,24 @@ impl Parameters {
         self.log_n - self.radices[0].trailing_zeros() as usize
     }
 
-    /// The default Hamming startup depth: 7 rounds, but never past the first
-    /// core and never with blocks shorter than one 64-bit word.
+    /// The default Hamming startup depth: 7 rounds (up to 9 on SME2 for large
+    /// witnesses where the BMOPA Gram matrix is cheaper than dense folding),
+    /// never past the first core and never with blocks shorter than one 64-bit
+    /// word.
     pub fn default_startup(&self) -> usize {
-        7.min(self.above_first_core())
+        let target = if fastbool_kernels::backend() == fastbool_kernels::Backend::Sme2 {
+            if self.log_n >= 26 {
+                9
+            } else if self.log_n >= 24 {
+                8
+            } else {
+                7
+            }
+        } else {
+            7
+        };
+        target
+            .min(self.above_first_core())
             .min(self.log_n.saturating_sub(6))
     }
 
