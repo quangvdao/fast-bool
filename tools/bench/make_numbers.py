@@ -15,10 +15,15 @@ rounds) at n = 2^PHASE_N only appear in a comment, as the depth check. Peak-memo
 `fb-peak-mib-P-N` and `base-peak-mib-P-N`: the prover process's maximum
 resident set size in MiB, including the byte-per-bit source.
 
-`--backends ROWS.jsonl` adds a comparison across kernel backends (sme2,
-neon, portable) at n = 2^PHASE_N: `B-fb-prover-P`, `B-base-prover-P`
-(medians, rounded for prose) and `B-speedup-P` for backend B and prime P,
-plus `B-speedup-P-floor` as a word. The main rows must all use one
+`--backends [LABEL=]ROWS.jsonl`, repeatable, adds a comparison across kernel
+backends and machines. LABEL defaults to the rows' backend (sme2, neon,
+portable); name it when two files share a backend, such as the portable
+code built for two x86 levels. For each label B and prime P it writes, at
+n = 2^PHASE_N, `B-fb-prover-P`, `B-base-prover-P` (medians, rounded for
+prose), `B-speedup-P`, `B-speedup-P-floor` as a word, and `B-fb-depth`;
+at every size N, `B-fb-prover-P-N`, `B-base-prover-P-N` and
+`B-speedup-P-N`; and `B-machine`. It also writes `sizes-B-P.dat` beside
+the output, with columns `logn base fb`. The main rows must all use one
 backend, which `backend` records.
 
 `--threads ROWS.jsonl` adds a thread sweep at n = 2^PHASE_N (a bench built
@@ -98,12 +103,13 @@ def rounded(ms):
 
 def main(argv):
     out_path = os.path.join(ROOT, "results/bench/numbers.tex")
-    backend_path = threads_path = sizes_mt_path = None
+    backend_paths = []
+    threads_path = sizes_mt_path = None
     while argv[:1] in (["--out"], ["--backends"], ["--threads"], ["--sizes-mt"]):
         if argv[0] == "--out":
             out_path = argv[1]
         elif argv[0] == "--backends":
-            backend_path = argv[1]
+            backend_paths.append(argv[1])
         elif argv[0] == "--threads":
             threads_path = argv[1]
         else:
@@ -214,23 +220,39 @@ def main(argv):
                     mib = max(peaks[(variant, prime, n)]) / 2**20
                     out[f"{short}-peak-mib-{prime}-{n}"] = f"{mib:.0f}"
 
-    if backend_path:
-        extra, _ = load([backend_path])
+    for spec in backend_paths:
+        label, _, path = spec.rpartition("=")
+        extra, _ = load([path])
+        labels = {r["backend"] for r in extra}
+        if not label:
+            if len(labels) != 1:
+                sys.exit(f"{path} has several backends {sorted(labels)}; name a label")
+            label = labels.pop()
         by = {}
         for r in extra:
-            if r["log_n"] == PHASE_N:
-                by.setdefault((r["backend"], r["variant"], r["prime"]), []).append(r["prover_ms"])
-        for b in ["sme2", "neon", "portable"]:
-            for prime in PRIMES:
-                if (b, "fastbool", prime) not in by or (b, "baseline", prime) not in by:
+            by.setdefault((r["variant"], r["prime"], r["log_n"]), []).append(r)
+        out[f"{label}-machine"] = extra[0]["machine"]
+        for prime in PRIMES:
+            lines = ["logn base fb"]
+            for n in SIZES:
+                if ("fastbool", prime, n) not in by or ("baseline", prime, n) not in by:
                     continue
-                fb = statistics.median(by[(b, "fastbool", prime)])
-                base_ms = statistics.median(by[(b, "baseline", prime)])
-                out[f"{b}-fb-prover-{prime}"] = rounded(fb)
-                out[f"{b}-base-prover-{prime}"] = rounded(base_ms)
-                out[f"{b}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
-                out[f"{b}-speedup-{prime}-floor"] = number_word(math.floor(base_ms / fb))
-        paths = paths + [backend_path]
+                fb = statistics.median(r["prover_ms"] for r in by[("fastbool", prime, n)])
+                base_ms = statistics.median(r["prover_ms"] for r in by[("baseline", prime, n)])
+                out[f"{label}-fb-prover-{prime}-{n}"] = rounded(fb)
+                out[f"{label}-base-prover-{prime}-{n}"] = rounded(base_ms)
+                out[f"{label}-speedup-{prime}-{n}"] = f"{base_ms / fb:.1f}"
+                lines.append(f"{n} {base_ms:.3f} {fb:.3f}")
+                if n == PHASE_N:
+                    out[f"{label}-fb-prover-{prime}"] = rounded(fb)
+                    out[f"{label}-base-prover-{prime}"] = rounded(base_ms)
+                    out[f"{label}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
+                    out[f"{label}-speedup-{prime}-floor"] = number_word(math.floor(base_ms / fb))
+                    depths = {r["startup_depth"] for r in by[("fastbool", prime, n)]}
+                    out[f"{label}-fb-depth"] = number_word(depths.pop())
+            with open(os.path.join(out_dir, f"sizes-{label}-{prime}.dat"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+        paths = paths + [path]
 
     if threads_path:
         extra, _ = load([threads_path])

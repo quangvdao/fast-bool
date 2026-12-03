@@ -18,6 +18,10 @@
 # that takes the lock overlaps a measurement. The lock uses `lockf` on
 # macOS and `flock` on Linux. On Linux, CPU=N pins every process to core N
 # with `taskset`.
+#
+# EXTRA (default baseline3,oracle) lists the variants added at n = 2^ORACLE_N;
+# set it empty to run only fastbool and baseline there. MEMORY=0 skips the
+# peak-memory processes, for a run that only compares backends.
 set -u
 out=$1
 commit=$2
@@ -26,6 +30,8 @@ sizes=${*:-20 22 24 26 28 30 32 34}
 bin=${FASTBOOL_BENCH_BIN:-target/release/fastbool-bench}
 lock=${LOCK:-/tmp/projection-certificates-build.lock}
 oracle_n=${ORACLE_N:-30}
+extra=${EXTRA-baseline3,oracle}
+memory_runs=${MEMORY:-1}
 log=${out%.jsonl}.log
 
 # Platform wrappers: the lock, resource usage, and the optional pinning.
@@ -55,9 +61,12 @@ for n in $sizes; do
     # rounds) and the oracle run only at the headline size.
     variants=fastbool,baseline
     memory="fastbool baseline"
-    if [ "$n" = "$oracle_n" ]; then
-      variants=$variants,baseline3,oracle
-      memory="$memory baseline3"
+    if [ "$n" = "$oracle_n" ] && [ -n "$extra" ]; then
+      variants=$variants,$extra
+      case ",$extra," in *,baseline3,*) memory="$memory baseline3" ;; esac
+    fi
+    if [ "$memory_runs" = 0 ]; then
+      memory=""
     fi
     header "$prime n=$n"
     if ! $wrap "$bin" --prime "$prime" \
