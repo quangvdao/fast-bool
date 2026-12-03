@@ -26,19 +26,19 @@ at every size N, `B-fb-prover-P-N`, `B-base-prover-P-N` and
 the output, with columns `logn base fb`. The main rows must all use one
 backend, which `backend` records.
 
-`--threads ROWS.jsonl` adds a thread sweep at n = 2^PHASE_N (a bench built
-with `--features parallel`): `T-fb-prover-P` and `T-base-prover-P` for each
-thread count T, `T-speedup-P` (baseline over FastBool), and the
-self-speedups `fb-scaling-P` and `base-scaling-P` from one thread to the
-most threads measured, `max-threads`. It also writes `threads-P.dat` beside
-the output: columns `threads base fb`, medians in milliseconds.
+`--threads [LABEL=]ROWS.jsonl`, repeatable, adds a thread sweep at
+n = 2^PHASE_N (a bench built with `--features parallel`). LABEL defaults to
+the rows' backend. For each thread count T it writes `B-T-fb-prover-P`,
+`B-T-base-prover-P` and `B-T-speedup-P` (baseline over FastBool), plus the
+self-speedups `B-fb-scaling-P` and `B-base-scaling-P` from one thread to
+the most threads measured, `B-max-threads`. It also writes
+`threads-B-P.dat` beside the output: columns `threads base fb`, medians in
+milliseconds.
 
-`--sizes-mt ROWS.jsonl` adds the same comparison at every size with the
-most threads in those rows: `mt-fb-prover-P-N`, `mt-base-prover-P-N`
-(rounded for prose) and `mt-speedup-P-N`, and writes `sizes-P.dat`:
-columns `logn base fb basemt fbmt`, single-threaded medians from the main
-rows and multithreaded ones from these rows. Without it, `sizes-P.dat`
-has only the columns `logn base fb`.
+`--sizes-mt [LABEL=]ROWS.jsonl`, repeatable, adds the comparison at every
+size with the most threads in those rows: `B-mt-fb-prover-P-N`,
+`B-mt-base-prover-P-N` (rounded for prose), `B-mt-speedup-P-N` and
+`B-mt-threads`, and writes `sizes-mt-B-P.dat` with columns `logn base fb`.
 """
 
 import glob
@@ -79,6 +79,11 @@ def verifier(ms):
     return f"{ms:.{decimals}f}"
 
 
+def machine_name(name):
+    """The CPU name without a trailing core count ("64-Core Processor")."""
+    return re.sub(r"\s+\d+-Core Processor$", "", name)
+
+
 def number_word(k):
     """`k` as a word from zero to ten, as digits above."""
     words = "zero one two three four five six seven eight nine ten".split()
@@ -104,16 +109,17 @@ def rounded(ms):
 def main(argv):
     out_path = os.path.join(ROOT, "results/bench/numbers.tex")
     backend_paths = []
-    threads_path = sizes_mt_path = None
+    threads_paths = []
+    sizes_mt_paths = []
     while argv[:1] in (["--out"], ["--backends"], ["--threads"], ["--sizes-mt"]):
         if argv[0] == "--out":
             out_path = argv[1]
         elif argv[0] == "--backends":
             backend_paths.append(argv[1])
         elif argv[0] == "--threads":
-            threads_path = argv[1]
+            threads_paths.append(argv[1])
         else:
-            sizes_mt_path = argv[1]
+            sizes_mt_paths.append(argv[1])
         argv = argv[2:]
     paths = argv or sorted(glob.glob(os.path.join(ROOT, "results/bench/*.jsonl")))
     rows, memory = load(paths)
@@ -131,12 +137,21 @@ def main(argv):
     if len(backends) != 1:
         sys.exit(f"the main rows use several backends: {sorted(map(str, backends))}")
     out["backend"] = str(backends.pop())
-    out["machine"] = first["machine"]
+    out["machine"] = machine_name(first["machine"])
     match = re.search(r"\d+\.\d+\.\d+", first["rustc"])
     out["rustc"] = match.group(0) if match else first["rustc"]
     out["reps"] = str(min(len(g) for g in groups.values()))
     # Repetitions at the headline size, which may pool several runs.
     out[f"reps-{PHASE_N}"] = str(len(groups[("fastbool", "p64", PHASE_N)]))
+    # The largest relative deviation of one repetition from its median, over
+    # both provers and primes from n = 2^PHASE_N on.
+    spread = max(
+        abs(r["prover_ms"] / statistics.median(x["prover_ms"] for x in g) - 1)
+        for (variant, _, n), g in groups.items()
+        if variant in ("fastbool", "baseline") and n >= PHASE_N
+        for r in g
+    )
+    out["max-deviation-percent"] = f"{math.ceil(100 * spread)}"
 
     def times(variant, prime, n, field):
         return [r[field] for r in groups[(variant, prime, n)]]
@@ -220,18 +235,24 @@ def main(argv):
                     mib = max(peaks[(variant, prime, n)]) / 2**20
                     out[f"{short}-peak-mib-{prime}-{n}"] = f"{mib:.0f}"
 
-    for spec in backend_paths:
+    def labeled(spec):
         label, _, path = spec.rpartition("=")
         extra, _ = load([path])
-        labels = {r["backend"] for r in extra}
         if not label:
+            labels = {r["backend"] for r in extra}
             if len(labels) != 1:
                 sys.exit(f"{path} has several backends {sorted(labels)}; name a label")
             label = labels.pop()
+        return label, path, extra
+
+    for spec in backend_paths:
+        label, path, extra = labeled(spec)
         by = {}
         for r in extra:
             by.setdefault((r["variant"], r["prime"], r["log_n"]), []).append(r)
-        out[f"{label}-machine"] = extra[0]["machine"]
+        out[f"{label}-machine"] = machine_name(extra[0]["machine"])
+        match = re.search(r"\d+\.\d+\.\d+", extra[0]["rustc"])
+        out[f"{label}-rustc"] = match.group(0) if match else extra[0]["rustc"]
         for prime in PRIMES:
             lines = ["logn base fb"]
             for n in SIZES:
@@ -254,14 +275,14 @@ def main(argv):
                 f.write("\n".join(lines) + "\n")
         paths = paths + [path]
 
-    if threads_path:
-        extra, _ = load([threads_path])
+    for spec in threads_paths:
+        label, path, extra = labeled(spec)
         by = {}
         for r in extra:
             if r["log_n"] == PHASE_N:
                 by.setdefault((r["variant"], r["prime"], r["threads"]), []).append(r["prover_ms"])
         counts = sorted({t for (_, _, t) in by})
-        out["max-threads"] = str(counts[-1])
+        out[f"{label}-max-threads"] = str(counts[-1])
         for prime in PRIMES:
             lines = ["threads base fb"]
             med = {}
@@ -271,42 +292,44 @@ def main(argv):
                 fb = statistics.median(by[("fastbool", prime, t)])
                 base_ms = statistics.median(by[("baseline", prime, t)])
                 med[t] = (base_ms, fb)
-                out[f"{t}-fb-prover-{prime}"] = rounded(fb)
-                out[f"{t}-base-prover-{prime}"] = rounded(base_ms)
-                out[f"{t}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
+                out[f"{label}-{t}-fb-prover-{prime}"] = rounded(fb)
+                out[f"{label}-{t}-base-prover-{prime}"] = rounded(base_ms)
+                out[f"{label}-{t}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
                 lines.append(f"{t} {base_ms:.2f} {fb:.2f}")
             lo, hi = counts[0], counts[-1]
             if lo in med and hi in med:
-                out[f"base-scaling-{prime}"] = f"{med[lo][0] / med[hi][0]:.1f}"
-                out[f"fb-scaling-{prime}"] = f"{med[lo][1] / med[hi][1]:.1f}"
-            with open(os.path.join(out_dir, f"threads-{prime}.dat"), "w") as f:
+                out[f"{label}-base-scaling-{prime}"] = f"{med[lo][0] / med[hi][0]:.1f}"
+                out[f"{label}-fb-scaling-{prime}"] = f"{med[lo][1] / med[hi][1]:.1f}"
+            with open(os.path.join(out_dir, f"threads-{label}-{prime}.dat"), "w") as f:
                 f.write("\n".join(lines) + "\n")
-        paths = paths + [threads_path]
+        paths = paths + [path]
 
-    if sizes_mt_path:
-        extra, _ = load([sizes_mt_path])
+    for spec in sizes_mt_paths:
+        label, path, extra = labeled(spec)
         most = max(r["threads"] for r in extra)
         by = {}
         for r in extra:
             if r["threads"] == most:
                 by.setdefault((r["variant"], r["prime"], r["log_n"]), []).append(r["prover_ms"])
-        out["mt-threads"] = str(most)
+        out[f"{label}-mt-threads"] = str(most)
         for prime in PRIMES:
-            for n in list(sizes_dat[prime]):
+            lines = ["logn base fb"]
+            for n in SIZES:
                 keys = [("baseline", prime, n), ("fastbool", prime, n)]
                 if any(k not in by for k in keys):
-                    del sizes_dat[prime][n]
                     continue
                 base_mt = statistics.median(by[keys[0]])
                 fb_mt = statistics.median(by[keys[1]])
-                out[f"mt-fb-prover-{prime}-{n}"] = rounded(fb_mt)
-                out[f"mt-base-prover-{prime}-{n}"] = rounded(base_mt)
-                out[f"mt-speedup-{prime}-{n}"] = f"{base_mt / fb_mt:.1f}"
-                sizes_dat[prime][n] += [base_mt, fb_mt]
-        paths = paths + [sizes_mt_path]
+                out[f"{label}-mt-fb-prover-{prime}-{n}"] = rounded(fb_mt)
+                out[f"{label}-mt-base-prover-{prime}-{n}"] = rounded(base_mt)
+                out[f"{label}-mt-speedup-{prime}-{n}"] = f"{base_mt / fb_mt:.1f}"
+                lines.append(f"{n} {base_mt:.3f} {fb_mt:.3f}")
+            with open(os.path.join(out_dir, f"sizes-mt-{label}-{prime}.dat"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+        paths = paths + [path]
 
     for prime in PRIMES:
-        header = "logn base fb" + (" basemt fbmt" if sizes_mt_path else "")
+        header = "logn base fb"
         lines = [header] + [
             f"{n} " + " ".join(f"{v:.3f}" for v in vals)
             for n, vals in sorted(sizes_dat[prime].items())
