@@ -301,10 +301,18 @@ fn materialize<E: Field, Pt: Pattern>(patterns: &[Pt], r: &[E]) -> Vec<E> {
 
 /// `table[p] = sum_u eq(r, u) bit u of p` for every pattern `p`.
 fn pattern_table<E: Field>(r: &[E]) -> Vec<E> {
-    let weights = eq_table(r);
+    subset_sums(&eq_table(r))
+}
+
+/// All subset sums in bit-mask order, with one addition for each nonzero mask.
+fn subset_sums<E: Field>(weights: &[E]) -> Vec<E> {
     let mut table = vec![E::ZERO; 1 << weights.len()];
-    for p in 1..table.len() {
-        table[p] = table[p & (p - 1)] + weights[p.trailing_zeros() as usize];
+    for (bit, &weight) in weights.iter().enumerate() {
+        let half = 1 << bit;
+        let (lo, hi) = table[..2 * half].split_at_mut(half);
+        for (dst, &x) in hi.iter_mut().zip(lo.iter()) {
+            *dst = x + weight;
+        }
     }
     table
 }
@@ -443,8 +451,15 @@ where
         Some((defects, s_blocks)) => advance_defects(&defects, &s_blocks, r),
         None => Vec::new(),
     };
-    let left: Vec<_> = table.iter().map(|&x| (E::ONE - r) * x).collect();
-    let right: Vec<_> = table.iter().map(|&x| r * x).collect();
+    // Scale the basis weights once, then form all the scaled subset sums by addition.
+    drop(table);
+    let mut weights = eq_table(&state.point[..j]);
+    let right_weights: Vec<_> = weights.iter().map(|&w| r * w).collect();
+    for (w, &right) in weights.iter_mut().zip(&right_weights) {
+        *w -= right;
+    }
+    let left = subset_sums(&weights);
+    let right = subset_sums(&right_weights);
     let xs = par::collect(
         lo.len(),
         par::chunk_len(lo.len(), 1 << 14, 1),
