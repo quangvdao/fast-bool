@@ -378,6 +378,18 @@ pub fn histogram_add_u16<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [
     }
 }
 
+/// Whether the selected backend accelerates dense arithmetic for this field with IFMA.
+pub fn uses_ifma<E: Field>() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::avx512_ifma::enabled_for::<E>()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Baseline Round 4 `s_blocks` inner block using L1D-resident 8+8 split tables
 /// `t_lo[256]`, `t_hi[256]` for 16-bit patterns.
 pub fn pair_q2_split16_block<E: Field>(

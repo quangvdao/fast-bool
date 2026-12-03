@@ -401,11 +401,13 @@ where
         drop(patterns);
         return state.dense::<F>(xs, Vec::new(), None);
     };
-    let split16 = Pt::ROUNDS == 4 && Pt::as_u16_slice(&patterns).is_some();
+    let split16 = Pt::ROUNDS == 4
+        && Pt::as_u16_slice(&patterns).is_some()
+        && dispatch::uses_ifma::<E>();
     let (lo, hi) = patterns.split_at(patterns.len() / 2);
 
-    // Split 8+8-bit tables (8 KiB total) fit in L1D on x86; full table (1 MiB)
-    // is only built for `u8` (4 KiB) or `telescope_depth == 0` defect lookup.
+    // The IFMA pair kernels gather from two 256-entry tables in L1.
+    // Scalar field arithmetic on the M4 Max is faster with one full-table lookup.
     let mut weights = eq_table(&state.point);
     let split_t = split16.then(|| split_pattern_tables(&weights));
     let full_table = (!split16 || telescope_depth == 0).then(|| subset_sums(&weights));
@@ -530,10 +532,12 @@ where
     // Fuse `xs` materialization with Round 5's `eq_weighted_q2_blocks` when
     // Round 5 is telescoped, avoiding a full read pass over `xs`.
     let j5 = state.point.len();
-    let can_fuse_r5 = defects.len() >= 2
+    let can_fuse_r5 = split16
+        && defects.len() >= 2
         && lo.len() >= 2
-        && lo.len() % 2 == 0
-        && (state.prefix * state.tau[j5]).inverse().is_some();
+        && lo.len().is_multiple_of(2)
+        && !state.prefix.is_zero()
+        && !state.tau[j5].is_zero();
 
     let (xs, cached_s5) = if split16 {
         let (l_lo, l_hi) = split_pattern_tables(&weights);
@@ -665,7 +669,7 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
 
     /// Run the remaining rounds over the dense table `xs`, using per-block
     /// defect sums `defects` (when non-empty) to skip computing `q[0]` and
-    /// fusing each fold with the next round's quadratic/defect evaluation.
+    /// fusing each IFMA fold with the next round's quadratic or defect sum.
     fn dense<F: fastbool_field::PrimeField>(
         &mut self,
         mut xs: Vec<E>,
@@ -675,6 +679,7 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
     where
         E: fastbool_field::ExtensionField<F>,
     {
+        let fuse_dense = dispatch::uses_ifma::<E>();
         let mut cached_q: Option<[E; 3]> = None;
         while xs.len() > 1 {
             let j = self.point.len();
@@ -716,10 +721,10 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
                 }
                 self.send::<F>(q)
             };
-            if xs.len() >= 4 {
+            if fuse_dense && xs.len() >= 4 {
                 let j_next = self.point.len();
-                let inv_next = (self.prefix * self.tau[j_next]).inverse();
-                if defects.len() >= 2 && inv_next.is_some() {
+                let has_inverse = !self.prefix.is_zero() && !self.tau[j_next].is_zero();
+                if defects.len() >= 2 && has_inverse {
                     let half_blocks = defects.len() / 2;
                     let rem_bits = half_blocks.trailing_zeros() as usize;
                     let (high_sub, low) = split_eq(&self.tau[j_next + 1 + rem_bits..], LOW_BITS);
@@ -738,7 +743,7 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
                         r,
                         &high,
                         &low,
-                        inv_next.is_none(),
+                        !has_inverse,
                     ));
                 }
             } else {
