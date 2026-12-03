@@ -155,6 +155,7 @@ impl TernaryPlanes {
 /// Bytes of plane words that one pass of [`first_layer_planes`] keeps hot:
 /// both planes of every row over one range of words. 768 KiB fits the
 /// per-core L2 cache of current x86 server cores.
+#[cfg(not(target_arch = "x86_64"))]
 const PLANE_CHUNK_BYTES: usize = 2 << 20;
 
 /// First layer from planes, portable: `out[row * blocks + b]` is row `row`
@@ -166,6 +167,7 @@ const PLANE_CHUNK_BYTES: usize = 2 << 20;
 /// word across four rows and each load of a plane word across four blocks,
 /// and the compiler vectorizes the word loop of a tile.
 #[inline(always)]
+#[cfg(not(target_arch = "x86_64"))]
 fn pack_strip_u64_to_bytes16(src: &[u64], dst: &mut [[u8; 16]; 31], steps: usize) {
     for step in 0..steps {
         let lo = src[2 * step].to_le_bytes();
@@ -180,6 +182,7 @@ fn pack_strip_u64_to_bytes16(src: &[u64], dst: &mut [[u8; 16]; 31], steps: usize
 /// and widen into `[u16; 16]` (`uaddw.8h`) once per 31 vectors, avoiding
 /// per-strip scalar reductions.
 #[inline(never)]
+#[cfg(not(target_arch = "x86_64"))]
 fn tile_strips_2x8(
     inact: &[[[[u8; 16]; 31]; 2]],
     neg: &[[[[u8; 16]; 31]; 2]],
@@ -225,6 +228,7 @@ fn tile_strips_2x8(
 
 /// First layer from planes, portable: `out[row * blocks + b]` is row `row`
 /// dotted with source block `b` (`blocks = source.len() / words`).
+#[cfg(not(target_arch = "x86_64"))]
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     planes.check();
     let words = planes.words;
@@ -328,6 +332,48 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
             for b in 0..blocks {
                 let x = source[b * words + tw];
                 out[row * blocks + b] += i64::from(((x & !a) ^ n).count_ones());
+            }
+        }
+    }
+}
+
+/// Evaluate each signed projection by counting bits in native words.
+#[cfg(target_arch = "x86_64")]
+pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
+    first_layer_words(planes, source, out, |x, inactive, negative| {
+        x.iter().zip(inactive).zip(negative)
+            .map(|((&x, &a), &n)| i64::from(((x & !a) ^ n).count_ones()))
+            .sum()
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn first_layer_words(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    out: &mut [i64],
+    count: impl Fn(&[u64], &[u64], &[u64]) -> i64,
+) {
+    planes.check();
+    let words = planes.words;
+    assert!(source.len().is_multiple_of(words));
+    let blocks = source.len() / words;
+    assert_eq!(Some(out.len()), planes.rows.checked_mul(blocks));
+    if blocks == 0 {
+        return;
+    }
+    for (dst, &negative) in out.chunks_exact_mut(blocks).zip(&planes.negative_counts) {
+        dst.fill(-(negative as i64));
+    }
+    // Reuse both planes of every row from L2 across successive source blocks.
+    let chunk = ((768 << 10) / 16 / planes.rows.max(1)).clamp(1, words);
+    for start in (0..words).step_by(chunk) {
+        let end = (start + chunk).min(words);
+        for (b, block) in source.chunks_exact(words).enumerate() {
+            for row in 0..planes.rows {
+                let range = row * words + start..row * words + end;
+                out[row * blocks + b] += count(&block[start..end],
+                    &planes.inactive[range.clone()], &planes.negative[range]);
             }
         }
     }

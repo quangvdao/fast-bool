@@ -78,6 +78,7 @@ pub fn bit_planes64(bytes: &[u8]) -> [u64; 8] {
 
 /// Bytes of block words that one pass of [`xor_gram`] keeps hot: every
 /// block over one range of words, small enough for a per-core L2 cache.
+#[cfg(not(target_arch = "x86_64"))]
 const GRAM_CHUNK_BYTES: usize = 1 << 20;
 
 /// See [`crate::reference::xor_gram`].
@@ -91,6 +92,7 @@ const GRAM_CHUNK_BYTES: usize = 1 << 20;
 /// vectors. Accumulates bytes in SIMD registers (`eor` + `cnt` + `add`) and
 /// widens into `[u16; 16]` (`uaddw.8h`) once per 31 vectors.
 #[inline(never)]
+#[cfg(not(target_arch = "x86_64"))]
 fn xor_gram_strips_4x4(
     a: &[[[[u8; 16]; 31]; 4]],
     c: &[[[[u8; 16]; 31]; 4]],
@@ -133,6 +135,7 @@ fn xor_gram_strips_4x4(
 }
 
 /// See [`crate::reference::xor_gram`].
+#[cfg(not(target_arch = "x86_64"))]
 pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
     let k = blocks.len();
     let mut gram = vec![0u64; k * k];
@@ -322,6 +325,40 @@ pub fn gather_patterns_packed(words: &[u64], n: usize) -> Vec<u8> {
         out[wi * 64..][..64].copy_from_slice(&byte_columns(&rows));
     }
     out
+}
+
+/// Count pairwise distances in native words on x86.
+#[cfg(target_arch = "x86_64")]
+pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
+    xor_gram_words(blocks, |a, b| {
+        a.iter().zip(b).map(|(&x, &y)| u64::from((x ^ y).count_ones())).sum()
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn xor_gram_words(
+    blocks: &[&[u64]],
+    distance: impl Fn(&[u64], &[u64]) -> u64,
+) -> Vec<u64> {
+    let k = blocks.len();
+    let words = blocks.first().map_or(0, |b| b.len());
+    assert!(blocks.iter().all(|b| b.len() == words), "blocks must have equal length");
+    let mut gram = vec![0; k * k];
+    let chunk = ((768 << 10) / 8 / k.max(1)).max(1);
+    for start in (0..words).step_by(chunk) {
+        let end = (start + chunk).min(words);
+        for (u, &row) in blocks.iter().enumerate() {
+            for v in u + 1..k {
+                gram[u * k + v] += distance(&row[start..end], &blocks[v][start..end]);
+            }
+        }
+    }
+    for u in 0..k {
+        for v in u + 1..k {
+            gram[v * k + u] = gram[u * k + v];
+        }
+    }
+    gram
 }
 
 #[cfg(test)]
