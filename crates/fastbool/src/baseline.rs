@@ -26,7 +26,7 @@
 //! 5. Run the remaining rounds densely with split `eq` tables. The linear
 //!    coefficient of `q` follows from the running claim, so each pair costs
 //!    two products instead of three.
-//! 6. For up to `MAX_TELESCOPE_DEPTH` dense rounds, take the constant
+//! 6. For `MIN_TELESCOPE_DEPTH` to `MAX_TELESCOPE_DEPTH` dense rounds, take the constant
 //!    coefficient from per-block defect sums instead of per pair. Folding
 //!    `x, y` into `z = (1 - r) x + r y` gives
 //!    `z(z - 1) = (1 - r) x(x - 1) + r y(y - 1) - r(1 - r) (y - x)^2`, and
@@ -40,10 +40,26 @@ use crate::Error;
 use fastbool_field::{Field, Prime};
 use fastbool_kernels::{bits, dispatch, field, par};
 
-/// Rounds answered from the pattern histogram in the default prover: four
-/// rounds (16-bit patterns, 2^15 bins, 65,536-entry table), which leave
-/// `n / 16` field elements for the dense rounds.
-pub const PATTERN_ROUNDS: usize = 4;
+/// The smallest `log_n` at which the default prover answers four rounds
+/// from the pattern histogram (16-bit patterns, 2^15 bins, 65,536-entry
+/// table), leaving `n / 16` field elements for the dense rounds. Below it,
+/// the prover answers three rounds (8-bit patterns, 128 bins): building and
+/// summing down 2^15 bins then costs more than the round it saves. The
+/// three-round startup was 1.6 to 2.9 times as fast at `n <= 2^22` on both
+/// the EPYC and the M4 Max. At `n = 2^23`, four rounds were 22% faster on the
+/// EPYC and 9% slower on the M4 Max; from `n = 2^24`, four rounds were
+/// faster on both.
+pub const FOUR_ROUND_MIN_LOG_N: usize = 23;
+
+/// Rounds the default prover answers from the pattern histogram for a
+/// source of length `2^log_n`.
+pub fn pattern_rounds(log_n: usize) -> usize {
+    if log_n >= FOUR_ROUND_MIN_LOG_N {
+        4
+    } else {
+        3
+    }
+}
 
 /// Address bits covered by the inner `eq` table of the dense rounds.
 const LOW_BITS: usize = 12;
@@ -127,6 +143,13 @@ fn split_eq<E: Field>(tau: &[E], low_bits: usize) -> (Vec<E>, Vec<E>) {
 /// derived by telescoping from sub-block histograms instead of computed
 /// per pair.
 const MAX_TELESCOPE_DEPTH: usize = 6;
+
+/// Minimum telescoping depth whenever the pair round runs. Without
+/// telescoping, the pair round computes the constant coefficient per pair
+/// and reads the full `2^(2^k)`-entry table instead of two 256-entry ones.
+/// At `n = 2^24` on the EPYC, depth 2 made the baseline about twice as fast
+/// as depth 0.
+const MIN_TELESCOPE_DEPTH: usize = 2;
 
 /// Sub-block histograms `sub[q][bin]` weighted by `eq(tau_tail[depth..])`
 /// over the `2^depth` contiguous blocks of `patterns`, plus the combined
@@ -814,7 +837,7 @@ pub fn prove_patterns_timed<P: Prime, Pt: Pattern>(
         log_n
             .saturating_sub(k)
             .saturating_sub(target_low)
-            .min(MAX_TELESCOPE_DEPTH)
+            .clamp(MIN_TELESCOPE_DEPTH, MAX_TELESCOPE_DEPTH)
     } else {
         0
     };
@@ -915,14 +938,15 @@ fn finish<P: Prime, T: Transcript>(
 }
 
 /// Prove the baseline zero-check for a committed witness of length
-/// `2^log_n`, with a [`PATTERN_ROUNDS`]-round startup for a Boolean witness
+/// `2^log_n`, with a [`pattern_rounds`]-round startup for a Boolean witness
 /// long enough for it; see [`prove_reduction_with`].
 pub fn prove_reduction<P: Prime>(
     witness: &Witness<P::F>,
     commitment: &[u8],
     transcript: &mut impl Transcript,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
-    prove_reduction_with::<P>(witness, PATTERN_ROUNDS, commitment, transcript)
+    let log_n = witness.len().max(1).ilog2() as usize;
+    prove_reduction_with::<P>(witness, pattern_rounds(log_n), commitment, transcript)
 }
 
 /// Prove the baseline zero-check with a `rounds`-round pattern startup (3

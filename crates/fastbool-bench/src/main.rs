@@ -26,8 +26,9 @@
 //!
 //! - `fastbool` records `pack`, `sample`, `forward` and `sumcheck` for the
 //!   prover, and `sample` and `rest` for the verifier.
-//! - `baseline` (four pattern rounds, 16-bit patterns, the published
-//!   baseline) and `baseline3` (three rounds, 8-bit patterns) record
+//! - `baseline` (the published baseline: three pattern rounds with 8-bit
+//!   patterns below `n = 2^23`, four with 16-bit patterns from there on)
+//!   and `baseline3` (three rounds at every size) record
 //!   `startup` (pattern gather, histogram, pattern rounds) and `dense`
 //!   (every later round, the first one from pairs of patterns) for the
 //!   prover, and the verifier total.
@@ -316,7 +317,7 @@ fn run<P: Prime>(
             let rounds = if variant == "baseline3" {
                 3
             } else {
-                baseline::PATTERN_ROUNDS
+                baseline::pattern_rounds(log_n)
             };
             // A packed source stays alive until the prover finishes.
             let kept;

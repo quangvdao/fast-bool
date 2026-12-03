@@ -9,11 +9,15 @@ over the measured repetitions; warmup rows are ignored. Prover times are
 in milliseconds with two decimals; verifier times are in milliseconds
 with four significant digits (three below 0.1 ms).
 
-The published baseline is `baseline` (four pattern rounds);
-`base-pattern-rounds` records its depth. Rows for `baseline3` (three
+The published baseline is `baseline`; `base-pattern-rounds` records its
+number of pattern rounds at n = 2^PHASE_N. Rows for `baseline3` (three
 rounds) at n = 2^PHASE_N only appear in a comment, as the depth check. Peak-memory rows (`"memory": true`) give
 `fb-peak-mib-P-N` and `base-peak-mib-P-N`: the prover process's maximum
 resident set size in MiB, including the byte-per-bit source.
+
+When several row files are given (as arguments, or comma-separated in one
+of the options below), a later file replaces the rows of earlier files for
+the same variant, prime, size and thread count.
 
 `--backends [LABEL=]ROWS.jsonl`, repeatable, adds a comparison across kernel
 backends and machines. LABEL defaults to the rows' backend (sme2, neon,
@@ -57,10 +61,20 @@ PHASE_N = 30
 
 
 def load(paths):
-    rows = []
+    """Rows from PATHS. A later file replaces the rows of earlier files that
+    share its variant, prime, size, thread count and memory flag, so a rerun
+    of some sizes can sit on top of a full run."""
+    layered = {}
     for path in paths:
+        fresh = {}
         with open(path) as f:
-            rows += [json.loads(line) for line in f if line.strip()]
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    key = (r["variant"], r["prime"], r["log_n"], r.get("threads"), bool(r.get("memory")))
+                    fresh.setdefault(key, []).append(r)
+        layered.update(fresh)
+    rows = [r for group in layered.values() for r in group]
     memory = [r for r in rows if r.get("memory")]
     timed = [r for r in rows if not r.get("memory") and not r["warmup"]]
     return timed, memory
@@ -238,7 +252,8 @@ def main(argv):
 
     def labeled(spec):
         label, _, path = spec.rpartition("=")
-        extra, _ = load([path])
+        path = path.split(",")
+        extra, _ = load(path)
         if not label:
             labels = {r["backend"] for r in extra}
             if len(labels) != 1:
@@ -277,7 +292,7 @@ def main(argv):
                     out[f"{label}-fb-depth"] = number_word(depths.pop())
             with open(os.path.join(out_dir, f"sizes-{label}-{prime}.dat"), "w") as f:
                 f.write("\n".join(lines) + "\n")
-        paths = paths + [path]
+        paths = paths + path
 
     for spec in threads_paths:
         label, path, extra = labeled(spec)
@@ -306,7 +321,7 @@ def main(argv):
                 out[f"{label}-fb-scaling-{prime}"] = f"{med[lo][1] / med[hi][1]:.1f}"
             with open(os.path.join(out_dir, f"threads-{label}-{prime}.dat"), "w") as f:
                 f.write("\n".join(lines) + "\n")
-        paths = paths + [path]
+        paths = paths + path
 
     for spec in sizes_mt_paths:
         label, path, extra = labeled(spec)
@@ -330,7 +345,7 @@ def main(argv):
                 lines.append(f"{n} {base_mt:.3f} {fb_mt:.3f}")
             with open(os.path.join(out_dir, f"sizes-mt-{label}-{prime}.dat"), "w") as f:
                 f.write("\n".join(lines) + "\n")
-        paths = paths + [path]
+        paths = paths + path
 
     for prime in PRIMES:
         header = "logn base fb"

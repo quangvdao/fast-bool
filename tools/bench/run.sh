@@ -57,8 +57,8 @@ header() {
 
 for n in $sizes; do
   for prime in p64 p128; do
-    # baseline is the published four-round baseline; baseline3 (three
-    # rounds) and the oracle run only at the headline size.
+    # baseline is the published baseline; baseline3 (three rounds at every
+    # size) and the oracle run only at the headline size.
     variants=fastbool,baseline
     memory="fastbool baseline"
     if [ "$n" = "$oracle_n" ] && [ -n "$extra" ]; then
