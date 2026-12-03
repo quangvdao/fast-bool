@@ -79,7 +79,7 @@ pub fn bit_planes64(bytes: &[u8]) -> [u64; 8] {
 
 /// Bytes of block words that one pass of [`xor_gram`] keeps hot: every
 /// block over one range of words, small enough for a per-core L2 cache.
-const GRAM_CHUNK_BYTES: usize = 256 << 10;
+const GRAM_CHUNK_BYTES: usize = 1 << 20;
 
 /// See [`crate::reference::xor_gram`].
 ///
@@ -88,6 +88,52 @@ const GRAM_CHUNK_BYTES: usize = 256 << 10;
 /// of four blocks by four blocks on or above the diagonal share each load
 /// across four distances, and the compiler vectorizes the word loop of a
 /// tile. The lower triangle is copied from the upper one at the end.
+/// Multi-strip 4x4 Hamming distance over up to 256 strips of 31 16-byte
+/// vectors. Accumulates bytes in SIMD registers (`eor` + `cnt` + `add`) and
+/// widens into `[u16; 16]` (`uaddw.8h`) once per 31 vectors.
+#[inline(never)]
+fn xor_gram_strips_4x4(
+    a: &[[[[u8; 16]; 31]; 4]],
+    c: &[[[[u8; 16]; 31]; 4]],
+    last_steps: usize,
+) -> [[u64; 4]; 4] {
+    let n = a.len().min(c.len());
+    debug_assert!(n <= 128);
+    let mut tot = [[[0u16; 8]; 4]; 4];
+    for st in 0..n {
+        let steps = if st + 1 == n { last_steps.min(31) } else { 31 };
+        let mut acc = [[[0u8; 16]; 4]; 4];
+        for s in 0..steps {
+            for i in 0..4 {
+                let av = a[st][i][s];
+                for j in 0..4 {
+                    let cv = c[st][j][s];
+                    let out = &mut acc[i][j];
+                    for lane in 0..16 {
+                        out[lane] += (av[lane] ^ cv[lane]).count_ones() as u8;
+                    }
+                }
+            }
+        }
+        for i in 0..4 {
+            for j in 0..4 {
+                for lane in 0..8 {
+                    tot[i][j][lane] +=
+                        u16::from(acc[i][j][2 * lane]) + u16::from(acc[i][j][2 * lane + 1]);
+                }
+            }
+        }
+    }
+    let mut d = [[0u64; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            d[i][j] = tot[i][j].iter().map(|&v| u64::from(v)).sum();
+        }
+    }
+    d
+}
+
+/// See [`crate::reference::xor_gram`].
 pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
     let k = blocks.len();
     let mut gram = vec![0u64; k * k];
@@ -96,32 +142,59 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
     };
     let words = first.len();
     assert!(blocks.iter().all(|b| b.len() == words), "blocks must have equal length");
-    let chunk = (GRAM_CHUNK_BYTES / (8 * k) / 8 * 8).clamp(8, words.max(8));
-    for start in (0..words).step_by(chunk) {
-        let len = chunk.min(words - start);
-        for u0 in (0..k).step_by(4) {
-            // Clamp past the last block; those entries are not stored.
-            let a: [&[u64]; 4] = std::array::from_fn(|i| &blocks[(u0 + i).min(k - 1)][start..][..len]);
-            for v0 in (u0..k).step_by(4) {
-                let c: [&[u64]; 4] =
-                    std::array::from_fn(|j| &blocks[(v0 + j).min(k - 1)][start..][..len]);
-                let mut d = [[0u64; 4]; 4];
-                for w in 0..len {
-                    for i in 0..4 {
-                        let x = a[i][w];
-                        for j in 0..4 {
-                            d[i][j] += u64::from((x ^ c[j][w]).count_ones());
+    let pairs = words / 2;
+    let strips = pairs.div_ceil(31);
+    let quads = k.div_ceil(4);
+    // Keep packed quads inside GRAM_CHUNK_BYTES and at most 256 strips so u16 never overflows.
+    let strip_chunk = (GRAM_CHUNK_BYTES / (quads.max(1) * 4 * 31 * 16))
+        .clamp(1, 128)
+        .min(strips.max(1));
+    let mut packed = vec![[[[0u8; 16]; 31]; 4]; quads * strip_chunk];
+    let mut st0 = 0;
+    while st0 < strips {
+        let st_len = strip_chunk.min(strips - st0);
+        let last_steps = (pairs - (st0 + st_len - 1) * 31).min(31);
+        for q in 0..quads {
+            for ds in 0..st_len {
+                let st = st0 + ds;
+                let p0 = st * 31;
+                let steps = (pairs - p0).min(31);
+                let tile = &mut packed[q * st_len + ds];
+                for i in 0..4 {
+                    let row = blocks[(4 * q + i).min(k - 1)];
+                    for step in 0..steps {
+                        let w = 2 * (p0 + step);
+                        tile[i][step][..8].copy_from_slice(&row[w].to_le_bytes());
+                        tile[i][step][8..].copy_from_slice(&row[w + 1].to_le_bytes());
+                    }
+                }
+            }
+        }
+        for qa in 0..quads {
+            for qb in qa..quads {
+                let d = xor_gram_strips_4x4(
+                    &packed[qa * st_len..(qa + 1) * st_len],
+                    &packed[qb * st_len..(qb + 1) * st_len],
+                    last_steps,
+                );
+                for i in 0..4 {
+                    for j in 0..4 {
+                        let (u, v) = (4 * qa + i, 4 * qb + j);
+                        if u < v && v < k {
+                            gram[u * k + v] += d[i][j];
                         }
                     }
                 }
-                for (i, row) in d.iter().enumerate() {
-                    for (j, &dist) in row.iter().enumerate() {
-                        let (u, v) = (u0 + i, v0 + j);
-                        if u <= v && v < k {
-                            gram[u * k + v] += dist;
-                        }
-                    }
-                }
+            }
+        }
+        st0 += st_len;
+    }
+    if words % 2 == 1 {
+        let tw = words - 1;
+        for u in 0..k {
+            let xu = blocks[u][tw];
+            for v in u + 1..k {
+                gram[u * k + v] += u64::from((xu ^ blocks[v][tw]).count_ones());
             }
         }
     }

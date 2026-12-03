@@ -137,7 +137,7 @@ impl TernaryPlanes {
 /// Bytes of plane words that one pass of [`first_layer_planes`] keeps hot:
 /// both planes of every row over one range of words. 768 KiB fits the
 /// per-core L2 cache of current x86 server cores.
-const PLANE_CHUNK_BYTES: usize = 768 << 10;
+const PLANE_CHUNK_BYTES: usize = 2 << 20;
 
 /// First layer from planes, portable: `out[row * blocks + b]` is row `row`
 /// dotted with source block `b` (`blocks = source.len() / words`).
@@ -147,6 +147,66 @@ const PLANE_CHUNK_BYTES: usize = 768 << 10;
 /// tiles of four rows by four source blocks share each load of a source
 /// word across four rows and each load of a plane word across four blocks,
 /// and the compiler vectorizes the word loop of a tile.
+#[inline(always)]
+fn pack_strip_u64_to_bytes16(src: &[u64], dst: &mut [[u8; 16]; 31], steps: usize) {
+    for step in 0..steps {
+        let lo = src[2 * step].to_le_bytes();
+        let hi = src[2 * step + 1].to_le_bytes();
+        dst[step][..8].copy_from_slice(&lo);
+        dst[step][8..].copy_from_slice(&hi);
+    }
+}
+
+/// Multi-strip 2x8 popcount over up to 256 strips of 31 16-byte vectors.
+/// Byte lanes accumulate in SIMD registers (`bcax`/`bic+eor` + `cnt` + `add`)
+/// and widen into `[u16; 16]` (`uaddw.8h`) once per 31 vectors, avoiding
+/// per-strip scalar reductions.
+#[inline(never)]
+fn tile_strips_2x8(
+    inact: &[[[[u8; 16]; 31]; 2]],
+    neg: &[[[[u8; 16]; 31]; 2]],
+    x: &[[[[u8; 16]; 31]; 8]],
+    last_steps: usize,
+) -> [[u64; 8]; 2] {
+    let n = inact.len().min(neg.len()).min(x.len());
+    debug_assert!(n <= 128);
+    let mut tot = [[[0u16; 8]; 8]; 2];
+    for st in 0..n {
+        let steps = if st + 1 == n { last_steps.min(31) } else { 31 };
+        let mut acc = [[[0u8; 16]; 8]; 2];
+        for s in 0..steps {
+            for r in 0..2 {
+                let av = inact[st][r][s];
+                let nv = neg[st][r][s];
+                for j in 0..8 {
+                    let xv = x[st][j][s];
+                    let out = &mut acc[r][j];
+                    for lane in 0..16 {
+                        out[lane] += ((xv[lane] & !av[lane]) ^ nv[lane]).count_ones() as u8;
+                    }
+                }
+            }
+        }
+        for r in 0..2 {
+            for j in 0..8 {
+                for lane in 0..8 {
+                    tot[r][j][lane] +=
+                        u16::from(acc[r][j][2 * lane]) + u16::from(acc[r][j][2 * lane + 1]);
+                }
+            }
+        }
+    }
+    let mut counts = [[0u64; 8]; 2];
+    for r in 0..2 {
+        for j in 0..8 {
+            counts[r][j] = tot[r][j].iter().map(|&v| u64::from(v)).sum();
+        }
+    }
+    counts
+}
+
+/// First layer from planes, portable: `out[row * blocks + b]` is row `row`
+/// dotted with source block `b` (`blocks = source.len() / words`).
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     let words = planes.words;
     assert!(words > 0 && source.len() % words == 0);
@@ -156,66 +216,100 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
     for (row, out) in out.chunks_mut(blocks.max(1)).enumerate() {
         out.fill(-(planes.negative_counts[row] as i64));
     }
-    let chunk = (PLANE_CHUNK_BYTES / (16 * rows.max(1)) / 8 * 8).clamp(8, words.max(8));
-    for first in (0..words).step_by(chunk) {
-        let len = chunk.min(words - first);
-        let range = Range { first, len };
-        let mut b = 0;
-        while b < blocks {
-            let s = if b + 4 <= blocks { 4 } else { 1 };
-            let mut row = 0;
-            while row < rows {
-                let r = if row + 4 <= rows { 4 } else { 1 };
-                match (r, s) {
-                    (4, 4) => tile::<4, 4>(planes, source, blocks, row, b, range, out),
-                    (4, 1) => tile::<4, 1>(planes, source, blocks, row, b, range, out),
-                    (1, 4) => tile::<1, 4>(planes, source, blocks, row, b, range, out),
-                    _ => tile::<1, 1>(planes, source, blocks, row, b, range, out),
+    let pairs = words / 2;
+    let row_pairs = rows / 2;
+    let strips = pairs.div_ceil(31);
+    // Keep packed planes inside PLANE_CHUNK_BYTES and at most 256 strips so u16 never overflows.
+    let strip_chunk = (PLANE_CHUNK_BYTES / (2 * rows.max(1) * 31 * 16))
+        .clamp(1, 128)
+        .min(strips.max(1));
+    let mut inact_tiles = vec![[[[0u8; 16]; 31]; 2]; row_pairs * strip_chunk];
+    let mut neg_tiles = vec![[[[0u8; 16]; 31]; 2]; row_pairs * strip_chunk];
+    let mut x_tiles = vec![[[[0u8; 16]; 31]; 8]; strip_chunk];
+    let mut st0 = 0;
+    while st0 < strips {
+        let st_len = strip_chunk.min(strips - st0);
+        let last_steps = (pairs - (st0 + st_len - 1) * 31).min(31);
+        for rp in 0..row_pairs {
+            for ds in 0..st_len {
+                let st = st0 + ds;
+                let p0 = st * 31;
+                let steps = (pairs - p0).min(31);
+                let dst_i = &mut inact_tiles[rp * st_len + ds];
+                let dst_n = &mut neg_tiles[rp * st_len + ds];
+                for r in 0..2 {
+                    let row = 2 * rp + r;
+                    let off = row * words + 2 * p0;
+                    pack_strip_u64_to_bytes16(&planes.inactive[off..], &mut dst_i[r], steps);
+                    pack_strip_u64_to_bytes16(&planes.negative[off..], &mut dst_n[r], steps);
                 }
-                row += r;
-            }
-            b += s;
-        }
-    }
-}
-
-/// A range of words within each row and block.
-#[derive(Clone, Copy)]
-struct Range {
-    first: usize,
-    len: usize,
-}
-
-/// Add the counts of rows `row..row + R` against blocks `b..b + S` over
-/// the words in `range` to `out`.
-#[inline(always)]
-fn tile<const R: usize, const S: usize>(
-    planes: &TernaryPlanes,
-    source: &[u64],
-    blocks: usize,
-    row: usize,
-    b: usize,
-    range: Range,
-    out: &mut [i64],
-) {
-    let (words, len) = (planes.words, range.len);
-    let x: [&[u64]; S] = std::array::from_fn(|s| &source[(b + s) * words + range.first..][..len]);
-    let inactive: [&[u64]; R] =
-        std::array::from_fn(|r| &planes.inactive[(row + r) * words + range.first..][..len]);
-    let negative: [&[u64]; R] =
-        std::array::from_fn(|r| &planes.negative[(row + r) * words + range.first..][..len]);
-    let mut counts = [[0u64; S]; R];
-    for k in 0..len {
-        for r in 0..R {
-            let (a, n) = (inactive[r][k], negative[r][k]);
-            for s in 0..S {
-                counts[r][s] += u64::from(((x[s][k] & !a) ^ n).count_ones());
             }
         }
+        let mut b = 0;
+        while b + 8 <= blocks {
+            for ds in 0..st_len {
+                let st = st0 + ds;
+                let p0 = st * 31;
+                let steps = (pairs - p0).min(31);
+                for j in 0..8 {
+                    let off = (b + j) * words + 2 * p0;
+                    pack_strip_u64_to_bytes16(&source[off..], &mut x_tiles[ds][j], steps);
+                }
+            }
+            for rp in 0..row_pairs {
+                let c = tile_strips_2x8(
+                    &inact_tiles[rp * st_len..(rp + 1) * st_len],
+                    &neg_tiles[rp * st_len..(rp + 1) * st_len],
+                    &x_tiles[..st_len],
+                    last_steps,
+                );
+                for r in 0..2 {
+                    let row = 2 * rp + r;
+                    for j in 0..8 {
+                        out[row * blocks + b + j] += c[r][j] as i64;
+                    }
+                }
+            }
+            b += 8;
+        }
+        st0 += st_len;
     }
-    for r in 0..R {
-        for s in 0..S {
-            out[(row + r) * blocks + b + s] += counts[r][s] as i64;
+    let done_b = (blocks / 8) * 8;
+    let full_rows = row_pairs * 2;
+    if full_rows < rows {
+        let row = full_rows;
+        for b in 0..done_b {
+            let mut c = 0u64;
+            for k in 0..2 * pairs {
+                let x = source[b * words + k];
+                let a = planes.inactive[row * words + k];
+                let n = planes.negative[row * words + k];
+                c += u64::from(((x & !a) ^ n).count_ones());
+            }
+            out[row * blocks + b] += c as i64;
+        }
+    }
+    for b in done_b..blocks {
+        for row in 0..rows {
+            let mut c = 0u64;
+            for k in 0..2 * pairs {
+                let x = source[b * words + k];
+                let a = planes.inactive[row * words + k];
+                let n = planes.negative[row * words + k];
+                c += u64::from(((x & !a) ^ n).count_ones());
+            }
+            out[row * blocks + b] += c as i64;
+        }
+    }
+    if words % 2 == 1 {
+        let tw = words - 1;
+        for row in 0..rows {
+            let a = planes.inactive[row * words + tw];
+            let n = planes.negative[row * words + tw];
+            for b in 0..blocks {
+                let x = source[b * words + tw];
+                out[row * blocks + b] += i64::from(((x & !a) ^ n).count_ones());
+            }
         }
     }
 }
