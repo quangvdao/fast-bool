@@ -248,10 +248,31 @@ mod tests {
     }
 
     #[test]
+    fn projections_handle_word_and_source_block_tails() {
+        use crate::{dispatch, planes::TernaryPlanes, reference};
+        // Exercise all four carry planes, the tail after a 512-word slice,
+        // and the last source block after a full tile of eight.
+        let radix = 513 * 64;
+        let n = 9 * radix;
+        let mut coeffs = vec![1; radix];
+        coeffs.extend(ternary(radix, 37));
+        let planes = TernaryPlanes::from_coeffs(&coeffs, radix);
+        let mut source = words(n, 19);
+        source[..513].fill(u64::MAX);
+        let mut expected = vec![0; 18];
+        reference::first_layer(&source, n, radix, &coeffs, &mut expected);
+        each_backend(|backend| {
+            let mut actual = vec![0; expected.len()];
+            dispatch::first_layer_planes(&planes, &source, &mut actual);
+            assert_eq!(actual, expected, "{}", backend.name());
+        });
+    }
+
+    #[test]
     fn pattern_gather_matches_on_every_backend() {
         use crate::dispatch;
-        // 16 slices of 8 bytes (the scalar fallback) and of 64 bytes.
-        for n in [128usize, 1024] {
+        // Include a half cache line, one full line and a final half line.
+        for n in [128usize, 512, 1024, 1536] {
             let bytes: Vec<u8> = words(n, 21)
                 .iter()
                 .flat_map(|&w| (0..64).map(move |i| (w >> i & 1) as u8))
