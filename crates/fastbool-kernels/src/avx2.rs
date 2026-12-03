@@ -122,3 +122,67 @@ unsafe fn gather_chunk(
     }
     _mm256_testz_si256(seen, _mm256_set1_epi8(-2)) == 0
 }
+
+pub(crate) fn first_layer_planes(
+    planes: &crate::planes::TernaryPlanes,
+    source: &[u64],
+    out: &mut [i64],
+) {
+    crate::planes::first_layer_words(planes, source, out, |x, inactive, negative| {
+        // SAFETY: Dispatch checks AVX2 and POPCNT before calling this backend.
+        unsafe { count_words::<true>(x, negative, inactive) as i64 }
+    });
+}
+
+pub(crate) fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
+    crate::bits::xor_gram_words(blocks, |x, y| {
+        // SAFETY: Dispatch checks AVX2 and POPCNT before calling this backend.
+        unsafe { count_words::<false>(x, y, &[]) }
+    })
+}
+
+/// Count ones in x XOR y, optionally clearing inactive bits of x first.
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn count_words<const MASKED: bool>(x: &[u64], y: &[u64], inactive: &[u64]) -> u64 {
+    assert_eq!(x.len(), y.len());
+    assert!(!MASKED || x.len() == inactive.len());
+    let nibble = _mm256_set1_epi8(15);
+    let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    ));
+    let zero = _mm256_setzero_si256();
+    let mut sums = zero;
+    let words = x.len() / 4 * 4;
+    // Sixteen vectors contribute at most 128 to each byte before widening.
+    for start in (0..words).step_by(64) {
+        let mut bytes = zero;
+        for at in (start..words.min(start + 64)).step_by(4) {
+            // SAFETY: The loop visits complete four-word groups in each input.
+            let bits = unsafe {
+                let mut v = _mm256_loadu_si256(x.as_ptr().add(at).cast());
+                if MASKED {
+                    v = _mm256_andnot_si256(
+                        _mm256_loadu_si256(inactive.as_ptr().add(at).cast()),
+                        v,
+                    );
+                }
+                _mm256_xor_si256(v, _mm256_loadu_si256(y.as_ptr().add(at).cast()))
+            };
+            let lo = _mm256_and_si256(bits, nibble);
+            let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), nibble);
+            bytes = _mm256_add_epi8(
+                bytes,
+                _mm256_add_epi8(_mm256_shuffle_epi8(lut, lo), _mm256_shuffle_epi8(lut, hi)),
+            );
+        }
+        sums = _mm256_add_epi64(sums, _mm256_sad_epu8(bytes, zero));
+    }
+    // SAFETY: Both types consist of exactly 256 initialized bits.
+    let lanes: [u64; 4] = unsafe { std::mem::transmute(sums) };
+    let mut total: u64 = lanes.into_iter().sum();
+    for at in words..x.len() {
+        let v = if MASKED { x[at] & !inactive[at] } else { x[at] };
+        total += u64::from((v ^ y[at]).count_ones());
+    }
+    total
+}

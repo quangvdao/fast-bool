@@ -202,6 +202,10 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
         Backend::Avx512 => first_layer_chunks(planes, source, out, &|s, o| {
             crate::avx512::first_layer_planes(planes, s, o)
         }),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 => first_layer_chunks(planes, source, out, &|s, o| {
+            crate::avx2::first_layer_planes(planes, s, o)
+        }),
         // Backends this target does not build.
         _ => first_layer_chunks(planes, source, out, &|s, o| {
             crate::planes::first_layer_planes(planes, s, o)
@@ -311,6 +315,8 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
         Backend::Neon => &crate::neon::xor_gram,
         #[cfg(target_arch = "x86_64")]
         Backend::Avx512 => &crate::avx512::xor_gram,
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 => &crate::avx2::xor_gram,
         // Backends this target does not build.
         _ => &bits::xor_gram,
     };
