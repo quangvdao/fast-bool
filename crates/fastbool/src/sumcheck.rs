@@ -136,7 +136,7 @@ impl<'a, P: Prime> Prover<'a, P> {
         if lambda.len() != forward.outputs().len() {
             return Err(Error::Input("wrong number of output weights".into()));
         }
-        if startup > above || (startup > 0 && (n >> startup) % 64 != 0) {
+        if startup > above || (startup > 0 && !(n >> startup).is_multiple_of(64)) {
             return Err(Error::Input(
                 "startup must end before the first core, on word blocks".into(),
             ));

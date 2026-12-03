@@ -70,12 +70,12 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
 /// When `radix` is a multiple of 64 the sum is a difference of popcounts:
 /// `popcount(block & positive) - popcount(block & negative)`.
 pub fn first_layer(words: &[u64], n: usize, radix: usize, coeffs: &[i8], out: &mut [i64]) {
-    assert!(radix > 0 && n % radix == 0 && coeffs.len() % radix == 0);
+    assert!(radix > 0 && n.is_multiple_of(radix) && coeffs.len().is_multiple_of(radix));
     let blocks = n / radix;
     assert_eq!(out.len(), coeffs.len() / radix * blocks);
     for_each_chunk(out, blocks, |row, out| {
         let coefficients = &coeffs[row * radix..(row + 1) * radix];
-        if radix % 64 == 0 {
+        if radix.is_multiple_of(64) {
             let (positive, negative) = ternary_masks(coefficients);
             let row_words = radix / 64;
             for (b, value) in out.iter_mut().enumerate() {
@@ -196,7 +196,7 @@ pub fn hamming_tables_with(
         return Vec::new();
     }
     let slices = 1usize << startup;
-    assert!(n % (64 * slices) == 0, "startup blocks must be whole words");
+    assert!(n.is_multiple_of(64 * slices), "startup blocks must be whole words");
     let block_words = n / slices / 64;
     let blocks: Vec<&[u64]> = words[..n / 64].chunks(block_words).collect();
     let mut tables = vec![gram(&blocks)];
@@ -258,7 +258,7 @@ pub fn hamming_round<F: PrimeField, E: ExtensionField<F>>(table: &[u64], weights
 /// `xs[t] = sum_u weights[u] * bit(u * tail + t)` with `tail = n /
 /// weights.len()`.
 pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
-    assert!(!weights.is_empty() && n % weights.len() == 0);
+    assert!(!weights.is_empty() && n.is_multiple_of(weights.len()));
     let tail = n / weights.len();
     let mut xs = vec![E::ZERO; tail];
     const CHUNK: usize = 4096;

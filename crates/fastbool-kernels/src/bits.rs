@@ -19,18 +19,17 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
     let bad = AtomicBool::new(false);
     let words = par::collect(len, par::chunk_len(len, 1 << 12, 1), |range, words| {
         let src = &bytes[range.start * 64..bytes.len().min(range.end * 64)];
-        let mut chunks = src.chunks_exact(64);
+        let (chunks, rest) = src.as_chunks::<64>();
         let mut high = 0u64;
-        for chunk in &mut chunks {
+        for chunk in chunks {
             let mut word = 0u64;
-            for (k, eight) in chunk.chunks_exact(8).enumerate() {
-                let x = u64::from_le_bytes(eight.try_into().expect("eight bytes"));
+            for (k, eight) in chunk.as_chunks::<8>().0.iter().enumerate() {
+                let x = u64::from_le_bytes(*eight);
                 high |= x & HIGH;
                 word |= (x.wrapping_mul(MAGIC) >> 56) << (8 * k);
             }
             words.push(word);
         }
-        let rest = chunks.remainder();
         if !rest.is_empty() {
             let mut word = 0u64;
             for (i, &b) in rest.iter().enumerate() {
@@ -68,8 +67,8 @@ pub fn transpose8(mut x: u64) -> u64 {
 pub fn bit_planes64(bytes: &[u8]) -> [u64; 8] {
     assert_eq!(bytes.len(), 64);
     let mut planes = [0u64; 8];
-    for (m, eight) in bytes.chunks_exact(8).enumerate() {
-        let t = transpose8(u64::from_le_bytes(eight.try_into().expect("eight bytes")));
+    for (m, eight) in bytes.as_chunks::<8>().0.iter().enumerate() {
+        let t = transpose8(u64::from_le_bytes(*eight));
         for (k, plane) in planes.iter_mut().enumerate() {
             *plane |= ((t >> (8 * k)) & 0xFF) << (8 * m);
         }
@@ -233,7 +232,7 @@ pub fn gather_patterns(bytes: &[u8]) -> Option<Vec<u8>> {
         let at = slice * tail + t;
         u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
     };
-    for (t, chunk) in out.chunks_exact_mut(8).enumerate() {
+    for (t, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let t = 8 * t;
         let mut acc = 0u64;
         for u in 0..8 {
@@ -273,7 +272,7 @@ fn gather16_range(bytes: &[u8], tail: usize, start: usize, out: &mut [u16]) -> u
         u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
     };
     let mut bad = 0u64;
-    for (t, chunk) in out.chunks_exact_mut(8).enumerate() {
+    for (t, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let t = start + 8 * t;
         let (mut lo, mut hi) = (0u64, 0u64);
         for u in 0..8 {
@@ -298,7 +297,7 @@ pub fn gather_patterns16_packed(words: &[u64], n: usize) -> Vec<u16> {
         par::chunk_len(n / 16, 1 << 14, 64),
         || (),
         |start, out| {
-            for (j, out) in out.chunks_exact_mut(64).enumerate() {
+            for (j, out) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
                 let wi = start / 64 + j;
                 let low: [u64; 8] = std::array::from_fn(|u| words[u * tail_words + wi]);
                 let high: [u64; 8] = std::array::from_fn(|u| words[(u + 8) * tail_words + wi]);

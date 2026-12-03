@@ -78,7 +78,7 @@ pub fn forward<F: PrimeField>(
         Witness::Bits(bits) => {
             let first = &projection.cores[0];
             let mut layer = vec![0i64; first.groups * first.c_out * (n / first.radix)];
-            if first.radix % 64 == 0 {
+            if first.radix.is_multiple_of(64) {
                 let planes =
                     TernaryPlanes::from_selectors(&first.bytes, first.groups, first.c_out, first.radix);
                 dispatch::first_layer_planes(&planes, bits.words(), &mut layer);

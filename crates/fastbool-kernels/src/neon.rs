@@ -174,7 +174,7 @@ fn tile<const R: usize, const S: usize>(
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     planes.check();
     let words = planes.words;
-    assert!(words > 0 && source.len() % words == 0);
+    assert!(words > 0 && source.len().is_multiple_of(words));
     let blocks = source.len() / words;
     assert_eq!(out.len(), planes.rows * blocks);
     let sha3 = sha3_available();
@@ -392,9 +392,9 @@ pub fn byte_columns(rows: &[u64; 8]) -> [u8; 64] {
 pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     const TILE_WORDS: usize = 64;
     let count = weights.len();
-    assert!(count > 0 && n % count == 0);
+    assert!(count > 0 && n.is_multiple_of(count));
     let tail = n / count;
-    assert!(tail % 64 == 0, "materialize needs whole-word blocks");
+    assert!(tail.is_multiple_of(64), "materialize needs whole-word blocks");
     assert!(words.len() * 64 >= n);
     let tail_words = tail / 64;
     let groups = count.div_ceil(8);
@@ -515,7 +515,7 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
 /// from each of the 16 slices and writes 16 patterns.
 pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
     let tail = bytes.len() / 16;
-    if tail % 16 != 0 {
+    if !tail.is_multiple_of(16) {
         return crate::bits::gather_patterns16(bytes);
     }
     let mut out = vec![0u16; tail];
@@ -655,7 +655,7 @@ pub fn dense_layer_i64(
     assert_eq!(coeffs.len(), groups * c_out * k);
     let remaining = input.len() / (groups * c_in);
     assert_eq!(input.len(), groups * c_in * remaining);
-    assert!(remaining % radix == 0, "partial input block");
+    assert!(remaining.is_multiple_of(radix), "partial input block");
     let next = remaining / radix;
     assert_eq!(out.len(), groups * c_out * next);
     let k_pad = k.next_multiple_of(8);

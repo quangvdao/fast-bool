@@ -202,7 +202,7 @@ fn first_layer_chunks(
     kernel: &(dyn Fn(&[u64], &mut [i64]) + Sync),
 ) {
     let words = planes.words;
-    assert!(words > 0 && source.len() % words == 0);
+    assert!(words > 0 && source.len().is_multiple_of(words));
     let blocks = source.len() / words;
     let chunk = par::chunk_len(blocks, 32, 32);
     if chunk >= blocks {
@@ -222,7 +222,7 @@ fn first_layer_chunks(
 pub fn first_layer(words: &[u64], n: usize, radix: usize, coeffs: &[i8], out: &mut [i64]) {
     match backend() {
         Backend::Reference => reference::first_layer(words, n, radix, coeffs, out),
-        _ if radix % 64 == 0 && n % radix == 0 => {
+        _ if radix.is_multiple_of(64) && n.is_multiple_of(radix) => {
             let planes = TernaryPlanes::from_coeffs(coeffs, radix);
             first_layer_planes(&planes, &words[..n / 64], out)
         }
@@ -343,20 +343,91 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
         Backend::Reference => reference::materialize(words, n, weights),
         #[cfg(target_arch = "aarch64")]
         Backend::Sme2
-            if (n / weights.len()) % 64 == 0
+            if (n / weights.len()).is_multiple_of(64)
                 && crate::sme::supports_materialize::<E>(weights.len()) =>
         {
             crate::sme::materialize(words, n, weights)
         }
         #[cfg(target_arch = "aarch64")]
-        Backend::Neon | Backend::Sme2 if (n / weights.len()) % 64 == 0 => {
+        Backend::Neon | Backend::Sme2 if (n / weights.len()).is_multiple_of(64) => {
             crate::neon::materialize(words, n, weights)
         }
         #[cfg(target_arch = "x86_64")]
-        Backend::Avx512 if (n / weights.len()) % 64 == 0 => {
+        Backend::Avx512 if (n / weights.len()).is_multiple_of(64) => {
             crate::avx512::materialize(words, n, weights)
         }
-        _ if (n / weights.len()) % 64 == 0 => field::materialize(words, n, weights),
+        _ if (n / weights.len()).is_multiple_of(64) => field::materialize(words, n, weights),
         _ => reference::materialize(words, n, weights),
     }
+}
+
+/// Accumulate `weights[i]` into `bins[min(p, !p)]` for 16-bit baseline patterns.
+pub fn histogram_add_u16<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [E::Wide]) {
+    #[cfg(target_arch = "x86_64")]
+    if backend() == Backend::Avx512 {
+        return crate::avx512::histogram_add_u16(patterns, weights, bins);
+    }
+    assert_eq!(patterns.len(), weights.len());
+    assert!(bins.len() >= 32768);
+    for (&p, &w) in patterns.iter().zip(weights) {
+        E::wide_add(&mut bins[usize::from(p.min(!p))], w);
+    }
+}
+
+/// Baseline Round 4 `s_blocks` inner block using L1D-resident 8+8 split tables
+/// `t_lo[256]`, `t_hi[256]` for 16-bit patterns.
+pub fn pair_q2_split16_block<E: Field>(
+    ls: &[u16],
+    hs: &[u16],
+    low: &[E],
+    t_lo: &[E; 256],
+    t_hi: &[E; 256],
+) -> E {
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx512_ifma::enabled_for::<E>() {
+        return crate::avx512_ifma::pair_q2_split16_block(ls, hs, low, t_lo, t_hi);
+    }
+    let mut a2 = E::Acc::default();
+    for ((&l, &h), &w) in ls.iter().zip(hs).zip(low) {
+        let (lu, hu) = (usize::from(l), usize::from(h));
+        let d = (t_lo[hu & 0xFF] - t_lo[lu & 0xFF]) + (t_hi[hu >> 8] - t_hi[lu >> 8]);
+        E::acc_product(&mut a2, w, d.square());
+    }
+    E::acc_value(a2)
+}
+
+/// Fused Baseline Round 4->5 `xs` materialization + Round 5 `eq_q2` inner
+/// block using L1D-resident 8+8 split tables for 16-bit patterns.
+#[allow(clippy::too_many_arguments)]
+pub fn pair_fold_q2_split16_block<E: Field>(
+    l0s: &[u16],
+    h0s: &[u16],
+    l1s: &[u16],
+    h1s: &[u16],
+    low: &[E],
+    l_lo: &[E; 256],
+    l_hi: &[E; 256],
+    r_lo: &[E; 256],
+    r_hi: &[E; 256],
+    xlo: &mut crate::par::Sink<'_, E>,
+    xhi: &mut crate::par::Sink<'_, E>,
+) -> E {
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx512_ifma::enabled_for::<E>() {
+        return crate::avx512_ifma::pair_fold_q2_split16_block(
+            l0s, h0s, l1s, h1s, low, l_lo, l_hi, r_lo, r_hi, xlo, xhi,
+        );
+    }
+    let mut a2 = E::Acc::default();
+    for i in 0..low.len() {
+        let (l0, h0) = (usize::from(l0s[i]), usize::from(h0s[i]));
+        let (l1, h1) = (usize::from(l1s[i]), usize::from(h1s[i]));
+        let v0 = (l_lo[l0 & 0xFF] + l_hi[l0 >> 8]) + (r_lo[h0 & 0xFF] + r_hi[h0 >> 8]);
+        let v1 = (l_lo[l1 & 0xFF] + l_hi[l1 >> 8]) + (r_lo[h1 & 0xFF] + r_hi[h1 >> 8]);
+        xlo.push(v0);
+        xhi.push(v1);
+        let diff = v1 - v0;
+        E::acc_product(&mut a2, low[i], diff.square());
+    }
+    E::acc_value(a2)
 }

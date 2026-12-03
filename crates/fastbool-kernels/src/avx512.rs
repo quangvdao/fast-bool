@@ -1,4 +1,3 @@
-#![allow(clippy::incompatible_msrv)]
 //! x86-64 AVX-512 kernels for the integer, bit, and materialize hot loops.
 //!
 //! Runtime feature detection gates every entry point; the required baseline
@@ -7,7 +6,8 @@
 //! `avx512vbmi` (present on AMD Zen 4+ and Intel Ice Lake+).
 use crate::par;
 use crate::planes::TernaryPlanes;
-use fastbool_field::Field;
+use fastbool_field::{Ext2, Field, Fp128};
+use std::any::TypeId;
 use std::arch::x86_64::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -51,35 +51,54 @@ unsafe fn pack_bytes_chunk(src: &[u8], out: &mut par::Sink<'_, u64>) -> bool {
     let mut bad1 = _mm512_setzero_si512();
     let mut ptr = src.as_ptr();
     let mut rem = src.len();
-    while rem >= 256 {
-        // SAFETY: `rem >= 256` guarantees 256 readable bytes at `ptr`.
-        let (v0, v1, v2, v3) = unsafe {
-            (
-                _mm512_loadu_si512(ptr.cast()),
-                _mm512_loadu_si512(ptr.add(64).cast()),
-                _mm512_loadu_si512(ptr.add(128).cast()),
-                _mm512_loadu_si512(ptr.add(192).cast()),
-            )
-        };
-        bad0 = _mm512_or_si512(bad0, _mm512_or_si512(v0, v1));
-        bad1 = _mm512_or_si512(bad1, _mm512_or_si512(v2, v3));
-        out.push(_mm512_test_epi8_mask(v0, ones));
-        out.push(_mm512_test_epi8_mask(v1, ones));
-        out.push(_mm512_test_epi8_mask(v2, ones));
-        out.push(_mm512_test_epi8_mask(v3, ones));
-        // SAFETY: advancing by 256 stays within `src`.
-        ptr = unsafe { ptr.add(256) };
-        rem -= 256;
+    let full_words = rem / 64;
+    let dst = out.spare_ptr_mut(full_words);
+    let mut wi = 0usize;
+    while rem >= 512 {
+        // SAFETY: `rem >= 512` guarantees 512 readable bytes at `ptr` and 8 writable `u64`s at `dst + wi`.
+        unsafe {
+            let v0 = _mm512_loadu_si512(ptr.cast());
+            let v1 = _mm512_loadu_si512(ptr.add(64).cast());
+            let v2 = _mm512_loadu_si512(ptr.add(128).cast());
+            let v3 = _mm512_loadu_si512(ptr.add(192).cast());
+            let v4 = _mm512_loadu_si512(ptr.add(256).cast());
+            let v5 = _mm512_loadu_si512(ptr.add(320).cast());
+            let v6 = _mm512_loadu_si512(ptr.add(384).cast());
+            let v7 = _mm512_loadu_si512(ptr.add(448).cast());
+            bad0 = _mm512_or_si512(
+                bad0,
+                _mm512_or_si512(_mm512_or_si512(v0, v1), _mm512_or_si512(v2, v3)),
+            );
+            bad1 = _mm512_or_si512(
+                bad1,
+                _mm512_or_si512(_mm512_or_si512(v4, v5), _mm512_or_si512(v6, v7)),
+            );
+            *dst.add(wi) = _mm512_test_epi8_mask(v0, ones);
+            *dst.add(wi + 1) = _mm512_test_epi8_mask(v1, ones);
+            *dst.add(wi + 2) = _mm512_test_epi8_mask(v2, ones);
+            *dst.add(wi + 3) = _mm512_test_epi8_mask(v3, ones);
+            *dst.add(wi + 4) = _mm512_test_epi8_mask(v4, ones);
+            *dst.add(wi + 5) = _mm512_test_epi8_mask(v5, ones);
+            *dst.add(wi + 6) = _mm512_test_epi8_mask(v6, ones);
+            *dst.add(wi + 7) = _mm512_test_epi8_mask(v7, ones);
+            ptr = ptr.add(512);
+        }
+        wi += 8;
+        rem -= 512;
     }
     while rem >= 64 {
-        // SAFETY: `rem >= 64` guarantees 64 readable bytes at `ptr`.
-        let v = unsafe { _mm512_loadu_si512(ptr.cast()) };
-        bad0 = _mm512_or_si512(bad0, v);
-        out.push(_mm512_test_epi8_mask(v, ones));
-        // SAFETY: advancing by 64 stays within `src`.
-        ptr = unsafe { ptr.add(64) };
+        // SAFETY: `rem >= 64` guarantees 64 readable bytes at `ptr` and 1 writable `u64` at `dst + wi`.
+        unsafe {
+            let v = _mm512_loadu_si512(ptr.cast());
+            bad0 = _mm512_or_si512(bad0, v);
+            *dst.add(wi) = _mm512_test_epi8_mask(v, ones);
+            ptr = ptr.add(64);
+        }
+        wi += 1;
         rem -= 64;
     }
+    // SAFETY: initialized all `full_words` slots starting at `dst`.
+    unsafe { out.advance(full_words) };
     let mut invalid = _mm512_test_epi8_mask(_mm512_or_si512(bad0, bad1), high_mask) != 0;
     if rem > 0 {
         // SAFETY: `ptr` points to the final `rem` bytes of `src`.
@@ -102,7 +121,7 @@ unsafe fn pack_bytes_chunk(src: &[u8], out: &mut par::Sink<'_, u64>) -> bool {
 /// power-of-two slice strides do not thrash an 8-way L1D cache.
 pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
     let tail = bytes.len() / 16;
-    if tail % 64 != 0 {
+    if !tail.is_multiple_of(64) {
         return crate::bits::gather_patterns16(bytes);
     }
     let bad = AtomicBool::new(false);
@@ -125,7 +144,7 @@ unsafe fn gather16_chunk(
     len: usize,
     sink: &mut par::Sink<'_, u16>,
 ) -> bool {
-    const TILE_VECS: usize = 32; // 32 * 64 = 2048 positions (2 KiB per byte plane)
+    const TILE_VECS: usize = 16; // 16 * 64 = 1024 positions (1 KiB per byte plane)
     const TILE_ELEMS: usize = TILE_VECS * 64;
     let src = bytes.as_ptr();
     let high_mask = _mm512_set1_epi8(0xFEu8 as i8);
@@ -150,7 +169,7 @@ unsafe fn gather16_chunk(
     let mut bad = _mm512_setzero_si512();
     let mut lo_buf = [_mm512_setzero_si512(); TILE_VECS];
     let mut hi_buf = [_mm512_setzero_si512(); TILE_VECS];
-    let mut out_tile = [0u16; TILE_ELEMS];
+    let dst_base = sink.spare_ptr_mut(len).cast::<u8>();
 
     let mut off = 0;
     while off < len {
@@ -158,7 +177,6 @@ unsafe fn gather16_chunk(
         let vecs = count / 64;
         let base = start + off;
 
-        // Pass 1: slices 0..4 -> low nibble of lo_buf
         for j in 0..vecs {
             let t = base + 64 * j;
             // SAFETY: `u < 16` and `t + 64 <= tail`, so `u * tail + t + 64 <= bytes.len()`.
@@ -169,17 +187,13 @@ unsafe fn gather16_chunk(
                 let v3 = _mm512_loadu_si512(src.add(3 * tail + t).cast());
                 bad = _mm512_or_si512(
                     bad,
-                    _mm512_or_si512(_mm512_or_si512(v0, v1), _mm512_or_si512(v2, v3)),
+                    _mm512_ternarylogic_epi32(v0, v1, _mm512_or_si512(v2, v3), 0xFE),
                 );
-                let mut acc = _mm512_add_epi8(v3, v3);
-                acc = _mm512_add_epi8(acc, v2);
-                acc = _mm512_add_epi8(acc, acc);
-                acc = _mm512_add_epi8(acc, v1);
-                acc = _mm512_add_epi8(acc, acc);
-                lo_buf[j] = _mm512_add_epi8(acc, v0);
+                let t01 = _mm512_or_si512(v0, _mm512_slli_epi16(v1, 1));
+                let t23 = _mm512_or_si512(_mm512_slli_epi16(v2, 2), _mm512_slli_epi16(v3, 3));
+                lo_buf[j] = _mm512_or_si512(t01, t23);
             }
         }
-        // Pass 2: slices 4..8 -> high nibble of lo_buf
         for j in 0..vecs {
             let t = base + 64 * j;
             // SAFETY: same bounds as pass 1.
@@ -190,19 +204,13 @@ unsafe fn gather16_chunk(
                 let v7 = _mm512_loadu_si512(src.add(7 * tail + t).cast());
                 bad = _mm512_or_si512(
                     bad,
-                    _mm512_or_si512(_mm512_or_si512(v4, v5), _mm512_or_si512(v6, v7)),
+                    _mm512_ternarylogic_epi32(v4, v5, _mm512_or_si512(v6, v7), 0xFE),
                 );
-                let mut acc = _mm512_add_epi8(v7, v7);
-                acc = _mm512_add_epi8(acc, v6);
-                acc = _mm512_add_epi8(acc, acc);
-                acc = _mm512_add_epi8(acc, v5);
-                acc = _mm512_add_epi8(acc, acc);
-                acc = _mm512_add_epi8(acc, v4);
-                // Each byte of `acc` is in 0..16, so shifting u16 lanes by 4 has no cross-byte carry.
-                lo_buf[j] = _mm512_or_si512(lo_buf[j], _mm512_slli_epi16(acc, 4));
+                let t45 = _mm512_or_si512(_mm512_slli_epi16(v4, 4), _mm512_slli_epi16(v5, 5));
+                let t67 = _mm512_or_si512(_mm512_slli_epi16(v6, 6), _mm512_slli_epi16(v7, 7));
+                lo_buf[j] = _mm512_ternarylogic_epi32(lo_buf[j], t45, t67, 0xFE);
             }
         }
-        // Pass 3: slices 8..12 -> low nibble of hi_buf
         for j in 0..vecs {
             let t = base + 64 * j;
             // SAFETY: same bounds as pass 1.
@@ -213,21 +221,18 @@ unsafe fn gather16_chunk(
                 let v11 = _mm512_loadu_si512(src.add(11 * tail + t).cast());
                 bad = _mm512_or_si512(
                     bad,
-                    _mm512_or_si512(_mm512_or_si512(v8, v9), _mm512_or_si512(v10, v11)),
+                    _mm512_ternarylogic_epi32(v8, v9, _mm512_or_si512(v10, v11), 0xFE),
                 );
-                let mut acc = _mm512_add_epi8(v11, v11);
-                acc = _mm512_add_epi8(acc, v10);
-                acc = _mm512_add_epi8(acc, acc);
-                acc = _mm512_add_epi8(acc, v9);
-                acc = _mm512_add_epi8(acc, acc);
-                hi_buf[j] = _mm512_add_epi8(acc, v8);
+                let t89 = _mm512_or_si512(v8, _mm512_slli_epi16(v9, 1));
+                let tab = _mm512_or_si512(_mm512_slli_epi16(v10, 2), _mm512_slli_epi16(v11, 3));
+                hi_buf[j] = _mm512_or_si512(t89, tab);
             }
         }
-        // Pass 4: slices 12..16 -> high nibble of hi_buf, interleave lo+hi, store.
-        let out_ptr = out_tile.as_mut_ptr().cast::<u8>();
+        // SAFETY: `2 * off + 128 * vecs <= 2 * len`.
+        let out_ptr = unsafe { dst_base.add(2 * off) };
         for j in 0..vecs {
             let t = base + 64 * j;
-            // SAFETY: same bounds as pass 1, and `128 * (j + 1) <= 2 * TILE_ELEMS`.
+            // SAFETY: same bounds as pass 1 and `out_ptr + 128 * (j + 1) <= dst_base + 2 * len`.
             unsafe {
                 let v12 = _mm512_loadu_si512(src.add(12 * tail + t).cast());
                 let v13 = _mm512_loadu_si512(src.add(13 * tail + t).cast());
@@ -235,15 +240,11 @@ unsafe fn gather16_chunk(
                 let v15 = _mm512_loadu_si512(src.add(15 * tail + t).cast());
                 bad = _mm512_or_si512(
                     bad,
-                    _mm512_or_si512(_mm512_or_si512(v12, v13), _mm512_or_si512(v14, v15)),
+                    _mm512_ternarylogic_epi32(v12, v13, _mm512_or_si512(v14, v15), 0xFE),
                 );
-                let mut acc = _mm512_add_epi8(v15, v15);
-                acc = _mm512_add_epi8(acc, v14);
-                acc = _mm512_add_epi8(acc, acc);
-                acc = _mm512_add_epi8(acc, v13);
-                acc = _mm512_add_epi8(acc, acc);
-                acc = _mm512_add_epi8(acc, v12);
-                let hi = _mm512_or_si512(hi_buf[j], _mm512_slli_epi16(acc, 4));
+                let tcd = _mm512_or_si512(_mm512_slli_epi16(v12, 4), _mm512_slli_epi16(v13, 5));
+                let tef = _mm512_or_si512(_mm512_slli_epi16(v14, 6), _mm512_slli_epi16(v15, 7));
+                let hi = _mm512_ternarylogic_epi32(hi_buf[j], tcd, tef, 0xFE);
                 let lo = lo_buf[j];
                 let o0 = _mm512_permutex2var_epi8(lo, idx_lo, hi);
                 let o1 = _mm512_permutex2var_epi8(lo, idx_hi, hi);
@@ -251,14 +252,15 @@ unsafe fn gather16_chunk(
                 _mm512_storeu_si512(out_ptr.add(128 * j + 64).cast(), o1);
             }
         }
-        sink.extend(out_tile[..count].iter().copied());
         off += count;
     }
+    // SAFETY: initialized all `len` u16 slots in `dst_base`.
+    unsafe { sink.advance(len) };
     _mm512_test_epi8_mask(bad, high_mask) != 0
 }
 
 /// Horizontal sum of the eight 64-bit lanes of a ZMM register.
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx512vl")]
 #[inline]
 unsafe fn reduce_add_u64(v: __m512i) -> u64 {
     let lo256 = _mm512_castsi512_si256(v);
@@ -274,10 +276,9 @@ unsafe fn reduce_add_u64(v: __m512i) -> u64 {
 /// `R x S` grid of `popcount((x & !inactive) ^ negative)` over `len` words
 /// using AVX-512 `vpternlogq` (0x9A) + `vpopcntq` + `vpaddq`.
 ///
-/// # Safety
-/// The CPU must support `avx512f` and `avx512vpopcntdq`, and every pointer
-/// must address at least `len` readable `u64` words.
-#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+/// Enabling `avx512vl` allows all 32 ZMM registers to hold accumulators
+/// without spilling through `xmm0..15` during initialization or reduction.
+#[target_feature(enable = "avx512f,avx512vl,avx512vpopcntdq")]
 unsafe fn first_layer_grid<const R: usize, const S: usize>(
     sources: [*const u64; S],
     inactive: [*const u64; R],
@@ -327,19 +328,18 @@ unsafe fn first_layer_grid<const R: usize, const S: usize>(
     counts
 }
 
-/// See [`crate::planes::first_layer_planes`], accelerated with AVX-512
-/// `vpternlogq` + `vpopcntq`.
+/// See [`crate::planes::first_layer_planes`], accelerated with zero-spill 2x8
+/// AVX-512 `vpternlogq` + `vpopcntq` tiles over L2-sized word chunks.
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     planes.check();
     let words = planes.words;
-    assert!(words > 0 && source.len() % words == 0);
+    assert!(words > 0 && source.len().is_multiple_of(words));
     let blocks = source.len() / words;
     let rows = planes.rows;
     assert_eq!(out.len(), rows * blocks);
     for (row, dst) in out.chunks_mut(blocks.max(1)).enumerate() {
         dst.fill(-(planes.negative_counts[row] as i64));
     }
-    // Keep both planes of all rows for one word chunk inside Zen 4 L2 (1 MiB).
     const L2_PLANE_BYTES: usize = 700 << 10;
     let word_chunk = (L2_PLANE_BYTES / (2 * 8 * rows.max(1)) / 8 * 8)
         .max(8)
@@ -352,20 +352,20 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
             let sources: [*const u64; 8] =
                 std::array::from_fn(|s| source[(b + s) * words + w0..].as_ptr());
             let mut row = 0;
-            while row + 3 <= rows {
-                let inactive: [*const u64; 3] =
+            while row + 2 <= rows {
+                let inactive: [*const u64; 2] =
                     std::array::from_fn(|r| planes.inactive[(row + r) * words + w0..].as_ptr());
-                let negative: [*const u64; 3] =
+                let negative: [*const u64; 2] =
                     std::array::from_fn(|r| planes.negative[(row + r) * words + w0..].as_ptr());
-                // SAFETY: `available()` verified AVX-512F + VPOPCNTDQ, and slices cover `len`.
-                let c = unsafe { first_layer_grid::<3, 8>(sources, inactive, negative, len) };
-                for r in 0..3 {
+                // SAFETY: `available()` verified AVX-512F + VL + VPOPCNTDQ, and slices cover `len`.
+                let c = unsafe { first_layer_grid::<2, 8>(sources, inactive, negative, len) };
+                for r in 0..2 {
                     let dst = &mut out[(row + r) * blocks + b..][..8];
                     for s in 0..8 {
                         dst[s] += c[r][s] as i64;
                     }
                 }
-                row += 3;
+                row += 2;
             }
             while row < rows {
                 let inactive = [planes.inactive[row * words + w0..].as_ptr()];
@@ -410,7 +410,7 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
 
 /// `R x C` tile of Hamming distances over `len` words using AVX-512 `vpxorq` +
 /// `vpopcntq` + `vpaddq`.
-#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+#[target_feature(enable = "avx512f,avx512vl,avx512vpopcntdq")]
 unsafe fn xor_gram_tile<const R: usize, const C: usize>(
     a: [*const u64; R],
     b: [*const u64; C],
@@ -454,7 +454,7 @@ unsafe fn xor_gram_tile<const R: usize, const C: usize>(
     out
 }
 
-/// See [`crate::reference::xor_gram`], accelerated with 4x6 AVX-512
+/// See [`crate::reference::xor_gram`], accelerated with zero-spill 4x5 AVX-512
 /// `vpxorq` + `vpopcntq` tiles over L2-sized word chunks.
 pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
     const CHUNK_BYTES: usize = 768 << 10;
@@ -473,19 +473,19 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
                 std::array::from_fn(|r| blocks[(u0 + r).min(k - 1)][start..].as_ptr());
             let mut v0 = u0;
             while v0 < k {
-                let b: [*const u64; 6] =
+                let b: [*const u64; 5] =
                     std::array::from_fn(|c| blocks[(v0 + c).min(k - 1)][start..].as_ptr());
-                // SAFETY: `available()` verified AVX-512F + VPOPCNTDQ, and slices cover `len`.
-                let d = unsafe { xor_gram_tile::<4, 6>(a, b, len) };
+                // SAFETY: `available()` verified AVX-512F + VL + VPOPCNTDQ, and slices cover `len`.
+                let d = unsafe { xor_gram_tile::<4, 5>(a, b, len) };
                 for r in 0..4 {
-                    for c in 0..6 {
+                    for c in 0..5 {
                         let (u, v) = (u0 + r, v0 + c);
                         if u < v && v < k {
                             gram[u * k + v] += d[r][c];
                         }
                     }
                 }
-                v0 += 6;
+                v0 += 5;
             }
         }
     }
@@ -528,7 +528,7 @@ pub fn dense_layer_i64(
     assert_eq!(coeffs.len(), groups * c_out * k);
     let remaining = input.len() / (groups * c_in);
     assert_eq!(input.len(), groups * c_in * remaining);
-    assert!(remaining % radix == 0, "partial input block");
+    assert!(remaining.is_multiple_of(radix), "partial input block");
     let next = remaining / radix;
     assert_eq!(out.len(), groups * c_out * next);
     let k_pad = k.next_multiple_of(32);
@@ -548,7 +548,7 @@ pub fn dense_layer_i64(
         next,
         par::chunk_len(next, 16, 4),
         |range, columns| {
-            // SAFETY: `available()` verified AVX-512F, BW, and VNNI.
+            // SAFETY: `available()` verified AVX-512F, BW, VL, and VNNI.
             unsafe {
                 dense_layer_i16_chunk(
                     groups, c_in, c_out, radix, remaining, k, k_pad, &c_mat, input, range, columns,
@@ -558,7 +558,7 @@ pub fn dense_layer_i64(
     );
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn dense_layer_i16_chunk(
     groups: usize,
@@ -705,7 +705,6 @@ unsafe fn byte_columns_inner(rows: &[u64; 8]) -> [u8; 64] {
     unsafe {
         let raw = _mm512_loadu_si512(rows.as_ptr().cast());
         let tr = _mm512_loadu_si512(byte_transpose_idx.as_ptr().cast());
-        // Qword q of `grouped` holds [byte_q(rows[0]), ..., byte_q(rows[7])].
         let grouped = _mm512_permutexvar_epi8(tr, raw);
         let ones = _mm512_set1_epi8(1);
         let mut idx = _mm512_loadu_si512(bit_idx0.as_ptr().cast());
@@ -724,22 +723,691 @@ unsafe fn byte_columns_inner(rows: &[u64; 8]) -> [u8; 64] {
 
 /// [`crate::bits::byte_columns`] with AVX-512 VBMI + BITALG.
 #[cfg(test)]
+#[inline]
 pub fn byte_columns(rows: &[u64; 8]) -> [u8; 64] {
     assert!(available(), "AVX-512 backend is not available");
     // SAFETY: `available()` verified AVX-512F, BW, VBMI, and BITALG.
     unsafe { byte_columns_inner(rows) }
 }
 
-/// See [`crate::reference::materialize`], accelerated with AVX-512 BITALG
-/// bit-matrix transpose and AVX-512VL widening `u32 -> u64` table accumulation.
+/// Pack `weights` into `[groups4][16]` `i32` words for AVX-512 VNNI `vpdpbusd`.
+fn pack_weights_vnni<E: Field>(weights: &[E]) -> Vec<i32> {
+    let g4 = weights.len().div_ceil(4);
+    let mut out = vec![0i32; g4 * 16];
+    for g in 0..g4 {
+        let mut bs = [[0u8; 16]; 4];
+        for r in 0..4 {
+            if 4 * g + r < weights.len() {
+                let limbs = weights[4 * g + r].to_limbs();
+                for k in 0..4 {
+                    bs[r][4 * k..4 * k + 4].copy_from_slice(&limbs[k].to_le_bytes());
+                }
+            }
+        }
+        for b in 0..16 {
+            out[g * 16 + b] = i32::from_le_bytes([bs[0][b], bs[1][b], bs[2][b], bs[3][b]]);
+        }
+    }
+    out
+}
+
+/// Reduce 16 negated byte-plane `i32` accumulators into 16 canonical [`Ext2`] values.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn reduce16_ext2(acc: &[__m512i; 16], dst: *mut Ext2) {
+    let zero = _mm512_setzero_si512();
+    // Negate and pair adjacent byte planes in 32-bit lanes:
+    // for `count <= 65536`, `pos[b] <= 65536 * 255 < 2^24`, so
+    // `pos[2k] + (pos[2k+1] << 8) < 2^32` fits in `u32` without overflow.
+    let mut pair = [zero; 8];
+    for k in 0..8 {
+        let lo = _mm512_sub_epi32(zero, acc[2 * k]);
+        let hi = _mm512_sub_epi32(zero, acc[2 * k + 1]);
+        pair[k] = _mm512_add_epi32(lo, _mm512_slli_epi32(hi, 8));
+    }
+    let mask32 = _mm512_set1_epi64(0xFFFF_FFFF);
+    let c59 = _mm512_set1_epi64(59);
+    let p64 = _mm512_set1_epi64(0u64.wrapping_sub(59) as i64);
+    let out_lo_idx = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+    let out_hi_idx = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+
+    for half in 0..2 {
+        let mut p = [zero; 8];
+        for k in 0..8 {
+            let v256 = if half == 0 {
+                _mm512_castsi512_si256(pair[k])
+            } else {
+                _mm512_extracti64x4_epi64(pair[k], 1)
+            };
+            p[k] = _mm512_cvtepu32_epi64(v256);
+        }
+        let mut coords = [zero; 2];
+        for coord in 0..2 {
+            let b = coord * 4;
+            let lo = _mm512_add_epi64(p[b], _mm512_slli_epi64(p[b + 1], 16));
+            let hi = _mm512_add_epi64(p[b + 2], _mm512_slli_epi64(p[b + 3], 16));
+            let mid = _mm512_add_epi64(_mm512_srli_epi64(lo, 32), hi);
+            let lo64 = _mm512_or_si512(_mm512_and_si512(lo, mask32), _mm512_slli_epi64(mid, 32));
+            let hi64 = _mm512_srli_epi64(mid, 32);
+            let fold = _mm512_mul_epu32(hi64, c59);
+            let sum = _mm512_add_epi64(lo64, fold);
+            let carry = _mm512_cmplt_epu64_mask(sum, lo64);
+            let ge_p = _mm512_cmpge_epu64_mask(sum, p64);
+            coords[coord] = _mm512_mask_add_epi64(sum, carry | ge_p, sum, c59);
+        }
+        let o0 = _mm512_permutex2var_epi64(coords[0], out_lo_idx, coords[1]);
+        let o1 = _mm512_permutex2var_epi64(coords[0], out_hi_idx, coords[1]);
+        // SAFETY: `dst` addresses 16 writable `Ext2` values.
+        unsafe {
+            _mm512_storeu_si512(dst.add(half * 8).cast(), o0);
+            _mm512_storeu_si512(dst.add(half * 8 + 4).cast(), o1);
+        }
+    }
+}
+
+/// Reduce 16 negated byte-plane `i32` accumulators into 16 canonical [`Fp128`] values.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn reduce16_fp128(acc: &[__m512i; 16], dst: *mut Fp128) {
+    let zero = _mm512_setzero_si512();
+    let mut pair = [zero; 8];
+    for k in 0..8 {
+        let lo = _mm512_sub_epi32(zero, acc[2 * k]);
+        let hi = _mm512_sub_epi32(zero, acc[2 * k + 1]);
+        pair[k] = _mm512_add_epi32(lo, _mm512_slli_epi32(hi, 8));
+    }
+    let mask32 = _mm512_set1_epi64(0xFFFF_FFFF);
+    let c128 = _mm512_set1_epi64(0x6A23_801Fi64);
+    let p_lo = _mm512_set1_epi64(0u64.wrapping_sub(0x6A23_801F) as i64);
+    let ones_all = _mm512_set1_epi64(-1);
+    let one = _mm512_set1_epi64(1);
+    let out_lo_idx = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+    let out_hi_idx = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+
+    for half in 0..2 {
+        let mut p = [zero; 8];
+        for k in 0..8 {
+            let v256 = if half == 0 {
+                _mm512_castsi512_si256(pair[k])
+            } else {
+                _mm512_extracti64x4_epi64(pair[k], 1)
+            };
+            p[k] = _mm512_cvtepu32_epi64(v256);
+        }
+        let l0 = _mm512_add_epi64(p[0], _mm512_slli_epi64(p[1], 16));
+        let l1 = _mm512_add_epi64(p[2], _mm512_slli_epi64(p[3], 16));
+        let l2 = _mm512_add_epi64(p[4], _mm512_slli_epi64(p[5], 16));
+        let l3 = _mm512_add_epi64(p[6], _mm512_slli_epi64(p[7], 16));
+
+        let mid0 = _mm512_add_epi64(_mm512_srli_epi64(l0, 32), l1);
+        let lo0 = _mm512_or_si512(_mm512_and_si512(l0, mask32), _mm512_slli_epi64(mid0, 32));
+        let mid1 = _mm512_add_epi64(_mm512_srli_epi64(mid0, 32), l2);
+        let mid2 = _mm512_add_epi64(_mm512_srli_epi64(mid1, 32), l3);
+        let hi0 = _mm512_or_si512(_mm512_and_si512(mid1, mask32), _mm512_slli_epi64(mid2, 32));
+        let top = _mm512_srli_epi64(mid2, 32);
+
+        // For count <= 65536, top < 2^17 and C < 2^31, so top * C < 2^48 < 2^64.
+        let fold = _mm512_mul_epu32(top, c128);
+        let lo1 = _mm512_add_epi64(lo0, fold);
+        let c0 = _mm512_cmplt_epu64_mask(lo1, lo0);
+        let hi1 = _mm512_mask_add_epi64(hi0, c0, hi0, one);
+        let overflow = _mm512_cmplt_epu64_mask(hi1, hi0);
+        let ge_p = _mm512_cmpeq_epi64_mask(hi1, ones_all) & _mm512_cmpge_epu64_mask(lo1, p_lo);
+        let adj = overflow | ge_p;
+        let lo2 = _mm512_mask_add_epi64(lo1, adj, lo1, c128);
+        let c2 = _mm512_cmplt_epu64_mask(lo2, lo1);
+        let hi2 = _mm512_mask_add_epi64(hi1, c2, hi1, one);
+
+        let o0 = _mm512_permutex2var_epi64(lo2, out_lo_idx, hi2);
+        let o1 = _mm512_permutex2var_epi64(lo2, out_hi_idx, hi2);
+        // SAFETY: `dst` addresses 16 writable `Fp128` values.
+        unsafe {
+            _mm512_storeu_si512(dst.add(half * 8).cast(), o0);
+            _mm512_storeu_si512(dst.add(half * 8 + 4).cast(), o1);
+        }
+    }
+}
+
+/// VNNI `vpdpbusd` materialize kernel for `Ext2` (`IS_EXT2 = true`) and `Fp128`
+/// (`IS_EXT2 = false`). Expands 4 rows' bits via `vpmovm2b` into `{0, -1}`
+/// bytes and accumulates 16 byte-planes in registers with zero random table lookups.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn materialize_vnni_chunk<const IS_EXT2: bool, E: Field>(
+    words: &[u64],
+    tail_words: usize,
+    count: usize,
+    w_pack: &[i32],
+    start_word: usize,
+    n_words: usize,
+    dst: &mut [std::mem::MaybeUninit<E>],
+) {
+    const TW: usize = 4; // 4 words = 256 bits per row; keeps bits_buf L1-resident for k <= 7
+    let g4 = count.div_ceil(4);
+    let zero_row = if count < g4 * 4 {
+        vec![0u64; tail_words]
+    } else {
+        Vec::new()
+    };
+    let row_ptrs: Vec<*const u64> = (0..g4 * 4)
+        .map(|u| {
+            if u < count {
+                words[u * tail_words..].as_ptr()
+            } else {
+                zero_row.as_ptr()
+            }
+        })
+        .collect();
+    let mut bits_buf = vec![_mm512_setzero_si512(); TW * 4 * g4];
+    let mut nonzero = vec![false; TW * g4];
+
+    for off_w in (0..n_words).step_by(TW) {
+        let tw = TW.min(n_words - off_w);
+        let w0 = start_word + off_w;
+        for g in 0..g4 {
+            // SAFETY: `w0 + tw <= tail_words` and every row pointer addresses `tail_words` words.
+            unsafe {
+                let p0 = row_ptrs[4 * g].add(w0);
+                let p1 = row_ptrs[4 * g + 1].add(w0);
+                let p2 = row_ptrs[4 * g + 2].add(w0);
+                let p3 = row_ptrs[4 * g + 3].add(w0);
+                for dw in 0..tw {
+                    let w_0 = *p0.add(dw);
+                    let w_1 = *p1.add(dw);
+                    let w_2 = *p2.add(dw);
+                    let w_3 = *p3.add(dw);
+                    let any = (w_0 | w_1 | w_2 | w_3) != 0;
+                    nonzero[dw * g4 + g] = any;
+                    if !any {
+                        continue;
+                    }
+                    let m0 = _mm512_movm_epi8(w_0);
+                    let m1 = _mm512_movm_epi8(w_1);
+                    let m2 = _mm512_movm_epi8(w_2);
+                    let m3 = _mm512_movm_epi8(w_3);
+                    let u01_lo = _mm512_unpacklo_epi8(m0, m1);
+                    let u01_hi = _mm512_unpackhi_epi8(m0, m1);
+                    let u23_lo = _mm512_unpacklo_epi8(m2, m3);
+                    let u23_hi = _mm512_unpackhi_epi8(m2, m3);
+                    let p_0 = _mm512_unpacklo_epi16(u01_lo, u23_lo);
+                    let p_1 = _mm512_unpackhi_epi16(u01_lo, u23_lo);
+                    let p_2 = _mm512_unpacklo_epi16(u01_hi, u23_hi);
+                    let p_3 = _mm512_unpackhi_epi16(u01_hi, u23_hi);
+                    let t0 = _mm512_shuffle_i64x2(p_0, p_1, 0x44);
+                    let t1 = _mm512_shuffle_i64x2(p_2, p_3, 0x44);
+                    let t2 = _mm512_shuffle_i64x2(p_0, p_1, 0xEE);
+                    let t3 = _mm512_shuffle_i64x2(p_2, p_3, 0xEE);
+                    let qbase = dw * 4;
+                    bits_buf[qbase * g4 + g] = _mm512_shuffle_i64x2(t0, t1, 0x88);
+                    bits_buf[(qbase + 1) * g4 + g] = _mm512_shuffle_i64x2(t0, t1, 0xDD);
+                    bits_buf[(qbase + 2) * g4 + g] = _mm512_shuffle_i64x2(t2, t3, 0x88);
+                    bits_buf[(qbase + 3) * g4 + g] = _mm512_shuffle_i64x2(t2, t3, 0xDD);
+                }
+            }
+        }
+        // SAFETY: `off_w * 64 + tw * 64 <= dst.len()`.
+        let dst_base = unsafe { dst.as_mut_ptr().add(off_w * 64) };
+        for dw in 0..tw {
+            let nz_row = &nonzero[dw * g4..(dw + 1) * g4];
+            for q in 0..4 {
+                let mut acc = [_mm512_setzero_si512(); 16];
+                // SAFETY: `dw * 4 + q < TW * 4`, so `(dw * 4 + q) * g4 + g < bits_buf.len()`.
+                let bp = unsafe { bits_buf.as_ptr().add((dw * 4 + q) * g4) };
+                for (g, &live) in nz_row.iter().enumerate() {
+                    if !live {
+                        continue;
+                    }
+                    // SAFETY: `g < g4` and `w_pack.len() == g4 * 16`.
+                    unsafe {
+                        let bv = *bp.add(g);
+                        let wp = w_pack.as_ptr().add(g * 16);
+                        for b in 0..16 {
+                            let wv = _mm512_set1_epi32(*wp.add(b));
+                            acc[b] = _mm512_dpbusd_epi32(acc[b], wv, bv);
+                        }
+                    }
+                }
+                // SAFETY: `dst_base` has room for `tw * 64` elements; `dw * 64 + q * 16 + 16 <= tw * 64`.
+                unsafe {
+                    let out_p = dst_base.add(dw * 64 + q * 16);
+                    if IS_EXT2 {
+                        reduce16_ext2(&acc, out_p.cast());
+                    } else {
+                        reduce16_fp128(&acc, out_p.cast());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 64-byte aligned 16-plane table for one 6-weight group of `vpermb` materialize.
+#[repr(C, align(64))]
+struct VpermbGroup([[u8; 64]; 16]);
+
+/// Pack `weights` in groups of 6 into 64-byte aligned subset-sum tables per
+/// byte plane (`[g][byte_plane]`, 16 byte planes per 6-weight group).
+fn pack_tables_vpermb<E: Field>(weights: &[E]) -> Vec<VpermbGroup> {
+    let g6 = weights.len().div_ceil(6);
+    let mut out = Vec::with_capacity(g6);
+    for g in 0..g6 {
+        let base = g * 6;
+        let len = (weights.len() - base).min(6);
+        let mut sums = [E::ZERO; 64];
+        for m in 1..(1usize << len) {
+            sums[m] = sums[m & (m - 1)] + weights[base + m.trailing_zeros() as usize];
+        }
+        let mut planes = [[0u8; 64]; 16];
+        for (m, s) in sums.iter().enumerate() {
+            let limbs = s.to_limbs();
+            let mut bytes = [0u8; 16];
+            for l in 0..4 {
+                bytes[4 * l..4 * l + 4].copy_from_slice(&limbs[l].to_le_bytes());
+            }
+            for b in 0..16 {
+                planes[b][m] = bytes[b];
+            }
+        }
+        out.push(VpermbGroup(planes));
+    }
+    out
+}
+
+/// Accumulate 8 byte planes (`b0..b0+8`) across all `g6` 6-bit groups into 8
+/// even-position and 8 odd-position `u16` ZMM accumulators (16 ZMMs total).
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn accum8_planes_vpermb(
+    idxs: &[__m512i],
+    tables: &[VpermbGroup],
+    b0: usize,
+) -> ([__m512i; 8], [__m512i; 8]) {
+    let mask_00ff = _mm512_set1_epi16(0x00FF);
+    let mut e0 = _mm512_setzero_si512();
+    let mut o0 = _mm512_setzero_si512();
+    let mut e1 = _mm512_setzero_si512();
+    let mut o1 = _mm512_setzero_si512();
+    let mut e2 = _mm512_setzero_si512();
+    let mut o2 = _mm512_setzero_si512();
+    let mut e3 = _mm512_setzero_si512();
+    let mut o3 = _mm512_setzero_si512();
+    let mut e4 = _mm512_setzero_si512();
+    let mut o4 = _mm512_setzero_si512();
+    let mut e5 = _mm512_setzero_si512();
+    let mut o5 = _mm512_setzero_si512();
+    let mut e6 = _mm512_setzero_si512();
+    let mut o6 = _mm512_setzero_si512();
+    let mut e7 = _mm512_setzero_si512();
+    let mut o7 = _mm512_setzero_si512();
+
+    for (idx, t) in idxs.iter().zip(tables) {
+        let idx = *idx;
+        // SAFETY: each `t[b]` is a 64-byte array.
+        unsafe {
+            let x0 = _mm512_permutexvar_epi8(idx, _mm512_load_si512(t.0[b0].as_ptr().cast()));
+            e0 = _mm512_add_epi16(e0, _mm512_and_si512(x0, mask_00ff));
+            o0 = _mm512_add_epi16(o0, _mm512_srli_epi16(x0, 8));
+            let x1 = _mm512_permutexvar_epi8(idx, _mm512_load_si512(t.0[b0 + 1].as_ptr().cast()));
+            e1 = _mm512_add_epi16(e1, _mm512_and_si512(x1, mask_00ff));
+            o1 = _mm512_add_epi16(o1, _mm512_srli_epi16(x1, 8));
+            let x2 = _mm512_permutexvar_epi8(idx, _mm512_load_si512(t.0[b0 + 2].as_ptr().cast()));
+            e2 = _mm512_add_epi16(e2, _mm512_and_si512(x2, mask_00ff));
+            o2 = _mm512_add_epi16(o2, _mm512_srli_epi16(x2, 8));
+            let x3 = _mm512_permutexvar_epi8(idx, _mm512_load_si512(t.0[b0 + 3].as_ptr().cast()));
+            e3 = _mm512_add_epi16(e3, _mm512_and_si512(x3, mask_00ff));
+            o3 = _mm512_add_epi16(o3, _mm512_srli_epi16(x3, 8));
+            let x4 = _mm512_permutexvar_epi8(idx, _mm512_load_si512(t.0[b0 + 4].as_ptr().cast()));
+            e4 = _mm512_add_epi16(e4, _mm512_and_si512(x4, mask_00ff));
+            o4 = _mm512_add_epi16(o4, _mm512_srli_epi16(x4, 8));
+            let x5 = _mm512_permutexvar_epi8(idx, _mm512_load_si512(t.0[b0 + 5].as_ptr().cast()));
+            e5 = _mm512_add_epi16(e5, _mm512_and_si512(x5, mask_00ff));
+            o5 = _mm512_add_epi16(o5, _mm512_srli_epi16(x5, 8));
+            let x6 = _mm512_permutexvar_epi8(idx, _mm512_load_si512(t.0[b0 + 6].as_ptr().cast()));
+            e6 = _mm512_add_epi16(e6, _mm512_and_si512(x6, mask_00ff));
+            o6 = _mm512_add_epi16(o6, _mm512_srli_epi16(x6, 8));
+            let x7 = _mm512_permutexvar_epi8(idx, _mm512_load_si512(t.0[b0 + 7].as_ptr().cast()));
+            e7 = _mm512_add_epi16(e7, _mm512_and_si512(x7, mask_00ff));
+            o7 = _mm512_add_epi16(o7, _mm512_srli_epi16(x7, 8));
+        }
+    }
+    ([e0, e1, e2, e3, e4, e5, e6, e7], [o0, o1, o2, o3, o4, o5, o6, o7])
+}
+
+/// Extract 128-bit quarter `q` (8 `u16`s) from a ZMM and zero-extend to 8 `u64`s.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn ext_q_u16_to_u64(v: __m512i, q: usize) -> __m512i {
+    let x128 = match q {
+        0 => _mm512_castsi512_si128(v),
+        1 => _mm512_extracti32x4_epi32(v, 1),
+        2 => _mm512_extracti32x4_epi32(v, 2),
+        _ => _mm512_extracti32x4_epi32(v, 3),
+    };
+    _mm512_cvtepu16_epi64(x128)
+}
+
+/// Reduce 8 `u16` byte-plane sums (for 8 lanes) to 8 canonical `Fp64` values.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn reduce8_fp64_from_planes(planes: &[__m512i; 8], q: usize) -> __m512i {
+    let mask32 = _mm512_set1_epi64(0xFFFF_FFFF);
+    let c59 = _mm512_set1_epi64(59);
+    let p64 = _mm512_set1_epi64(0u64.wrapping_sub(59) as i64);
+    let b0 = ext_q_u16_to_u64(planes[0], q);
+    let b1 = ext_q_u16_to_u64(planes[1], q);
+    let b2 = ext_q_u16_to_u64(planes[2], q);
+    let b3 = ext_q_u16_to_u64(planes[3], q);
+    let b4 = ext_q_u16_to_u64(planes[4], q);
+    let b5 = ext_q_u16_to_u64(planes[5], q);
+    let b6 = ext_q_u16_to_u64(planes[6], q);
+    let b7 = ext_q_u16_to_u64(planes[7], q);
+
+    let p0 = _mm512_add_epi64(b0, _mm512_slli_epi64(b1, 8));
+    let p1 = _mm512_add_epi64(b2, _mm512_slli_epi64(b3, 8));
+    let p2 = _mm512_add_epi64(b4, _mm512_slli_epi64(b5, 8));
+    let p3 = _mm512_add_epi64(b6, _mm512_slli_epi64(b7, 8));
+
+    let lo = _mm512_add_epi64(p0, _mm512_slli_epi64(p1, 16));
+    let hi = _mm512_add_epi64(p2, _mm512_slli_epi64(p3, 16));
+    let mid = _mm512_add_epi64(_mm512_srli_epi64(lo, 32), hi);
+    let lo64 = _mm512_or_si512(_mm512_and_si512(lo, mask32), _mm512_slli_epi64(mid, 32));
+    let hi64 = _mm512_srli_epi64(mid, 32);
+    let fold = _mm512_mul_epu32(hi64, c59);
+    let sum = _mm512_add_epi64(lo64, fold);
+    let carry = _mm512_cmplt_epu64_mask(sum, lo64);
+    let ge_p = _mm512_cmpge_epu64_mask(sum, p64);
+    _mm512_mask_add_epi64(sum, carry | ge_p, sum, c59)
+}
+
+/// Reduce 16 `u16` byte-plane sums (8 low + 8 high) for 8 lanes to 8 canonical `Fp128` values `(lo, hi)`.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn reduce8_fp128_from_planes(
+    lo_planes: &[__m512i; 8],
+    hi_planes: &[__m512i; 8],
+    q: usize,
+) -> (__m512i, __m512i) {
+    let mask32 = _mm512_set1_epi64(0xFFFF_FFFF);
+    let c128 = _mm512_set1_epi64(0x6A23_801Fi64);
+    let p_lo = _mm512_set1_epi64(0u64.wrapping_sub(0x6A23_801F) as i64);
+    let ones_all = _mm512_set1_epi64(-1);
+    let one = _mm512_set1_epi64(1);
+
+    let b0 = ext_q_u16_to_u64(lo_planes[0], q);
+    let b1 = ext_q_u16_to_u64(lo_planes[1], q);
+    let b2 = ext_q_u16_to_u64(lo_planes[2], q);
+    let b3 = ext_q_u16_to_u64(lo_planes[3], q);
+    let b4 = ext_q_u16_to_u64(lo_planes[4], q);
+    let b5 = ext_q_u16_to_u64(lo_planes[5], q);
+    let b6 = ext_q_u16_to_u64(lo_planes[6], q);
+    let b7 = ext_q_u16_to_u64(lo_planes[7], q);
+    let l0 = _mm512_add_epi64(
+        _mm512_add_epi64(b0, _mm512_slli_epi64(b1, 8)),
+        _mm512_slli_epi64(_mm512_add_epi64(b2, _mm512_slli_epi64(b3, 8)), 16),
+    );
+    let l1 = _mm512_add_epi64(
+        _mm512_add_epi64(b4, _mm512_slli_epi64(b5, 8)),
+        _mm512_slli_epi64(_mm512_add_epi64(b6, _mm512_slli_epi64(b7, 8)), 16),
+    );
+
+    let b8 = ext_q_u16_to_u64(hi_planes[0], q);
+    let b9 = ext_q_u16_to_u64(hi_planes[1], q);
+    let b10 = ext_q_u16_to_u64(hi_planes[2], q);
+    let b11 = ext_q_u16_to_u64(hi_planes[3], q);
+    let b12 = ext_q_u16_to_u64(hi_planes[4], q);
+    let b13 = ext_q_u16_to_u64(hi_planes[5], q);
+    let b14 = ext_q_u16_to_u64(hi_planes[6], q);
+    let b15 = ext_q_u16_to_u64(hi_planes[7], q);
+    let l2 = _mm512_add_epi64(
+        _mm512_add_epi64(b8, _mm512_slli_epi64(b9, 8)),
+        _mm512_slli_epi64(_mm512_add_epi64(b10, _mm512_slli_epi64(b11, 8)), 16),
+    );
+    let l3 = _mm512_add_epi64(
+        _mm512_add_epi64(b12, _mm512_slli_epi64(b13, 8)),
+        _mm512_slli_epi64(_mm512_add_epi64(b14, _mm512_slli_epi64(b15, 8)), 16),
+    );
+
+    let mid0 = _mm512_add_epi64(_mm512_srli_epi64(l0, 32), l1);
+    let lo0 = _mm512_or_si512(_mm512_and_si512(l0, mask32), _mm512_slli_epi64(mid0, 32));
+    let mid1 = _mm512_add_epi64(_mm512_srli_epi64(mid0, 32), l2);
+    let mid2 = _mm512_add_epi64(_mm512_srli_epi64(mid1, 32), l3);
+    let hi0 = _mm512_or_si512(_mm512_and_si512(mid1, mask32), _mm512_slli_epi64(mid2, 32));
+    let top = _mm512_srli_epi64(mid2, 32);
+
+    // For count <= 1536 (g6 <= 256), top < 512 and top * C128 < 2^40 < 2^64.
+    let fold = _mm512_mul_epu32(top, c128);
+    let lo1 = _mm512_add_epi64(lo0, fold);
+    let c0 = _mm512_cmplt_epu64_mask(lo1, lo0);
+    let hi1 = _mm512_mask_add_epi64(hi0, c0, hi0, one);
+    let overflow = _mm512_cmplt_epu64_mask(hi1, hi0);
+    let ge_p = _mm512_cmpeq_epi64_mask(hi1, ones_all) & _mm512_cmpge_epu64_mask(lo1, p_lo);
+    let adj = overflow | ge_p;
+    let lo2 = _mm512_mask_add_epi64(lo1, adj, lo1, c128);
+    let c2 = _mm512_cmplt_epu64_mask(lo2, lo1);
+    let hi2 = _mm512_mask_add_epi64(hi1, c2, hi1, one);
+    (lo2, hi2)
+}
+
+/// Store 16 interleaved `(c0, c1)` elements given even-position `(e0, e1)` and
+/// odd-position `(o0, o1)` 8-lane vectors.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn store16_even_odd(
+    e0: __m512i,
+    o0: __m512i,
+    e1: __m512i,
+    o1: __m512i,
+    dst: *mut u64,
+) {
+    let eo_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+    let eo_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+    let c0_lo = _mm512_permutex2var_epi64(e0, eo_lo, o0);
+    let c0_hi = _mm512_permutex2var_epi64(e0, eo_hi, o0);
+    let c1_lo = _mm512_permutex2var_epi64(e1, eo_lo, o1);
+    let c1_hi = _mm512_permutex2var_epi64(e1, eo_hi, o1);
+    let s0 = _mm512_permutex2var_epi64(c0_lo, eo_lo, c1_lo);
+    let s1 = _mm512_permutex2var_epi64(c0_lo, eo_hi, c1_lo);
+    let s2 = _mm512_permutex2var_epi64(c0_hi, eo_lo, c1_hi);
+    let s3 = _mm512_permutex2var_epi64(c0_hi, eo_hi, c1_hi);
+    // SAFETY: caller guarantees 32 writable `u64`s (16 16-byte elements) at `dst`.
+    unsafe {
+        _mm512_storeu_si512(dst.cast(), s0);
+        _mm512_storeu_si512(dst.add(8).cast(), s1);
+        _mm512_storeu_si512(dst.add(16).cast(), s2);
+        _mm512_storeu_si512(dst.add(24).cast(), s3);
+    }
+}
+
+/// AVX-512 VBMI `vpermb` 6-bit materialize kernel for `Ext2` (`IS_EXT2 = true`)
+/// and `Fp128` (`IS_EXT2 = false`), valid for `count <= 1536` (`g6 <= 256`).
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn materialize_vpermb6_chunk<const IS_EXT2: bool, E: Field>(
+    words: &[u64],
+    tail_words: usize,
+    count: usize,
+    tables: &[VpermbGroup],
+    start_word: usize,
+    n_words: usize,
+    dst: &mut [std::mem::MaybeUninit<E>],
+) {
+    const TW: usize = 8;
+    let g6 = tables.len();
+    let zero_row = if count < g6 * 6 {
+        vec![0u64; tail_words]
+    } else {
+        Vec::new()
+    };
+    let row_ptrs: Vec<*const u64> = (0..g6 * 6)
+        .map(|u| {
+            if u < count {
+                words[u * tail_words..].as_ptr()
+            } else {
+                zero_row.as_ptr()
+            }
+        })
+        .collect();
+    let mut idx_buf = vec![_mm512_setzero_si512(); TW * g6];
+    let c1 = _mm512_set1_epi8(1);
+    let c2 = _mm512_set1_epi8(2);
+    let c4 = _mm512_set1_epi8(4);
+    let c8 = _mm512_set1_epi8(8);
+    let c16 = _mm512_set1_epi8(16);
+    let c32 = _mm512_set1_epi8(32);
+
+    for off_w in (0..n_words).step_by(TW) {
+        let tw = TW.min(n_words - off_w);
+        let w0 = start_word + off_w;
+        for g in 0..g6 {
+            // SAFETY: `w0 + tw <= tail_words` and every row pointer addresses `tail_words` words.
+            unsafe {
+                let p0 = row_ptrs[6 * g].add(w0);
+                let p1 = row_ptrs[6 * g + 1].add(w0);
+                let p2 = row_ptrs[6 * g + 2].add(w0);
+                let p3 = row_ptrs[6 * g + 3].add(w0);
+                let p4 = row_ptrs[6 * g + 4].add(w0);
+                let p5 = row_ptrs[6 * g + 5].add(w0);
+                for dw in 0..tw {
+                    let mut idx = _mm512_maskz_mov_epi8(*p0.add(dw), c1);
+                    idx = _mm512_mask_add_epi8(idx, *p1.add(dw), idx, c2);
+                    idx = _mm512_mask_add_epi8(idx, *p2.add(dw), idx, c4);
+                    idx = _mm512_mask_add_epi8(idx, *p3.add(dw), idx, c8);
+                    idx = _mm512_mask_add_epi8(idx, *p4.add(dw), idx, c16);
+                    idx = _mm512_mask_add_epi8(idx, *p5.add(dw), idx, c32);
+                    idx_buf[dw * g6 + g] = idx;
+                }
+            }
+        }
+        // SAFETY: `off_w * 64 + tw * 64 <= dst.len()`.
+        let dst_base = unsafe { dst.as_mut_ptr().add(off_w * 64).cast::<u64>() };
+        for dw in 0..tw {
+            let idxs = &idx_buf[dw * g6..(dw + 1) * g6];
+            // SAFETY: `dw * 64 + 64 <= tw * 64`, so `out_p` addresses 64 writable 16-byte elements.
+            let out_p = unsafe { dst_base.add(dw * 128) };
+            let (ev_lo, od_lo) = accum8_planes_vpermb(idxs, tables, 0);
+            if IS_EXT2 {
+                let mut e0 = [_mm512_setzero_si512(); 4];
+                let mut o0 = [_mm512_setzero_si512(); 4];
+                for q in 0..4 {
+                    e0[q] = reduce8_fp64_from_planes(&ev_lo, q);
+                    o0[q] = reduce8_fp64_from_planes(&od_lo, q);
+                }
+                let (ev_hi, od_hi) = accum8_planes_vpermb(idxs, tables, 8);
+                for q in 0..4 {
+                    let e1 = reduce8_fp64_from_planes(&ev_hi, q);
+                    let o1 = reduce8_fp64_from_planes(&od_hi, q);
+                    // SAFETY: `q * 32 + 32 <= 128` u64s.
+                    unsafe { store16_even_odd(e0[q], o0[q], e1, o1, out_p.add(q * 32)) };
+                }
+            } else {
+                let (ev_hi, od_hi) = accum8_planes_vpermb(idxs, tables, 8);
+                for q in 0..4 {
+                    let (el, eh) = reduce8_fp128_from_planes(&ev_lo, &ev_hi, q);
+                    let (ol, oh) = reduce8_fp128_from_planes(&od_lo, &od_hi, q);
+                    // SAFETY: `q * 32 + 32 <= 128` u64s.
+                    unsafe { store16_even_odd(el, ol, eh, oh, out_p.add(q * 32)) };
+                }
+            }
+        }
+    }
+}
+
+/// See [`crate::reference::materialize`]. Uses AVX-512 VBMI `vpermb` 6-bit
+/// subset tables for `Ext2` and `Fp128` (`weights.len() <= 1536`), VNNI
+/// `vpdpbusd` for larger counts (`<= 65536`), and 8-bit LUTs otherwise.
 pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
-    const TILE_WORDS: usize = 64;
     let count = weights.len();
-    assert!(count > 0 && n % count == 0);
+    assert!(count > 0 && n.is_multiple_of(count));
     let tail = n / count;
-    assert!(tail % 64 == 0, "materialize needs whole-word blocks");
+    assert!(tail.is_multiple_of(64), "materialize needs whole-word blocks");
     assert!(words.len() * 64 >= n);
     let tail_words = tail / 64;
+    let is_ext2 = TypeId::of::<E>() == TypeId::of::<Ext2>();
+    let is_fp128 = TypeId::of::<E>() == TypeId::of::<Fp128>();
+    if (is_ext2 || is_fp128) && count <= 1536 {
+        let tables = pack_tables_vpermb(weights);
+        let mut xs: Vec<E> = Vec::with_capacity(tail);
+        let chunk = par::chunk_len(tail, 64 * 16, 64 * 8);
+        par::chunks_mut(
+            &mut xs.spare_capacity_mut()[..tail],
+            chunk,
+            || (),
+            |start_elem, dst| {
+                // SAFETY: `available()` verified AVX-512F, BW, DQ, VL, and VBMI,
+                // and `materialize_vpermb6_chunk` initializes every slot in `dst`.
+                unsafe {
+                    if is_ext2 {
+                        materialize_vpermb6_chunk::<true, E>(
+                            words,
+                            tail_words,
+                            count,
+                            &tables,
+                            start_elem / 64,
+                            dst.len() / 64,
+                            dst,
+                        );
+                    } else {
+                        materialize_vpermb6_chunk::<false, E>(
+                            words,
+                            tail_words,
+                            count,
+                            &tables,
+                            start_elem / 64,
+                            dst.len() / 64,
+                            dst,
+                        );
+                    }
+                }
+            },
+            |(), ()| (),
+        );
+        // SAFETY: every chunk wrote all of its `dst` slots in `0..tail`.
+        unsafe { xs.set_len(tail) };
+        return xs;
+    }
+    if (is_ext2 || is_fp128) && count <= 65536 {
+        let w_pack = pack_weights_vnni(weights);
+        let mut xs: Vec<E> = Vec::with_capacity(tail);
+        let chunk = par::chunk_len(tail, 64 * 16, 64 * 4);
+        par::chunks_mut(
+            &mut xs.spare_capacity_mut()[..tail],
+            chunk,
+            || (),
+            |start_elem, dst| {
+                // SAFETY: `available()` verified AVX-512F, BW, DQ, VL, and VNNI,
+                // and `materialize_vnni_chunk` initializes every slot in `dst`.
+                unsafe {
+                    if is_ext2 {
+                        materialize_vnni_chunk::<true, E>(
+                            words,
+                            tail_words,
+                            count,
+                            &w_pack,
+                            start_elem / 64,
+                            dst.len() / 64,
+                            dst,
+                        );
+                    } else {
+                        materialize_vnni_chunk::<false, E>(
+                            words,
+                            tail_words,
+                            count,
+                            &w_pack,
+                            start_elem / 64,
+                            dst.len() / 64,
+                            dst,
+                        );
+                    }
+                }
+            },
+            |(), ()| (),
+        );
+        // SAFETY: every chunk wrote all of its `dst` slots in `0..tail`.
+        unsafe { xs.set_len(tail) };
+        return xs;
+    }
+
+    const TILE_WORDS: usize = 64;
     let tables: Vec<[[u32; 4]; 256]> = weights
         .chunks(8)
         .map(|w| {
@@ -754,7 +1422,7 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     par::collect(tail, chunk, |range, xs| {
         // SAFETY: `available()` verified AVX-512F, BW, VL, VBMI, and BITALG.
         unsafe {
-            materialize_words(
+            materialize_words_lut(
                 words,
                 tail_words,
                 count,
@@ -767,7 +1435,7 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
-unsafe fn materialize_words<E: Field>(
+unsafe fn materialize_words_lut<E: Field>(
     words: &[u64],
     tail_words: usize,
     count: usize,
@@ -822,6 +1490,166 @@ unsafe fn materialize_words<E: Field>(
                     xs.push(E::from_limb_sums(limbs));
                 }
             }
+        }
+    }
+}
+
+/// AVX-512 `vpmuldq` (`i32 x i32 -> i64`) path for [`crate::field::prefix_contract`]
+/// when `radix` is a multiple of 8 and inputs satisfy the signed-limb range bound.
+pub fn prefix_contract_signed_chunk<E: Field>(
+    prefix: &[i64],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: std::ops::Range<usize>,
+    h: &mut par::Sink<'_, E>,
+) {
+    // SAFETY: caller only invokes this under `Backend::Avx512`, which verified AVX-512F.
+    unsafe {
+        prefix_contract_signed_inner(prefix, radix, w_shifted, ch_range, h);
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn prefix_contract_signed_inner<E: Field>(
+    prefix: &[i64],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: std::ops::Range<usize>,
+    h: &mut par::Sink<'_, E>,
+) {
+    let tail = w_shifted.len();
+    let vecs = radix / 8;
+    let mut s0 = vec![_mm512_setzero_si512(); vecs];
+    let mut s1 = vec![_mm512_setzero_si512(); vecs];
+    let mut s2 = vec![_mm512_setzero_si512(); vecs];
+    let mut s3 = vec![_mm512_setzero_si512(); vecs];
+    let mut sp = vec![_mm512_setzero_si512(); vecs];
+    let rem = radix % 8;
+
+    for ch in ch_range {
+        for v in 0..vecs {
+            s0[v] = _mm512_setzero_si512();
+            s1[v] = _mm512_setzero_si512();
+            s2[v] = _mm512_setzero_si512();
+            s3[v] = _mm512_setzero_si512();
+            sp[v] = _mm512_setzero_si512();
+        }
+        let mut rem_s0 = [0i64; 8];
+        let mut rem_s1 = [0i64; 8];
+        let mut rem_s2 = [0i64; 8];
+        let mut rem_s3 = [0i64; 8];
+        let mut rem_sp = [0i64; 8];
+
+        for (t, &ws) in w_shifted.iter().enumerate() {
+            let row = &prefix[(ch * tail + t) * radix..][..radix];
+            let l0 = _mm512_set1_epi64(i64::from(ws[0]));
+            let l1 = _mm512_set1_epi64(i64::from(ws[1]));
+            let l2 = _mm512_set1_epi64(i64::from(ws[2]));
+            let l3 = _mm512_set1_epi64(i64::from(ws[3]));
+            let rp = row.as_ptr();
+            for v in 0..vecs {
+                // SAFETY: `8 * (v + 1) <= radix == row.len()`.
+                let p = unsafe { _mm512_loadu_si512(rp.add(8 * v).cast()) };
+                sp[v] = _mm512_add_epi64(sp[v], p);
+                // `_mm512_mul_epi32` multiplies the low signed i32 of each 64-bit lane -> i64.
+                // Since every prefix value fits in i32, its low 32 bits equal `p as i32`.
+                s0[v] = _mm512_add_epi64(s0[v], _mm512_mul_epi32(l0, p));
+                s1[v] = _mm512_add_epi64(s1[v], _mm512_mul_epi32(l1, p));
+                s2[v] = _mm512_add_epi64(s2[v], _mm512_mul_epi32(l2, p));
+                s3[v] = _mm512_add_epi64(s3[v], _mm512_mul_epi32(l3, p));
+            }
+            for r in 0..rem {
+                let p = row[8 * vecs + r];
+                rem_sp[r] += p;
+                rem_s0[r] += i64::from(ws[0]) * p;
+                rem_s1[r] += i64::from(ws[1]) * p;
+                rem_s2[r] += i64::from(ws[2]) * p;
+                rem_s3[r] += i64::from(ws[3]) * p;
+            }
+        }
+
+        let mut b0 = [0i64; 8];
+        let mut b1 = [0i64; 8];
+        let mut b2 = [0i64; 8];
+        let mut b3 = [0i64; 8];
+        let mut bp = [0i64; 8];
+        for v in 0..vecs {
+            // SAFETY: local arrays hold 8 `i64`s (64 bytes).
+            unsafe {
+                _mm512_storeu_si512(b0.as_mut_ptr().cast(), s0[v]);
+                _mm512_storeu_si512(b1.as_mut_ptr().cast(), s1[v]);
+                _mm512_storeu_si512(b2.as_mut_ptr().cast(), s2[v]);
+                _mm512_storeu_si512(b3.as_mut_ptr().cast(), s3[v]);
+                _mm512_storeu_si512(bp.as_mut_ptr().cast(), sp[v]);
+            }
+            for k in 0..8 {
+                let bias = bp[k] << 31;
+                let raw = [b0[k] + bias, b1[k] + bias, b2[k] + bias, b3[k] + bias];
+                let mut pos = [0u64; 4];
+                let mut neg = [0u64; 4];
+                for i in 0..4 {
+                    if raw[i] >= 0 {
+                        pos[i] = raw[i] as u64;
+                    } else {
+                        neg[i] = raw[i].unsigned_abs();
+                    }
+                }
+                h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
+            }
+        }
+        for r in 0..rem {
+            let bias = rem_sp[r] << 31;
+            let raw = [
+                rem_s0[r] + bias,
+                rem_s1[r] + bias,
+                rem_s2[r] + bias,
+                rem_s3[r] + bias,
+            ];
+            let mut pos = [0u64; 4];
+            let mut neg = [0u64; 4];
+            for i in 0..4 {
+                if raw[i] >= 0 {
+                    pos[i] = raw[i] as u64;
+                } else {
+                    neg[i] = raw[i].unsigned_abs();
+                }
+            }
+            h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
+        }
+    }
+}
+
+/// Software-prefetched 16-bit pattern histogram accumulation for Baseline.
+///
+/// Prefetches `bins[class(patterns[i + DIST])]` ahead of the random RMW to
+/// hide L2/L3 latency on the 32,768-bin histogram.
+pub fn histogram_add_u16<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [E::Wide]) {
+    assert_eq!(patterns.len(), weights.len());
+    assert!(bins.len() >= 32768);
+    const DIST: usize = 24;
+    let n = patterns.len();
+    let pp = patterns.as_ptr();
+    let wp = weights.as_ptr();
+    let bp = bins.as_mut_ptr();
+    let head = n.saturating_sub(DIST);
+    for i in 0..head {
+        // SAFETY: `i + DIST < n`, `idx < 32768 <= bins.len()`, and `_mm_prefetch`
+        // with `_MM_HINT_ET0` (PREFETCHW) is advisory for RMW targets.
+        unsafe {
+            let pf_p = *pp.add(i + DIST);
+            let pf_idx = usize::from(pf_p.min(!pf_p));
+            _mm_prefetch(bp.add(pf_idx).cast(), _MM_HINT_ET0);
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            E::wide_add(&mut *bp.add(idx), *wp.add(i));
+        }
+    }
+    for i in head..n {
+        // SAFETY: `i < n` and `idx < 32768 <= bins.len()`.
+        unsafe {
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            E::wide_add(&mut *bp.add(idx), *wp.add(i));
         }
     }
 }

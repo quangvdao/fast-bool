@@ -88,7 +88,7 @@ fn usable() -> bool {
 /// product is at most `radix` in magnitude and the kernel widens it from a
 /// signed 32-bit cell, so `radix` stays below `2^31`.
 pub fn supports_first_layer(radix: usize) -> bool {
-    radix >= 512 && radix % 512 == 0 && radix <= 1 << 30 && usable()
+    radix >= 512 && radix.is_multiple_of(512) && radix <= 1 << 30 && usable()
 }
 
 /// The first layer's planes, prepared once for the SME2 kernel.
@@ -716,7 +716,7 @@ mod arm {
         // whose transposed buffer fits comfortably in L2 (~1 MiB).
         let target = (16_384 / tiles.max(1)).clamp(16, 2048);
         let mut strip = 16usize;
-        while strip * 2 <= target && k32 % (strip * 2) == 0 {
+        while strip * 2 <= target && k32.is_multiple_of(strip * 2) {
             strip *= 2;
         }
         let strips = k32 / strip;
@@ -1773,9 +1773,9 @@ mod arm {
 
     pub(super) fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
         let count = weights.len();
-        assert!(count > 0 && n % count == 0);
+        assert!(count > 0 && n.is_multiple_of(count));
         let tail = n / count;
-        assert!(tail % 64 == 0, "materialize needs whole-word blocks");
+        assert!(tail.is_multiple_of(64), "materialize needs whole-word blocks");
         assert!(words.len() * 64 >= n);
         assert_eq!(std::mem::size_of::<E>(), 16);
         let tail_words = tail / 64;
@@ -1962,7 +1962,7 @@ mod arm {
         assert_eq!(coeffs.len(), groups * c_out * k);
         let remaining = input.len() / (groups * c_in);
         assert_eq!(input.len(), groups * c_in * remaining);
-        assert!(remaining % radix == 0, "partial input block");
+        assert!(remaining.is_multiple_of(radix), "partial input block");
         let next = remaining / radix;
         assert_eq!(out.len(), groups * c_out * next);
         let k_pairs = k.div_ceil(2);

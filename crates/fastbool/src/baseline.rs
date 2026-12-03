@@ -71,6 +71,12 @@ pub trait Pattern: Copy + Send + Sync + Into<usize> {
     const ROUNDS: usize;
     /// The smaller of the pattern and its complement.
     fn class(self) -> usize;
+    /// Accumulate `weights[i]` into `bins[patterns[i].class()]`.
+    fn accumulate_histogram<E: Field>(patterns: &[Self], weights: &[E], bins: &mut [E::Wide]);
+    /// View a pattern slice as `&[u16]` when `Self` is `u16`.
+    fn as_u16_slice(_patterns: &[Self]) -> Option<&[u16]> {
+        None
+    }
 }
 
 impl Pattern for u8 {
@@ -79,6 +85,12 @@ impl Pattern for u8 {
     fn class(self) -> usize {
         usize::from(self.min(!self))
     }
+    #[inline]
+    fn accumulate_histogram<E: Field>(patterns: &[Self], weights: &[E], bins: &mut [E::Wide]) {
+        for (&p, &w) in patterns.iter().zip(weights) {
+            E::wide_add(&mut bins[p.class()], w);
+        }
+    }
 }
 
 impl Pattern for u16 {
@@ -86,6 +98,14 @@ impl Pattern for u16 {
     #[inline(always)]
     fn class(self) -> usize {
         usize::from(self.min(!self))
+    }
+    #[inline]
+    fn accumulate_histogram<E: Field>(patterns: &[Self], weights: &[E], bins: &mut [E::Wide]) {
+        dispatch::histogram_add_u16(patterns, weights, bins);
+    }
+    #[inline(always)]
+    fn as_u16_slice(patterns: &[Self]) -> Option<&[u16]> {
+        Some(patterns)
     }
 }
 
@@ -135,9 +155,7 @@ fn histogram_split<E: Field, Pt: Pattern>(
                 let mut h = vec![E::ZERO; bins];
                 let mut local = vec![E::Wide::default(); bins];
                 for u in range {
-                    for (&p, &w) in patterns[u * block..][..block].iter().zip(&low) {
-                        E::wide_add(&mut local[p.class()], w);
-                    }
+                    Pt::accumulate_histogram(&patterns[u * block..][..block], &low, &mut local);
                     for (bin, sum) in h.iter_mut().zip(local.iter_mut()) {
                         *bin += high[u] * E::wide_value(*sum);
                         *sum = E::Wide::default();
@@ -170,9 +188,7 @@ fn histogram_split<E: Field, Pt: Pattern>(
                 let dst = &mut piece[dq * bins..(dq + 1) * bins];
                 let q_base = q * sub_len;
                 if high_sub.len() == 1 {
-                    for (&p, &w) in patterns[q_base..][..block].iter().zip(&low) {
-                        E::wide_add(&mut local[p.class()], w);
-                    }
+                    Pt::accumulate_histogram(&patterns[q_base..][..block], &low, &mut local);
                     let tw = top_w[q];
                     for ((h_bin, s_bin), sum) in
                         h.iter_mut().zip(dst.iter_mut()).zip(local.iter_mut())
@@ -184,9 +200,11 @@ fn histogram_split<E: Field, Pt: Pattern>(
                     }
                 } else {
                     for (u, &hu) in high_sub.iter().enumerate() {
-                        for (&p, &w) in patterns[q_base + u * block..][..block].iter().zip(&low) {
-                            E::wide_add(&mut local[p.class()], w);
-                        }
+                        Pt::accumulate_histogram(
+                            &patterns[q_base + u * block..][..block],
+                            &low,
+                            &mut local,
+                        );
                         if u == 0 {
                             for (s_bin, sum) in dst.iter_mut().zip(local.iter_mut()) {
                                 *s_bin = hu * E::wide_value(*sum);
@@ -307,6 +325,11 @@ fn pattern_table<E: Field>(r: &[E]) -> Vec<E> {
 /// All subset sums in bit-mask order, with one addition for each nonzero mask.
 fn subset_sums<E: Field>(weights: &[E]) -> Vec<E> {
     let mut table = vec![E::ZERO; 1 << weights.len()];
+    fill_subset_sums(weights, &mut table);
+    table
+}
+
+fn fill_subset_sums<E: Field>(weights: &[E], table: &mut [E]) {
     for (bit, &weight) in weights.iter().enumerate() {
         let half = 1 << bit;
         let (lo, hi) = table[..2 * half].split_at_mut(half);
@@ -314,7 +337,6 @@ fn subset_sums<E: Field>(weights: &[E]) -> Vec<E> {
             *dst = x + weight;
         }
     }
-    table
 }
 
 /// The pair round below builds four tables over all `2^(2^k)` patterns, so
@@ -324,14 +346,6 @@ fn subset_sums<E: Field>(weights: &[E]) -> Vec<E> {
 /// was faster at `n <= 2^22` on the M4 Max.
 const PAIR_ROUND_RATIO: usize = 8;
 
-/// The first round after the pattern rounds, computed from pairs of pattern
-/// IDs, then the remaining rounds over a table of `patterns.len() / 2` field
-/// elements. The round reads each value and its defect from a table over all
-/// patterns, so the prover never writes the `patterns.len()`-element table
-/// that [`materialize`] would. If the claim's linear coefficient cannot be
-/// derived (a zero `prefix * tau[j]`), or if there are fewer than
-/// `min_patterns` patterns, it falls back to [`materialize`] and the
-/// ordinary dense rounds, which give the same messages.
 /// Advance per-block defect sums `D_j` (length `2 * half`) to `D_{j+1}`
 /// (length `half`) using the identity for `z = (1 - r) x + r y`:
 /// `z(z - 1) = (1 - r) x(x - 1) + r y(y - 1) - r(1 - r) (y - x)^2`.
@@ -347,6 +361,24 @@ fn advance_defects<E: Field>(defects: &[E], s_blocks: &[E], r: E) -> Vec<E> {
         .collect()
 }
 
+/// Split a 16-weight table into two 256-entry L1D-resident tables (`lo` for
+/// bits `0..8`, `hi` for bits `8..16`) so `table[p] = lo[p & 0xFF] + hi[p >> 8]`.
+fn split_pattern_tables<E: Field>(weights: &[E]) -> ([E; 256], [E; 256]) {
+    assert_eq!(weights.len(), 16);
+    let mut halves = ([E::ZERO; 256], [E::ZERO; 256]);
+    fill_subset_sums(&weights[..8], &mut halves.0);
+    fill_subset_sums(&weights[8..], &mut halves.1);
+    halves
+}
+
+/// The first round after the pattern rounds, computed from pairs of pattern
+/// IDs, then the remaining rounds over a table of `patterns.len() / 2` field
+/// elements. The round reads each value and its defect from a table over all
+/// patterns, so the prover never writes the `patterns.len()`-element table
+/// that [`materialize`] would. If the claim's linear coefficient cannot be
+/// derived (a zero `prefix * tau[j]`), or if there are fewer than
+/// `min_patterns` patterns, it falls back to [`materialize`] and the
+/// ordinary dense rounds, which give the same messages.
 fn dense_patterns<F, E, Pt, T>(
     state: &mut Rounds<'_, E, T>,
     patterns: Vec<Pt>,
@@ -367,14 +399,32 @@ where
         drop(sub_h);
         let xs = materialize(&patterns, &state.point);
         drop(patterns);
-        return state.dense::<F>(xs, Vec::new());
+        return state.dense::<F>(xs, Vec::new(), None);
     };
-    let table = pattern_table(&state.point);
-    let bins = table.len() / 2;
+    let split16 = Pt::ROUNDS == 4 && Pt::as_u16_slice(&patterns).is_some();
     let (lo, hi) = patterns.split_at(patterns.len() / 2);
+
+    // Split 8+8-bit tables (8 KiB total) fit in L1D on x86; full table (1 MiB)
+    // is only built for `u8` (4 KiB) or `telescope_depth == 0` defect lookup.
+    let mut weights = eq_table(&state.point);
+    let split_t = split16.then(|| split_pattern_tables(&weights));
+    let full_table = (!split16 || telescope_depth == 0).then(|| subset_sums(&weights));
+
     let (q, next_defects) = if telescope_depth >= 1 {
-        // `x(x - 1)` is invariant under `x -> 1 - x`, so `defect[p] = defect[!p]`.
-        let half_defect: Vec<E> = table[..bins].iter().map(|&x| x.square() - x).collect();
+        let bins = 1usize << ((1 << Pt::ROUNDS) - 1);
+        let half_defect: Vec<E> = if let Some((t_lo, t_hi)) = &split_t {
+            (0..bins)
+                .map(|p| {
+                    let x = t_lo[p & 0xFF] + t_hi[p >> 8];
+                    x.square() - x
+                })
+                .collect()
+        } else {
+            full_table.as_ref().unwrap()[..bins]
+                .iter()
+                .map(|&x| x.square() - x)
+                .collect()
+        };
         let num_sub = 1usize << telescope_depth;
         let defects = par::collect(num_sub, par::chunk_len(num_sub, 1, 1), |range, out| {
             for q in range {
@@ -395,17 +445,36 @@ where
             || vec![E::ZERO; half_blocks],
             |range| {
                 let mut sums = vec![E::ZERO; half_blocks];
-                for idx in range {
-                    let b = idx / sub_high;
-                    let u = idx % sub_high;
-                    let base = idx * block;
-                    let (ls, hs) = (&lo[base..][..block], &hi[base..][..block]);
-                    let mut a2 = E::Acc::default();
-                    for ((&l, &h), &w) in ls.iter().zip(hs).zip(&low) {
-                        let d = table[h.into()] - table[l.into()];
-                        E::acc_product(&mut a2, w, d.square());
+                if let (Some((t_lo, t_hi)), Some(lo16), Some(hi16)) =
+                    (&split_t, Pt::as_u16_slice(lo), Pt::as_u16_slice(hi))
+                {
+                    for idx in range {
+                        let b = idx / sub_high;
+                        let u = idx % sub_high;
+                        let base = idx * block;
+                        let s2 = dispatch::pair_q2_split16_block(
+                            &lo16[base..][..block],
+                            &hi16[base..][..block],
+                            &low,
+                            t_lo,
+                            t_hi,
+                        );
+                        sums[b] += high_sub[u] * s2;
                     }
-                    sums[b] += high_sub[u] * E::acc_value(a2);
+                } else {
+                    let table = full_table.as_ref().unwrap();
+                    for idx in range {
+                        let b = idx / sub_high;
+                        let u = idx % sub_high;
+                        let base = idx * block;
+                        let (ls, hs) = (&lo[base..][..block], &hi[base..][..block]);
+                        let mut a2 = E::Acc::default();
+                        for ((&l, &h), &w) in ls.iter().zip(hs).zip(&low) {
+                            let d = table[h.into()] - table[l.into()];
+                            E::acc_product(&mut a2, w, d.square());
+                        }
+                        sums[b] += high_sub[u] * E::acc_value(a2);
+                    }
                 }
                 sums
             },
@@ -417,6 +486,7 @@ where
         ([q0, q1, q2], Some((defects, s_blocks)))
     } else {
         drop(sub_h);
+        let table = full_table.as_ref().unwrap();
         let defect: Vec<_> = table.iter().map(|&x| x.square() - x).collect();
         let (high, low) = split_eq(&state.tau[j + 1..], LOW_BITS);
         let block = low.len();
@@ -451,25 +521,97 @@ where
         Some((defects, s_blocks)) => advance_defects(&defects, &s_blocks, r),
         None => Vec::new(),
     };
-    // Scale the basis weights once, then form all the scaled subset sums by addition.
-    drop(table);
-    let mut weights = eq_table(&state.point[..j]);
+    drop(full_table);
     let right_weights: Vec<_> = weights.iter().map(|&w| r * w).collect();
     for (w, &right) in weights.iter_mut().zip(&right_weights) {
         *w -= right;
     }
-    let left = subset_sums(&weights);
-    let right = subset_sums(&right_weights);
-    let xs = par::collect(
-        lo.len(),
-        par::chunk_len(lo.len(), 1 << 14, 1),
-        |range, xs| {
-            let pairs = lo[range.clone()].iter().zip(&hi[range]);
-            xs.extend(pairs.map(|(&l, &h)| left[l.into()] + right[h.into()]));
-        },
-    );
+
+    // Fuse `xs` materialization with Round 5's `eq_weighted_q2_blocks` when
+    // Round 5 is telescoped, avoiding a full read pass over `xs`.
+    let j5 = state.point.len();
+    let can_fuse_r5 = defects.len() >= 2
+        && lo.len() >= 2
+        && lo.len() % 2 == 0
+        && (state.prefix * state.tau[j5]).inverse().is_some();
+
+    let (xs, cached_s5) = if split16 {
+        let (l_lo, l_hi) = split_pattern_tables(&weights);
+        let (r_lo, r_hi) = split_pattern_tables(&right_weights);
+        if let (true, Some(lo16), Some(hi16)) =
+            (can_fuse_r5, Pt::as_u16_slice(lo), Pt::as_u16_slice(hi))
+        {
+            let half = lo.len() / 2;
+            let half_blocks = defects.len() / 2;
+            let rem_bits = half_blocks.trailing_zeros() as usize;
+            let (high_sub, low5) = split_eq(&state.tau[j5 + 1 + rem_bits..], LOW_BITS);
+            let sub_high = high_sub.len();
+            let block = low5.len();
+            let total_outer = half_blocks * sub_high;
+            let outer_chunk = par::chunk_len(total_outer, (1usize << 14).div_ceil(block), 1);
+            let (xs, s5) = par::collect_halves(
+                half,
+                outer_chunk * block,
+                || vec![E::ZERO; half_blocks],
+                |range, xlo, xhi| {
+                    let start_idx = range.start / block;
+                    let count = range.len() / block;
+                    let mut sums = vec![E::ZERO; half_blocks];
+                    for di in 0..count {
+                        let idx = start_idx + di;
+                        let blk = idx / sub_high;
+                        let u = idx % sub_high;
+                        let p0_off = range.start + di * block;
+                        let p1_off = half + p0_off;
+                        let s2 = dispatch::pair_fold_q2_split16_block(
+                            &lo16[p0_off..][..block],
+                            &hi16[p0_off..][..block],
+                            &lo16[p1_off..][..block],
+                            &hi16[p1_off..][..block],
+                            &low5,
+                            &l_lo,
+                            &l_hi,
+                            &r_lo,
+                            &r_hi,
+                            xlo,
+                            xhi,
+                        );
+                        sums[blk] += high_sub[u] * s2;
+                    }
+                    sums
+                },
+                add_vectors,
+            );
+            (xs, Some(s5))
+        } else {
+            let xs = par::collect(
+                lo.len(),
+                par::chunk_len(lo.len(), 1 << 14, 1),
+                |range, xs| {
+                    let pairs = lo[range.clone()].iter().zip(&hi[range]);
+                    xs.extend(pairs.map(|(&l, &h)| {
+                        let (lu, hu) = (l.into(), h.into());
+                        (l_lo[lu & 0xFF] + l_hi[lu >> 8]) + (r_lo[hu & 0xFF] + r_hi[hu >> 8])
+                    }));
+                },
+            );
+            (xs, None)
+        }
+    } else {
+        let left = subset_sums(&weights);
+        let right = subset_sums(&right_weights);
+        let xs = par::collect(
+            lo.len(),
+            par::chunk_len(lo.len(), 1 << 14, 1),
+            |range, xs| {
+                let pairs = lo[range.clone()].iter().zip(&hi[range]);
+                xs.extend(pairs.map(|(&l, &h)| left[l.into()] + right[h.into()]));
+            },
+        );
+        (xs, None)
+    };
     drop(patterns);
-    state.dense::<F>(xs, defects)
+    state.dense::<F>(xs, defects, cached_s5)
 }
 
 /// Cubic coefficients of `prefix * eq1(t, z) * q(z)`.
@@ -522,11 +664,18 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
     }
 
     /// Run the remaining rounds over the dense table `xs`, using per-block
-    /// defect sums `defects` (when non-empty) to skip computing `q[0]`.
-    fn dense<F: fastbool_field::PrimeField>(&mut self, mut xs: Vec<E>, mut defects: Vec<E>) -> E
+    /// defect sums `defects` (when non-empty) to skip computing `q[0]` and
+    /// fusing each fold with the next round's quadratic/defect evaluation.
+    fn dense<F: fastbool_field::PrimeField>(
+        &mut self,
+        mut xs: Vec<E>,
+        mut defects: Vec<E>,
+        mut cached_s: Option<Vec<E>>,
+    ) -> E
     where
         E: fastbool_field::ExtensionField<F>,
     {
+        let mut cached_q: Option<[E; 3]> = None;
         while xs.len() > 1 {
             let j = self.point.len();
             let t = self.tau[j];
@@ -537,8 +686,10 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
                     let half_blocks = defects.len() / 2;
                     let rem_bits = half_blocks.trailing_zeros() as usize;
                     let top_w = eq_table(&self.tau[j + 1..j + 1 + rem_bits]);
-                    let (high_sub, low) = split_eq(&self.tau[j + 1 + rem_bits..], LOW_BITS);
-                    let s_blocks = field::eq_weighted_q2_blocks(&xs, &high_sub, &low, half_blocks);
+                    let s_blocks = cached_s.take().unwrap_or_else(|| {
+                        let (high_sub, low) = split_eq(&self.tau[j + 1 + rem_bits..], LOW_BITS);
+                        field::eq_weighted_q2_blocks(&xs, &high_sub, &low, half_blocks)
+                    });
                     let q0 = field::dot(&top_w, &defects[..half_blocks]);
                     let q2 = field::dot(&top_w, &s_blocks);
                     let q1 = (self.claim - self.prefix * q0) * inverse - q2;
@@ -546,21 +697,53 @@ impl<E: Field, T: Transcript> Rounds<'_, E, T> {
                     defects = advance_defects(&defects, &s_blocks, r);
                     r
                 } else {
+                    cached_s = None;
+                    cached_q = None;
                     defects.clear();
                     let (high, low) = split_eq(&self.tau[j + 1..], LOW_BITS);
                     let q = field::eq_weighted_defect(&xs, &high, &low, true);
                     self.send::<F>(q)
                 }
             } else {
+                cached_s = None;
                 defects.clear();
-                let (high, low) = split_eq(&self.tau[j + 1..], LOW_BITS);
-                let mut q = field::eq_weighted_defect(&xs, &high, &low, inverse.is_none());
+                let mut q = cached_q.take().unwrap_or_else(|| {
+                    let (high, low) = split_eq(&self.tau[j + 1..], LOW_BITS);
+                    field::eq_weighted_defect(&xs, &high, &low, inverse.is_none())
+                });
                 if let Some(inverse) = inverse {
                     q[1] = (self.claim - self.prefix * q[0]) * inverse - q[2];
                 }
                 self.send::<F>(q)
             };
-            field::fold(&mut xs, r);
+            if xs.len() >= 4 {
+                let j_next = self.point.len();
+                let inv_next = (self.prefix * self.tau[j_next]).inverse();
+                if defects.len() >= 2 && inv_next.is_some() {
+                    let half_blocks = defects.len() / 2;
+                    let rem_bits = half_blocks.trailing_zeros() as usize;
+                    let (high_sub, low) = split_eq(&self.tau[j_next + 1 + rem_bits..], LOW_BITS);
+                    cached_s = Some(field::fold_eq_weighted_q2_blocks(
+                        &mut xs,
+                        r,
+                        &high_sub,
+                        &low,
+                        half_blocks,
+                    ));
+                } else {
+                    defects.clear();
+                    let (high, low) = split_eq(&self.tau[j_next + 1..], LOW_BITS);
+                    cached_q = Some(field::fold_eq_weighted_defect(
+                        &mut xs,
+                        r,
+                        &high,
+                        &low,
+                        inv_next.is_none(),
+                    ));
+                }
+            } else {
+                field::fold(&mut xs, r);
+            }
         }
         xs[0]
     }
@@ -795,7 +978,7 @@ pub fn prove_dense<P: Prime>(
         transcript,
     };
     let xs = (0..n).map(|i| P::E::from(witness.value(i))).collect();
-    let terminal = state.dense::<P::F>(xs, Vec::new());
+    let terminal = state.dense::<P::F>(xs, Vec::new(), None);
     Ok(finish(state, terminal))
 }
 

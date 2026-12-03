@@ -23,9 +23,9 @@ use std::ops::Range;
 /// sequentially, and then sums group by group.
 pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     let count = weights.len();
-    assert!(count > 0 && n % count == 0);
+    assert!(count > 0 && n.is_multiple_of(count));
     let tail = n / count;
-    assert!(tail % 64 == 0, "materialize needs whole-word blocks");
+    assert!(tail.is_multiple_of(64), "materialize needs whole-word blocks");
     assert!(words.len() * 64 >= n);
     let tail_words = tail / 64;
     let tables: Vec<[[u32; 4]; 256]> = weights
@@ -117,6 +117,10 @@ pub fn defect_coefficients<E: Field>(xs: &[E]) -> (E, E) {
         par::chunk_len(half, MIN_CHUNK, 1),
         zero_pair,
         |range| {
+            #[cfg(target_arch = "x86_64")]
+            if crate::avx512_ifma::enabled_for::<E>() {
+                return crate::avx512_ifma::defect_chunk(&lo[range.clone()], &hi[range]);
+            }
             let mut squares = E::Acc::default();
             let mut linear = E::Wide::default();
             let mut deltas = E::Acc::default();
@@ -155,6 +159,11 @@ pub fn fold<E: Field>(xs: &mut Vec<E>, r: E) {
         par::chunk_len(half, MIN_CHUNK, 1),
         || (),
         |start, piece| {
+            #[cfg(target_arch = "x86_64")]
+            if crate::avx512_ifma::enabled_for::<E>() {
+                crate::avx512_ifma::fold_slice(piece, &hi[start..start + piece.len()], r);
+                return;
+            }
             for (x, &y) in piece.iter_mut().zip(&hi[start..]) {
                 *x = E::fold_pair(*x, y, r);
             }
@@ -172,7 +181,7 @@ pub fn fold<E: Field>(xs: &mut Vec<E>, r: E) {
 pub fn fold_defect<E: Field>(xs: &mut Vec<E>, r: E) -> (E, E) {
     // The quarters below are the next round's halves only when 4 divides
     // the length.
-    if xs.len() < 4 || xs.len() % 4 != 0 {
+    if xs.len() < 4 || !xs.len().is_multiple_of(4) {
         fold(xs, r);
         return defect_coefficients(xs);
     }
@@ -189,6 +198,10 @@ pub fn fold_defect<E: Field>(xs: &mut Vec<E>, r: E) -> (E, E) {
             // Equal lengths let the compiler drop the bounds checks.
             let n = a.len();
             let (b, c, d) = (&mut b[..n], &c[start..][..n], &d[start..][..n]);
+            #[cfg(target_arch = "x86_64")]
+            if crate::avx512_ifma::enabled_for::<E>() {
+                return crate::avx512_ifma::fold_defect_chunk(a, b, c, d, r);
+            }
             let mut squares = E::Acc::default();
             let mut linear = E::Wide::default();
             let mut deltas = E::Acc::default();
@@ -231,8 +244,18 @@ pub fn eq_weighted_defect<E: Field>(xs: &[E], high: &[E], low: &[E], linear: boo
             || [E::ZERO; 3],
             |range| {
                 let mut q = [E::ZERO; 3];
+                #[cfg(target_arch = "x86_64")]
+                let use_ifma = crate::avx512_ifma::enabled_for::<E>();
                 for u in range {
                     let (xs_lo, xs_hi) = (&lo[u * block..][..block], &hi[u * block..][..block]);
+                    #[cfg(target_arch = "x86_64")]
+                    if use_ifma {
+                        let (s0, s2) = crate::avx512_ifma::eq_defect_block(xs_lo, xs_hi, low);
+                        let outer = high[u];
+                        q[0] += outer * s0;
+                        q[2] += outer * s2;
+                        continue;
+                    }
                     let mut a0 = E::Acc::default();
                     let mut a2 = E::Acc::default();
                     for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
@@ -292,11 +315,18 @@ pub fn eq_weighted_q2_blocks<E: Field>(xs: &[E], high: &[E], low: &[E], blocks: 
         || vec![E::ZERO; blocks],
         |range| {
             let mut sums = vec![E::ZERO; blocks];
+            #[cfg(target_arch = "x86_64")]
+            let use_ifma = crate::avx512_ifma::enabled_for::<E>();
             for idx in range {
                 let b = idx / sub_high;
                 let u = idx % sub_high;
                 let base = idx * block;
                 let (xs_lo, xs_hi) = (&lo[base..][..block], &hi[base..][..block]);
+                #[cfg(target_arch = "x86_64")]
+                if use_ifma {
+                    sums[b] += high[u] * crate::avx512_ifma::eq_q2_block(xs_lo, xs_hi, low);
+                    continue;
+                }
                 let mut a2 = E::Acc::default();
                 for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
                     let d = y - x;
@@ -315,6 +345,170 @@ pub fn eq_weighted_q2_blocks<E: Field>(xs: &[E], high: &[E], low: &[E], blocks: 
     )
 }
 
+/// [`fold`] followed by [`eq_weighted_q2_blocks`] of the result, in one pass.
+///
+/// With quarters `[a, b, c, d]`, the fold writes `left = a + r (c - a)` and
+/// `right = b + r (d - b)` and accumulates `w * (right - left)^2` while both
+/// values are in registers.
+pub fn fold_eq_weighted_q2_blocks<E: Field>(
+    xs: &mut Vec<E>,
+    r: E,
+    high: &[E],
+    low: &[E],
+    blocks: usize,
+) -> Vec<E> {
+    if xs.len() < 4 || !xs.len().is_multiple_of(4) {
+        fold(xs, r);
+        return eq_weighted_q2_blocks(xs, high, low, blocks);
+    }
+    let quarter = xs.len() / 4;
+    let sub_high = high.len();
+    let block = low.len();
+    assert_eq!(blocks * sub_high * block, quarter);
+    let (low_half, high_half) = xs.split_at_mut(2 * quarter);
+    let (a, b) = low_half.split_at_mut(quarter);
+    let (c, d) = high_half.split_at(quarter);
+    let total_outer = blocks * sub_high;
+    let outer_chunk = par::chunk_len(total_outer, MIN_CHUNK.div_ceil(block), 1);
+    let sums = par::zip_chunks_mut(
+        a,
+        b,
+        outer_chunk * block,
+        || vec![E::ZERO; blocks],
+        |start, a, b| {
+            let start_idx = start / block;
+            let count = a.len() / block;
+            let mut sums = vec![E::ZERO; blocks];
+            #[cfg(target_arch = "x86_64")]
+            let use_ifma = crate::avx512_ifma::enabled_for::<E>();
+            for di in 0..count {
+                let idx = start_idx + di;
+                let blk = idx / sub_high;
+                let u = idx % sub_high;
+                let lo_off = di * block;
+                let hi_off = start + lo_off;
+                let aa = &mut a[lo_off..][..block];
+                let bb = &mut b[lo_off..][..block];
+                let cc = &c[hi_off..][..block];
+                let dd = &d[hi_off..][..block];
+                #[cfg(target_arch = "x86_64")]
+                if use_ifma {
+                    sums[blk] += high[u]
+                        * crate::avx512_ifma::fold_eq_q2_block(aa, bb, cc, dd, low, r);
+                    continue;
+                }
+                let mut a2 = E::Acc::default();
+                for i in 0..block {
+                    let left = E::fold_pair(aa[i], cc[i], r);
+                    let right = E::fold_pair(bb[i], dd[i], r);
+                    aa[i] = left;
+                    bb[i] = right;
+                    let diff = right - left;
+                    E::acc_product(&mut a2, low[i], diff.square());
+                }
+                sums[blk] += high[u] * E::acc_value(a2);
+            }
+            sums
+        },
+        |mut x, y| {
+            for (u, v) in x.iter_mut().zip(y) {
+                *u += v;
+            }
+            x
+        },
+    );
+    xs.truncate(2 * quarter);
+    sums
+}
+
+/// [`fold`] followed by [`eq_weighted_defect`] of the result, in one pass.
+pub fn fold_eq_weighted_defect<E: Field>(
+    xs: &mut Vec<E>,
+    r: E,
+    high: &[E],
+    low: &[E],
+    linear: bool,
+) -> [E; 3] {
+    if xs.len() < 4 || !xs.len().is_multiple_of(4) {
+        fold(xs, r);
+        return eq_weighted_defect(xs, high, low, linear);
+    }
+    let quarter = xs.len() / 4;
+    let block = low.len();
+    assert_eq!(high.len() * block, quarter);
+    let (low_half, high_half) = xs.split_at_mut(2 * quarter);
+    let (a, b) = low_half.split_at_mut(quarter);
+    let (c, d) = high_half.split_at(quarter);
+    let outer_chunk = par::chunk_len(high.len(), MIN_CHUNK.div_ceil(block), 1);
+    let q = par::zip_chunks_mut(
+        a,
+        b,
+        outer_chunk * block,
+        || [E::ZERO; 3],
+        |start, a, b| {
+            let start_u = start / block;
+            let count = a.len() / block;
+            let mut q = [E::ZERO; 3];
+            for du in 0..count {
+                let u = start_u + du;
+                let lo_off = du * block;
+                let hi_off = start + lo_off;
+                let aa = &mut a[lo_off..][..block];
+                let bb = &mut b[lo_off..][..block];
+                let cc = &c[hi_off..][..block];
+                let dd = &d[hi_off..][..block];
+                if !linear {
+                    #[cfg(target_arch = "x86_64")]
+                    if crate::avx512_ifma::enabled_for::<E>() {
+                        let (s0, s2) =
+                            crate::avx512_ifma::fold_eq_defect_block(aa, bb, cc, dd, low, r);
+                        let outer = high[u];
+                        q[0] += outer * s0;
+                        q[2] += outer * s2;
+                        continue;
+                    }
+                    let mut a0 = E::Acc::default();
+                    let mut a2 = E::Acc::default();
+                    for i in 0..block {
+                        let left = E::fold_pair(aa[i], cc[i], r);
+                        let right = E::fold_pair(bb[i], dd[i], r);
+                        aa[i] = left;
+                        bb[i] = right;
+                        let diff = right - left;
+                        E::acc_product(&mut a0, low[i], left.square() - left);
+                        E::acc_product(&mut a2, low[i], diff.square());
+                    }
+                    let outer = high[u];
+                    q[0] += outer * E::acc_value(a0);
+                    q[2] += outer * E::acc_value(a2);
+                } else {
+                    let mut a0 = E::Acc::default();
+                    let mut a1 = E::Acc::default();
+                    let mut a2 = E::Acc::default();
+                    for i in 0..block {
+                        let left = E::fold_pair(aa[i], cc[i], r);
+                        let right = E::fold_pair(bb[i], dd[i], r);
+                        aa[i] = left;
+                        bb[i] = right;
+                        let diff = right - left;
+                        E::acc_product(&mut a0, low[i], left.square() - left);
+                        E::acc_product(&mut a1, low[i], diff * (left + left - E::ONE));
+                        E::acc_product(&mut a2, low[i], diff.square());
+                    }
+                    let outer = high[u];
+                    q[0] += outer * E::acc_value(a0);
+                    q[1] += outer * E::acc_value(a1);
+                    q[2] += outer * E::acc_value(a2);
+                }
+            }
+            q
+        },
+        |x, y| [x[0] + y[0], x[1] + y[1], x[2] + y[2]],
+    );
+    xs.truncate(2 * quarter);
+    q
+}
+
 /// `(c0, c2)` of `sum_a x_a (x_a - 1 + c_a)` in the top variable, for the
 /// rounds inside the first core where `c` is the per-address weight.
 pub fn weighted_defect_coefficients<E: Field>(xs: &[E], c: &[E]) -> (E, E) {
@@ -325,6 +519,15 @@ pub fn weighted_defect_coefficients<E: Field>(xs: &[E], c: &[E]) -> (E, E) {
         par::chunk_len(half, MIN_CHUNK, 1),
         zero_pair,
         |range| {
+            #[cfg(target_arch = "x86_64")]
+            if crate::avx512_ifma::enabled_for::<E>() {
+                return crate::avx512_ifma::weighted_defect_chunk(
+                    &xs[range.clone()],
+                    &xs[range.start + half..range.end + half],
+                    &c[range.clone()],
+                    &c[range.start + half..range.end + half],
+                );
+            }
             let mut c0 = E::Acc::default();
             let mut linear = E::Wide::default();
             let mut c2 = E::Acc::default();
@@ -474,6 +677,18 @@ pub fn prefix_contract<F: PrimeField, E: ExtensionField<F>>(
             .iter()
             .map(|&w| w.to_limbs().map(|l| l.wrapping_sub(1u32 << 31) as i32))
             .collect();
+        #[cfg(target_arch = "x86_64")]
+        if crate::dispatch::backend() == crate::Backend::Avx512 {
+            return par::collect(channels * radix, chunk, |range, h| {
+                crate::avx512::prefix_contract_signed_chunk(
+                    prefix,
+                    radix,
+                    &w_shifted,
+                    range.start / radix..range.end / radix,
+                    h,
+                );
+            });
+        }
         return par::collect(channels * radix, chunk, |range, h| {
             prefix_contract_signed_chunk(
                 prefix,
@@ -590,7 +805,7 @@ pub fn dense_layer_i64(
     assert_eq!(coeffs.len(), groups * c_out * k);
     let remaining = input.len() / (groups * c_in);
     assert_eq!(input.len(), groups * c_in * remaining);
-    assert!(remaining % radix == 0, "partial input block");
+    assert!(remaining.is_multiple_of(radix), "partial input block");
     let next = remaining / radix;
     assert_eq!(out.len(), groups * c_out * next);
     if bound <= i16::MAX as u64 {

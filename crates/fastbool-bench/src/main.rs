@@ -168,7 +168,7 @@ fn peak_rss_bytes() -> u64 {
 fn source_bytes(log_n: usize, seed: u64) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
     let mut bytes = vec![0u8; 1 << log_n];
-    for chunk in bytes.chunks_exact_mut(64) {
+    for chunk in bytes.as_chunks_mut::<64>().0 {
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

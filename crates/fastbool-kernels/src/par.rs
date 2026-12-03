@@ -147,6 +147,33 @@ impl<T> Sink<'_, T> {
             self.push(x);
         }
     }
+
+    /// Pointer to the next `n` uninitialized slots in this chunk.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fewer than `n` slots remain.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn spare_ptr_mut(&mut self, n: usize) -> *mut T {
+        assert!(n <= self.slots.len() - self.len, "a chunk overflowed its sink");
+        // SAFETY: `self.len <= self.slots.len()` and `MaybeUninit<T>` has the
+        // same layout as `T`.
+        unsafe { self.slots.as_mut_ptr().add(self.len).cast::<T>() }
+    }
+
+    /// Mark the next `n` slots as initialized.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have initialized all `n` slots starting at
+    /// `spare_ptr_mut(n)`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) unsafe fn advance(&mut self, n: usize) {
+        debug_assert!(n <= self.slots.len() - self.len);
+        self.len += n;
+    }
 }
 
 /// A vector of `len` items built chunk by chunk: `fill(range, sink)` must
@@ -181,6 +208,62 @@ pub fn collect<T: Copy + Send>(
     // and leaves `out` empty.
     unsafe { out.set_len(len) };
     out
+}
+
+/// Build a vector of `2 * half` items by filling its low and high halves in
+/// lockstep while reducing a per-chunk value.
+///
+/// Each chunk receives `range` inside `0..half` plus sinks for `range` in the
+/// low half and `half + range` in the high half, avoiding zero-initialization
+/// of the output buffer.
+///
+/// # Panics
+///
+/// Panics if a chunk pushes too few or too many items to either half.
+pub fn collect_halves<T: Copy + Send, R: Send>(
+    half: usize,
+    chunk: usize,
+    identity: impl Fn() -> R + Sync + Send,
+    fill: impl Fn(Range<usize>, &mut Sink<'_, T>, &mut Sink<'_, T>) -> R + Sync + Send,
+    reduce: impl Fn(R, R) -> R + Sync + Send,
+) -> (Vec<T>, R) {
+    let len = half.checked_mul(2).expect("output length overflow");
+    let mut out = Vec::with_capacity(len);
+    let (lo, hi) = out.spare_capacity_mut()[..len].split_at_mut(half);
+    let acc = zip_chunks_mut(
+        lo,
+        hi,
+        chunk,
+        identity,
+        |start, lo_slots, hi_slots| {
+            let range = start..start + lo_slots.len();
+            let mut lo_sink = Sink {
+                slots: lo_slots,
+                len: 0,
+            };
+            let mut hi_sink = Sink {
+                slots: hi_slots,
+                len: 0,
+            };
+            let res = fill(range, &mut lo_sink, &mut hi_sink);
+            assert_eq!(
+                lo_sink.len,
+                lo_sink.slots.len(),
+                "a low chunk left items unset"
+            );
+            assert_eq!(
+                hi_sink.len,
+                hi_sink.slots.len(),
+                "a high chunk left items unset"
+            );
+            res
+        },
+        reduce,
+    );
+    // SAFETY: every chunk wrote all of its slots in both halves (checked
+    // above); a panic propagates before this line and leaves `out` empty.
+    unsafe { out.set_len(len) };
+    (out, acc)
 }
 
 /// Disjoint column ranges of a row-major matrix, one per chunk of
@@ -254,6 +337,19 @@ mod tests {
             assert_eq!(sum, 4950);
             let v = collect(100, chunk, |r, sink| sink.extend(r.map(|i| i * 2)));
             assert_eq!(v, (0..100).map(|i| i * 2).collect::<Vec<_>>());
+            let (halves, total) = collect_halves(
+                50,
+                chunk,
+                || 0usize,
+                |r, lo, hi| {
+                    lo.extend(r.clone());
+                    hi.extend(r.clone().map(|i| 50 + i));
+                    r.sum::<usize>()
+                },
+                |a, b| a + b,
+            );
+            assert_eq!(halves, (0..100).collect::<Vec<_>>());
+            assert_eq!(total, (0..50).sum::<usize>());
             let mut m = vec![0usize; 5 * 31];
             column_chunks(&mut m, 5, 31, chunk, |range, cols| {
                 for row in 0..5 {

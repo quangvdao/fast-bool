@@ -6,6 +6,9 @@
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 pub(crate) mod avx512;
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+pub(crate) mod avx512_ifma;
 pub mod bits;
 pub mod dispatch;
 pub mod field;
@@ -185,7 +188,7 @@ mod tests {
                     // Zero whole blocks so some groups of rows are all zero.
                     let tail_words = n / count / 64;
                     for (i, x) in w.iter_mut().enumerate() {
-                        if (i / tail_words) % 3 != 0 || i % 5 == 0 {
+                        if !(i / tail_words).is_multiple_of(3) || i % 5 == 0 {
                             *x = 0;
                         }
                     }
@@ -358,6 +361,21 @@ mod tests {
             }
         }
         assert_eq!(dot(&xs, &c), xs.iter().zip(&c).fold(Ext2::ZERO, |s, (&a, &b)| s + a * b));
+        // Fused fold + eq_weighted_q2_blocks and fold + eq_weighted_defect.
+        let mut f_xs = xs.clone();
+        fold(&mut f_xs, r);
+        let sub_h2 = &high[..2];
+        let low2 = &low[..4];
+        let mut f_fused = xs.clone();
+        let got_q2 = fold_eq_weighted_q2_blocks(&mut f_fused, r, sub_h2, low2, 2);
+        assert_eq!(f_fused, f_xs);
+        assert_eq!(got_q2, eq_weighted_q2_blocks(&f_xs, sub_h2, low2, 2));
+        for lin in [false, true] {
+            let mut f_def = xs.clone();
+            let got_q = fold_eq_weighted_defect(&mut f_def, r, &high, low2, lin);
+            assert_eq!(f_def, f_xs);
+            assert_eq!(got_q, eq_weighted_defect(&f_xs, &high, low2, lin));
+        }
     }
 
     fn fused_check(xs: &mut Vec<Ext2>, r: Ext2) -> (Ext2, Ext2) {
@@ -407,5 +425,183 @@ mod tests {
         let words = vec![0u64, 1];
         let mut out = vec![0i64; 1];
         crate::dispatch::first_layer(&words, 65, 64, &[1i8; 64], &mut out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_ifma_matches_portable_on_ext2_and_fp128() {
+        if !crate::avx512_ifma::available() {
+            return;
+        }
+        fn check_field<E: Field>() {
+            let edge = [E::ZERO, E::ONE, -E::ONE, -(E::ONE + E::ONE)];
+            let make = |n: usize, seed: u64| -> Vec<E> {
+                let mut state = seed;
+                (0..n)
+                    .map(|i| {
+                        if i < edge.len() {
+                            edge[i]
+                        } else {
+                            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            let a = state;
+                            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            let b = state;
+                            E::from_limb_sums([a & 0xFFFF_FFFF, a >> 32, b & 0xFFFF_FFFF, b >> 32])
+                        }
+                    })
+                    .collect()
+            };
+            let r = make(5, 99)[4];
+            for n in [4usize, 8, 12, 16, 20, 32, 136, 264] {
+                let xs0 = make(n, 10 + n as u64);
+                let cs0 = make(n, 100 + n as u64);
+                let half = n / 2;
+                let (lo, hi) = xs0.split_at(half);
+                let mut a = xs0.clone();
+                let mut b = xs0.clone();
+                let (a_lo, a_hi) = a.split_at_mut(half);
+                crate::avx512_ifma::fold_slice(a_lo, a_hi, r);
+                a.truncate(half);
+                for i in 0..half {
+                    b[i] = E::fold_pair(b[i], b[i + half], r);
+                }
+                b.truncate(half);
+                assert_eq!(a, b, "fold n={n}");
+
+                let got_d = crate::avx512_ifma::defect_chunk(lo, hi);
+                let mut sq = E::Acc::default();
+                let mut lin = E::Wide::default();
+                let mut dl = E::Acc::default();
+                for (&x, &y) in lo.iter().zip(hi) {
+                    E::acc_square(&mut sq, x);
+                    E::wide_add(&mut lin, x);
+                    E::acc_square(&mut dl, y - x);
+                }
+                assert_eq!(got_d, (E::acc_value(sq) - E::wide_value(lin), E::acc_value(dl)), "defect n={n}");
+
+                let (clo, chi) = cs0.split_at(half);
+                let got_wd = crate::avx512_ifma::weighted_defect_chunk(lo, hi, clo, chi);
+                let mut c0 = E::Acc::default();
+                let mut wl = E::Wide::default();
+                let mut c2 = E::Acc::default();
+                for i in 0..half {
+                    let x = lo[i];
+                    let dx = hi[i] - x;
+                    let dc = chi[i] - clo[i];
+                    E::acc_square(&mut c0, x);
+                    E::acc_product(&mut c0, x, clo[i]);
+                    E::wide_add(&mut wl, x);
+                    E::acc_square(&mut c2, dx);
+                    E::acc_product(&mut c2, dx, dc);
+                }
+                assert_eq!(got_wd, (E::acc_value(c0) - E::wide_value(wl), E::acc_value(c2)), "wdefect n={n}");
+
+                if n % 4 == 0 {
+                    let q = n / 4;
+                    let mut x1 = xs0.clone();
+                    let (lh, hh) = x1.split_at_mut(2 * q);
+                    let (aa, bb) = lh.split_at_mut(q);
+                    let (cc, dd) = hh.split_at(q);
+                    let got_fd = crate::avx512_ifma::fold_defect_chunk(aa, bb, cc, dd, r);
+                    x1.truncate(2 * q);
+                    let mut x2 = xs0.clone();
+                    for i in 0..2 * q {
+                        x2[i] = E::fold_pair(x2[i], x2[i + 2 * q], r);
+                    }
+                    x2.truncate(2 * q);
+                    assert_eq!(x1, x2, "fold_defect xs n={n}");
+                    let (l2, h2) = x2.split_at(q);
+                    assert_eq!(got_fd, crate::avx512_ifma::defect_chunk(l2, h2), "fold_defect coeff n={n}");
+
+                    let low = make(q, 200 + n as u64);
+                    let mut x3 = xs0.clone();
+                    let (lh, hh) = x3.split_at_mut(2 * q);
+                    let (aa, bb) = lh.split_at_mut(q);
+                    let (cc, dd) = hh.split_at(q);
+                    let got_fq2 = crate::avx512_ifma::fold_eq_q2_block(aa, bb, cc, dd, &low, r);
+                    let got_eq2 = crate::avx512_ifma::eq_q2_block(l2, h2, &low);
+                    let mut ref_a2 = E::Acc::default();
+                    let mut ref_a0 = E::Acc::default();
+                    for i in 0..q {
+                        let d = h2[i] - l2[i];
+                        E::acc_product(&mut ref_a0, low[i], l2[i].square() - l2[i]);
+                        E::acc_product(&mut ref_a2, low[i], d.square());
+                    }
+                    assert_eq!(got_eq2, E::acc_value(ref_a2), "eq_q2 n={n}");
+                    assert_eq!(got_fq2, E::acc_value(ref_a2), "fold_eq_q2 n={n}");
+
+                    let got_ed = crate::avx512_ifma::eq_defect_block(l2, h2, &low);
+                    assert_eq!(got_ed, (E::acc_value(ref_a0), E::acc_value(ref_a2)), "eq_defect n={n}");
+
+                    let mut x4 = xs0.clone();
+                    let (lh, hh) = x4.split_at_mut(2 * q);
+                    let (aa, bb) = lh.split_at_mut(q);
+                    let (cc, dd) = hh.split_at(q);
+                    let got_fed = crate::avx512_ifma::fold_eq_defect_block(aa, bb, cc, dd, &low, r);
+                    x4.truncate(2 * q);
+                    assert_eq!(x4, x2, "fold_eq_defect xs n={n}");
+                    assert_eq!(got_fed, got_ed, "fold_eq_defect coeff n={n}");
+
+                    let t_lo_v = make(256, 300);
+                    let t_hi_v = make(256, 400);
+                    let t_lo: [E; 256] = t_lo_v.try_into().unwrap();
+                    let t_hi: [E; 256] = t_hi_v.try_into().unwrap();
+                    let one_minus_r = E::ONE - r;
+                    let l_lo = t_lo.map(|x| one_minus_r * x);
+                    let l_hi = t_hi.map(|x| one_minus_r * x);
+                    let r_lo = t_lo.map(|x| r * x);
+                    let r_hi = t_hi.map(|x| r * x);
+                    let pat = |seed: u64| -> Vec<u16> {
+                        let mut st = seed;
+                        (0..q)
+                            .map(|_| {
+                                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                (st >> 48) as u16
+                            })
+                            .collect()
+                    };
+                    let l0s = pat(501);
+                    let h0s = pat(502);
+                    let l1s = pat(503);
+                    let h1s = pat(504);
+
+                    let got_pq2 = crate::avx512_ifma::pair_q2_split16_block(&l0s, &h0s, &low, &t_lo, &t_hi);
+                    let mut ref_pq2 = E::Acc::default();
+                    for i in 0..q {
+                        let (lu, hu) = (usize::from(l0s[i]), usize::from(h0s[i]));
+                        let d = (t_lo[hu & 0xFF] - t_lo[lu & 0xFF]) + (t_hi[hu >> 8] - t_hi[lu >> 8]);
+                        E::acc_product(&mut ref_pq2, low[i], d.square());
+                    }
+                    assert_eq!(got_pq2, E::acc_value(ref_pq2), "pair_q2_split16 n={n}");
+
+                    let (got_xs, got_pfq2) = crate::par::collect_halves(
+                        q,
+                        q,
+                        || E::ZERO,
+                        |_, xlo, xhi| {
+                            crate::avx512_ifma::pair_fold_q2_split16_block(
+                                &l0s, &h0s, &l1s, &h1s, &low, &l_lo, &l_hi, &r_lo, &r_hi, xlo, xhi,
+                            )
+                        },
+                        |a, b| a + b,
+                    );
+                    let mut ref_xs = vec![E::ZERO; 2 * q];
+                    let mut ref_pf = E::Acc::default();
+                    for i in 0..q {
+                        let (l0, h0) = (usize::from(l0s[i]), usize::from(h0s[i]));
+                        let (l1, h1) = (usize::from(l1s[i]), usize::from(h1s[i]));
+                        let v0 = (l_lo[l0 & 0xFF] + l_hi[l0 >> 8]) + (r_lo[h0 & 0xFF] + r_hi[h0 >> 8]);
+                        let v1 = (l_lo[l1 & 0xFF] + l_hi[l1 >> 8]) + (r_lo[h1 & 0xFF] + r_hi[h1 >> 8]);
+                        ref_xs[i] = v0;
+                        ref_xs[q + i] = v1;
+                        E::acc_product(&mut ref_pf, low[i], (v1 - v0).square());
+                    }
+                    assert_eq!(got_xs, ref_xs, "pair_fold_q2 xs n={n}");
+                    assert_eq!(got_pfq2, E::acc_value(ref_pf), "pair_fold_q2 sum n={n}");
+                }
+            }
+        }
+        check_field::<Ext2>();
+        check_field::<Fp128>();
     }
 }

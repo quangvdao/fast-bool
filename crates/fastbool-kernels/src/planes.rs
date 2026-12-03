@@ -78,7 +78,7 @@ impl TernaryPlanes {
 
     /// Planes of `coeffs` (`rows * radix` entries in `{-1, 0, 1}`).
     pub fn from_coeffs(coeffs: &[i8], radix: usize) -> Self {
-        assert!(radix > 0 && radix % 64 == 0 && coeffs.len() % radix == 0);
+        assert!(radix > 0 && radix.is_multiple_of(64) && coeffs.len().is_multiple_of(radix));
         let rows = coeffs.len() / radix;
         let words = radix / 64;
         let mut inactive = vec![!0u64; rows * words];
@@ -103,7 +103,7 @@ impl TernaryPlanes {
     /// selector bytes, without forming `i8` coefficients. Rows are
     /// `[group][output]`.
     pub fn from_selectors(bytes: &[u8], groups: usize, c_out: usize, radix: usize) -> Self {
-        assert!(radix > 0 && radix % 64 == 0);
+        assert!(radix > 0 && radix.is_multiple_of(64));
         let blocks = c_out.div_ceil(4);
         assert_eq!(bytes.len(), groups * blocks * radix);
         let rows = groups * c_out;
@@ -114,7 +114,7 @@ impl TernaryPlanes {
             for block in 0..blocks {
                 let src = &bytes[(g * blocks + block) * radix..][..radix];
                 let lanes = (c_out - 4 * block).min(4);
-                for (w, chunk) in src.chunks_exact(64).enumerate() {
+                for (w, chunk) in src.as_chunks::<64>().0.iter().enumerate() {
                     let p = bit_planes64(chunk);
                     for j in 0..lanes {
                         let row = g * c_out + 4 * block + j;
@@ -228,7 +228,7 @@ fn tile_strips_2x8(
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     planes.check();
     let words = planes.words;
-    assert!(words > 0 && source.len() % words == 0);
+    assert!(words > 0 && source.len().is_multiple_of(words));
     let blocks = source.len() / words;
     let rows = planes.rows;
     assert_eq!(out.len(), rows * blocks);
