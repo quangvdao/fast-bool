@@ -170,7 +170,9 @@ pub fn fold<E: Field>(xs: &mut Vec<E>, r: E) {
 /// `b + r (d - b)`, which are exactly the next round's low and high halves,
 /// so each output pair feeds the next coefficients while it is in registers.
 pub fn fold_defect<E: Field>(xs: &mut Vec<E>, r: E) -> (E, E) {
-    if xs.len() < 4 {
+    // The quarters below are the next round's halves only when 4 divides
+    // the length.
+    if xs.len() < 4 || xs.len() % 4 != 0 {
         fold(xs, r);
         return defect_coefficients(xs);
     }
@@ -588,6 +590,7 @@ pub fn dense_layer_i64(
     assert_eq!(coeffs.len(), groups * c_out * k);
     let remaining = input.len() / (groups * c_in);
     assert_eq!(input.len(), groups * c_in * remaining);
+    assert!(remaining % radix == 0, "partial input block");
     let next = remaining / radix;
     assert_eq!(out.len(), groups * c_out * next);
     if bound <= i16::MAX as u64 {

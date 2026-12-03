@@ -10,6 +10,11 @@
 //! The kernels enter and leave streaming mode inside each asm block.
 //! Entering streaming mode zeroes every Z (hence V) register, so each block
 //! declares all of v0-v31 clobbered, including the callee-saved v8-v15.
+//!
+//! The kernels also use ZA as private-ZA functions in the sense of the
+//! AAPCS64 SME rules. When an SME-aware caller has set up a lazy save of
+//! its ZA contents (`TPIDR2_EL0` nonzero), the kernels decline and the
+//! callers fall back to NEON, so the caller's ZA contents are never lost.
 use crate::planes::TernaryPlanes;
 use fastbool_field::{Ext2, Field, Fp128};
 
@@ -64,9 +69,26 @@ unsafe fn sysctl_flag(name: &std::ffi::CStr) -> bool {
     status == 0 && value != 0
 }
 
-/// Whether the SME first layer handles rows of `radix` addresses.
+/// Whether SME2 is available and this thread's ZA holds no caller state
+/// awaiting a lazy save, so a kernel may enter streaming mode with ZA now.
+fn usable() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        // SAFETY: TPIDR2_EL0 is readable whenever SME is implemented, which
+        // `available` established first.
+        available() && unsafe { arm::lazy_save_pending() } == 0
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Whether the SME first layer handles rows of `radix` addresses. Each dot
+/// product is at most `radix` in magnitude and the kernel widens it from a
+/// signed 32-bit cell, so `radix` stays below `2^31`.
 pub fn supports_first_layer(radix: usize) -> bool {
-    available() && radix >= 512 && radix % 512 == 0
+    radix >= 512 && radix % 512 == 0 && radix <= 1 << 30 && usable()
 }
 
 /// The first layer's planes, prepared once for the SME2 kernel.
@@ -78,6 +100,7 @@ pub struct FirstLayer {
 impl FirstLayer {
     /// Prepare `planes`. Needs [`supports_first_layer`].
     pub fn new(planes: &TernaryPlanes) -> Self {
+        planes.check();
         assert!(supports_first_layer(planes.words * 64));
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
@@ -107,11 +130,20 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
     FirstLayer::new(planes).run(source, out);
 }
 
-/// Pairwise Hamming distances, or `None` when SME2 is missing or the rows
-/// are not a multiple of 512 bits.
+/// Rows of at most this many words, `2^32 - 64` bits, keep every XNOR count
+/// below `2^32`, the range of the kernel's 32-bit ZA cells.
+pub const XOR_GRAM_MAX_WORDS: usize = (1 << 26) - 1;
+
+/// Pairwise Hamming distances, or `None` when SME2 is not usable, the rows
+/// are not a multiple of 512 bits, or they exceed [`XOR_GRAM_MAX_WORDS`].
 pub fn xor_gram(rows: &[&[u64]]) -> Option<Vec<u64>> {
     let words64 = rows.first()?.len();
-    if !available() || words64 == 0 || words64 % 8 != 0 || rows.iter().any(|r| r.len() != words64) {
+    if words64 == 0
+        || words64 % 8 != 0
+        || words64 > XOR_GRAM_MAX_WORDS
+        || rows.iter().any(|r| r.len() != words64)
+        || !usable()
+    {
         return None;
     }
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -128,7 +160,7 @@ pub fn xor_gram(rows: &[&[u64]]) -> Option<Vec<u64>> {
 pub fn supports_materialize<E: Field>(count: usize) -> bool {
     let ty = std::any::TypeId::of::<E>();
     let known = ty == std::any::TypeId::of::<Ext2>() || ty == std::any::TypeId::of::<Fp128>();
-    available() && known && count > 0 && count <= 16384
+    known && count > 0 && count <= 16384 && usable()
 }
 
 /// See [`crate::reference::materialize`]; uses SME2 8-bit UMOPA outer products
@@ -177,7 +209,7 @@ pub fn dense_layer_i64(
     out: &mut [i64],
 ) -> bool {
     let k = c_in * radix;
-    if !supports_i16i32() || k == 0 || c_out == 0 {
+    if !supports_i16i32() || k == 0 || c_out == 0 || !usable() {
         return false;
     }
     let bound = crate::par::map_reduce(
@@ -228,6 +260,22 @@ mod arm {
             );
         }
         bytes
+    }
+
+    /// `TPIDR2_EL0`: nonzero while a caller's ZA contents await a lazy save.
+    pub(super) unsafe fn lazy_save_pending() -> u64 {
+        let block: u64;
+        // SAFETY: reading TPIDR2_EL0 is valid whenever SME is implemented.
+        // `pure` is not claimed, since callers may change the register.
+        unsafe {
+            asm!(
+                ".arch_extension sme",
+                "mrs {0}, TPIDR2_EL0",
+                out(reg) block,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        block
     }
 
     #[repr(C)]
@@ -821,6 +869,9 @@ mod arm {
             let next = source.len() / words64;
             assert_eq!(source.len(), next * words64);
             assert_eq!(dst.len(), rows * next);
+            if rows == 0 {
+                return;
+            }
             // SAFETY: a u64 slice reinterpreted as twice as many u32 words in
             // little-endian order, matching `to_u32` in `new`.
             let src32: &[u32] = unsafe {
@@ -1768,6 +1819,7 @@ mod arm {
         assert_eq!(coeffs.len(), groups * c_out * k);
         let remaining = input.len() / (groups * c_in);
         assert_eq!(input.len(), groups * c_in * remaining);
+        assert!(remaining % radix == 0, "partial input block");
         let next = remaining / radix;
         assert_eq!(out.len(), groups * c_out * next);
         let k_pairs = k.div_ceil(2);

@@ -152,10 +152,13 @@ impl<T> Sink<'_, T> {
 /// A vector of `len` items built chunk by chunk: `fill(range, sink)` must
 /// push exactly `range.len()` items, the items at `range`.
 ///
+/// `T: Copy` means no item needs dropping, so a panicking chunk leaks
+/// nothing when the partly written vector is discarded.
+///
 /// # Panics
 ///
 /// Panics if a chunk pushes too few or too many items.
-pub fn collect<T: Send>(
+pub fn collect<T: Copy + Send>(
     len: usize,
     chunk: usize,
     fill: impl Fn(Range<usize>, &mut Sink<'_, T>) + Sync + Send,
@@ -215,7 +218,7 @@ pub fn column_chunks<T: Send>(
     chunk: usize,
     f: impl Fn(Range<usize>, &mut Columns<'_, T>) + Sync + Send,
 ) {
-    assert_eq!(out.len(), rows * cols);
+    assert_eq!(Some(out.len()), rows.checked_mul(cols));
     struct Base<T>(*mut T);
     // SAFETY: the pointer is only used to build `Columns` over disjoint
     // column ranges.
@@ -261,5 +264,12 @@ mod tests {
             });
             assert_eq!(m, (0..5 * 31).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn column_chunks_rejects_an_overflowing_shape() {
+        // 2^63 * 2 wraps to 0 and would match an empty slice.
+        column_chunks(&mut [0u8; 0], 1 << 63, 2, 1, |_, _| {});
     }
 }

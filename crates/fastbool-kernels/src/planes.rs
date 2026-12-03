@@ -58,6 +58,24 @@ pub struct TernaryPlanes {
 }
 
 impl TernaryPlanes {
+    /// Check that the public fields agree: `rows` rows of `words` words in
+    /// each plane, and one negative count per row. The kernels index the
+    /// planes by `rows` and `words` without further checks.
+    ///
+    /// # Panics
+    ///
+    /// Panics if they do not.
+    pub fn check(&self) {
+        let len = self.rows.checked_mul(self.words);
+        assert!(
+            self.words > 0
+                && len == Some(self.inactive.len())
+                && len == Some(self.negative.len())
+                && self.negative_counts.len() == self.rows,
+            "inconsistent ternary planes"
+        );
+    }
+
     /// Planes of `coeffs` (`rows * radix` entries in `{-1, 0, 1}`).
     pub fn from_coeffs(coeffs: &[i8], radix: usize) -> Self {
         assert!(radix > 0 && radix % 64 == 0 && coeffs.len() % radix == 0);
@@ -208,6 +226,7 @@ fn tile_strips_2x8(
 /// First layer from planes, portable: `out[row * blocks + b]` is row `row`
 /// dotted with source block `b` (`blocks = source.len() / words`).
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
+    planes.check();
     let words = planes.words;
     assert!(words > 0 && source.len() % words == 0);
     let blocks = source.len() / words;

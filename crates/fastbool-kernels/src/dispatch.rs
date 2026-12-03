@@ -199,7 +199,7 @@ fn first_layer_chunks(
 pub fn first_layer(words: &[u64], n: usize, radix: usize, coeffs: &[i8], out: &mut [i64]) {
     match backend() {
         Backend::Reference => reference::first_layer(words, n, radix, coeffs, out),
-        _ if radix % 64 == 0 => {
+        _ if radix % 64 == 0 && n % radix == 0 => {
             let planes = TernaryPlanes::from_coeffs(coeffs, radix);
             first_layer_planes(&planes, &words[..n / 64], out)
         }
@@ -269,8 +269,9 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
         _ => &bits::xor_gram,
     };
     let (count, words) = (blocks.len(), blocks.first().map_or(0, |b| b.len()));
-    // The SME2 kernel takes whole strips of 128 words.
-    let chunk = par::chunk_len(words, 128, 128);
+    // The SME2 kernel takes whole strips of 128 words and rows of at most
+    // `XOR_GRAM_MAX_WORDS`; longer rows are split even on one thread.
+    let chunk = par::chunk_len(words, 128, 128).min(1 << 25);
     if chunk >= words {
         return gram(blocks);
     }

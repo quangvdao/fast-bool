@@ -107,7 +107,11 @@ mod tests {
     }
 
     /// Run `f` once per available backend, restoring the default after.
+    /// The override is process-wide, so a lock keeps tests that run in
+    /// parallel from switching each other's backend.
     fn each_backend(mut f: impl FnMut(crate::Backend)) {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for b in crate::Backend::ALL {
             if b.available() {
                 crate::force_backend(Some(b));
@@ -132,8 +136,6 @@ mod tests {
         )
     }
 
-    // A single test owns the process-wide backend override, so parallel
-    // tests never observe each other's choice.
     #[test]
     fn every_backend_matches_the_reference() {
         use crate::dispatch;
@@ -350,5 +352,50 @@ mod tests {
 
     fn fused_check(xs: &mut Vec<Ext2>, r: Ext2) -> (Ext2, Ext2) {
         crate::field::fold_defect(xs, r)
+    }
+
+    // Lengths that 4 does not divide take the unfused path; the fused one
+    // would pair the wrong halves.
+    #[test]
+    fn fused_fold_matches_fold_then_defect_at_every_even_length() {
+        for len in (2..=34).step_by(2) {
+            let xs: Vec<Ext2> = (0..len as u64).map(ext).collect();
+            let r = ext(7);
+            let mut folded = xs.clone();
+            crate::field::fold(&mut folded, r);
+            let expected = crate::field::defect_coefficients(&folded);
+            let mut fused = xs;
+            assert_eq!(fused_check(&mut fused, r), expected, "length {len}");
+            assert_eq!(fused, folded, "length {len}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "inconsistent ternary planes")]
+    fn first_layer_rejects_a_truncated_plane() {
+        let coeffs = vec![1i8; 2 * 512];
+        let mut planes = crate::planes::TernaryPlanes::from_coeffs(&coeffs, 512);
+        planes.negative.truncate(planes.words);
+        let source = vec![!0u64; 8 * planes.words];
+        let mut out = vec![0i64; 2 * 8];
+        crate::dispatch::first_layer_planes(&planes, &source, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "partial input block")]
+    fn dense_layer_rejects_a_partial_block() {
+        // One group, one channel in and out, radix 2, three inputs.
+        let mut out = vec![0i64; 1];
+        crate::field::dense_layer_i64(1, 1, 1, 2, &[1, 1], &[1, 2, 3], &mut out);
+    }
+
+    // A first layer whose length is not a whole number of blocks goes to
+    // the reference, which rejects it, instead of dropping the tail.
+    #[test]
+    #[should_panic]
+    fn first_layer_rejects_a_partial_block() {
+        let words = vec![0u64, 1];
+        let mut out = vec![0i64; 1];
+        crate::dispatch::first_layer(&words, 65, 64, &[1i8; 64], &mut out);
     }
 }

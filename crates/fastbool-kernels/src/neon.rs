@@ -172,6 +172,7 @@ fn tile<const R: usize, const S: usize>(
 /// source blocks share each mask load across both blocks; the block pair
 /// stays in L1 while every row pair streams past it.
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
+    planes.check();
     let words = planes.words;
     assert!(words > 0 && source.len() % words == 0);
     let blocks = source.len() / words;
@@ -631,6 +632,7 @@ pub fn dense_layer_i64(
     assert_eq!(coeffs.len(), groups * c_out * k);
     let remaining = input.len() / (groups * c_in);
     assert_eq!(input.len(), groups * c_in * remaining);
+    assert!(remaining % radix == 0, "partial input block");
     let next = remaining / radix;
     assert_eq!(out.len(), groups * c_out * next);
     let k_pad = k.next_multiple_of(8);
