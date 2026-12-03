@@ -3,6 +3,9 @@
 //! [`reference`] defines each kernel in plain portable Rust. [`dispatch`]
 //! picks a backend at run time; protocol code calls the `dispatch`
 //! functions and the generic field kernels in [`field`].
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+pub(crate) mod avx512;
 pub mod bits;
 pub mod dispatch;
 pub mod field;
@@ -200,6 +203,13 @@ mod tests {
                 each_backend(|b| {
                     assert_eq!(dispatch::materialize(&w, n, &weights), expected, "{}", b.name());
                 });
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::avx512::available() {
+            for seed in 0..50u64 {
+                let rows: [u64; 8] = std::array::from_fn(|i| words(64 * 8, seed)[i]);
+                assert_eq!(crate::avx512::byte_columns(&rows), crate::bits::byte_columns(&rows));
             }
         }
         #[cfg(target_arch = "aarch64")]

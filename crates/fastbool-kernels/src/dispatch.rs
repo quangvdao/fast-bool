@@ -36,13 +36,16 @@ pub enum Backend {
     Neon,
     /// AArch64 SME2 with a 512-bit streaming vector length.
     Sme2,
+    /// x86-64 AVX-512 (F/BW/DQ/VL, VPOPCNTDQ, VNNI, BITALG, VBMI).
+    Avx512,
 }
 
 impl Backend {
     /// Every backend, most preferred first.
-    pub const ALL: [Backend; 4] = [
+    pub const ALL: [Backend; 5] = [
         Backend::Sme2,
         Backend::Neon,
+        Backend::Avx512,
         Backend::Portable,
         Backend::Reference,
     ];
@@ -54,6 +57,7 @@ impl Backend {
             Backend::Portable => "portable",
             Backend::Neon => "neon",
             Backend::Sme2 => "sme2",
+            Backend::Avx512 => "avx512",
         }
     }
 
@@ -68,6 +72,16 @@ impl Backend {
             Backend::Reference | Backend::Portable => true,
             Backend::Neon => cfg!(target_arch = "aarch64"),
             Backend::Sme2 => cfg!(target_arch = "aarch64") && crate::sme::available(),
+            Backend::Avx512 => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    crate::avx512::available()
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            }
         }
     }
 
@@ -77,6 +91,7 @@ impl Backend {
             Backend::Portable => 2,
             Backend::Neon => 3,
             Backend::Sme2 => 4,
+            Backend::Avx512 => 5,
         }
     }
 
@@ -129,6 +144,8 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
         Backend::Reference => reference::pack_bytes(bytes),
         #[cfg(target_arch = "aarch64")]
         Backend::Neon | Backend::Sme2 => crate::neon::pack_bytes(bytes),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 => crate::avx512::pack_bytes(bytes),
         _ => bits::pack_bytes(bytes),
     }
 }
@@ -138,6 +155,8 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
     match backend() {
         #[cfg(target_arch = "aarch64")]
         Backend::Neon | Backend::Sme2 => crate::neon::gather_patterns16(bytes),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 => crate::avx512::gather_patterns16(bytes),
         _ => bits::gather_patterns16(bytes),
     }
 }
@@ -162,7 +181,11 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
         Backend::Neon | Backend::Sme2 => first_layer_chunks(planes, source, out, &|s, o| {
             crate::neon::first_layer_planes(planes, s, o)
         }),
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 => first_layer_chunks(planes, source, out, &|s, o| {
+            crate::avx512::first_layer_planes(planes, s, o)
+        }),
+        // Backends this target does not build.
         _ => first_layer_chunks(planes, source, out, &|s, o| {
             crate::planes::first_layer_planes(planes, s, o)
         }),
@@ -246,6 +269,10 @@ pub fn dense_layer_i64(
         Backend::Neon => {
             crate::neon::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out)
         }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 => {
+            crate::avx512::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out)
+        }
         _ => field::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out),
     }
 }
@@ -265,7 +292,9 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
         }
         #[cfg(target_arch = "aarch64")]
         Backend::Neon => &crate::neon::xor_gram,
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 => &crate::avx512::xor_gram,
+        // Backends this target does not build.
         _ => &bits::xor_gram,
     };
     let (count, words) = (blocks.len(), blocks.first().map_or(0, |b| b.len()));
@@ -317,6 +346,10 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
         #[cfg(target_arch = "aarch64")]
         Backend::Neon | Backend::Sme2 if (n / weights.len()) % 64 == 0 => {
             crate::neon::materialize(words, n, weights)
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 if (n / weights.len()) % 64 == 0 => {
+            crate::avx512::materialize(words, n, weights)
         }
         _ if (n / weights.len()) % 64 == 0 => field::materialize(words, n, weights),
         _ => reference::materialize(words, n, weights),
