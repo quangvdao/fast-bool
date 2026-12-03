@@ -11,6 +11,7 @@
 //! Entering streaming mode zeroes every Z (hence V) register, so each block
 //! declares all of v0-v31 clobbered, including the callee-saved v8-v15.
 use crate::planes::TernaryPlanes;
+use fastbool_field::{Ext2, Field, Fp128};
 
 /// Whether this machine runs SME2 with a 512-bit streaming vector length.
 /// `FASTBOOL_NO_SME` turns it off.
@@ -121,6 +122,29 @@ pub fn xor_gram(rows: &[&[u64]]) -> Option<Vec<u64>> {
     #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     {
         None
+    }
+}
+
+/// Whether the SME2 UMOPA materialize kernel handles this field and weight count.
+pub fn supports_materialize<E: Field>(count: usize) -> bool {
+    let ty = std::any::TypeId::of::<E>();
+    let known = ty == std::any::TypeId::of::<Ext2>() || ty == std::any::TypeId::of::<Fp128>();
+    available() && known && count > 0 && count <= 16384
+}
+
+/// See [`crate::reference::materialize`]; uses SME2 8-bit UMOPA outer products
+/// over the 16 byte limbs of each weight, then reduces in streaming SVE without
+/// predicate dependencies.
+pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        assert!(supports_materialize::<E>(weights.len()));
+        arm::materialize(words, n, weights)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let _ = (words, n, weights);
+        unreachable!("SME materialize selected without SME2");
     }
 }
 
@@ -722,5 +746,737 @@ mod arm {
                 }
             }
         }
+    }
+
+    #[repr(align(64))]
+    struct Align64<T>(T);
+
+    const TBL_IDX: Align64<[[u8; 64]; 8]> = {
+        let mut t = [[0u8; 64]; 8];
+        let mut q = 0usize;
+        while q < 8 {
+            let half_off = (q / 4) * 32;
+            let byte_base = (q % 4) * 2;
+            let mut i = 0usize;
+            while i < 16 {
+                let b = byte_base + (i / 8);
+                t[q][4 * i] = (half_off + b) as u8;
+                t[q][4 * i + 1] = (half_off + 8 + b) as u8;
+                t[q][4 * i + 2] = (half_off + 16 + b) as u8;
+                t[q][4 * i + 3] = (half_off + 24 + b) as u8;
+                i += 1;
+            }
+            q += 1;
+        }
+        Align64(t)
+    };
+
+    const BIT_MASK: Align64<[u8; 64]> = {
+        let mut m = [0u8; 64];
+        let mut i = 0usize;
+        while i < 16 {
+            let bit = 1u8 << (i % 8);
+            m[4 * i] = bit;
+            m[4 * i + 1] = bit;
+            m[4 * i + 2] = bit;
+            m[4 * i + 3] = bit;
+            i += 1;
+        }
+        Align64(m)
+    };
+
+    fn pack_weights_umopa<E: Field>(weights: &[E]) -> Vec<u8> {
+        let groups8 = weights.len().div_ceil(8);
+        let mut out = vec![0u8; groups8 * 128];
+        for s in 0..groups8 * 2 {
+            let mut wb = [[0u8; 16]; 4];
+            for r in 0..4 {
+                let idx = 4 * s + r;
+                if idx < weights.len() {
+                    let limbs = weights[idx].to_limbs();
+                    for l in 0..4 {
+                        let b = limbs[l].to_le_bytes();
+                        wb[r][4 * l..4 * l + 4].copy_from_slice(&b);
+                    }
+                }
+            }
+            let dst = &mut out[s * 64..(s + 1) * 64];
+            for j in 0..16 {
+                for r in 0..4 {
+                    dst[4 * j + r] = wb[r][j];
+                }
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    unsafe fn umopa_materialize_ext2_blocks16(
+        row_ptrs: *const *const u64,
+        first_word: usize,
+        buf: *mut u64,
+        w_pack: *const u8,
+        out: *mut u64,
+        groups8: usize,
+        n_blocks16: usize,
+    ) {
+        let tbl_ptr = TBL_IDX.0.as_ptr();
+        let mask_ptr = BIT_MASK.0.as_ptr();
+        let row_stride_bytes = groups8 * 64;
+        unsafe {
+            asm!(
+                ".arch_extension sme2",
+                "smstart",
+                "ptrue p0.b",
+                "ptrue p4.d",
+                "ld1b {{z16.b}}, p0/z, [{tbl}]",
+                "ld1b {{z17.b}}, p0/z, [{tbl}, #1, mul vl]",
+                "ld1b {{z18.b}}, p0/z, [{tbl}, #2, mul vl]",
+                "ld1b {{z19.b}}, p0/z, [{tbl}, #3, mul vl]",
+                "ld1b {{z20.b}}, p0/z, [{tbl}, #4, mul vl]",
+                "ld1b {{z21.b}}, p0/z, [{tbl}, #5, mul vl]",
+                "ld1b {{z22.b}}, p0/z, [{tbl}, #6, mul vl]",
+                "ld1b {{z23.b}}, p0/z, [{tbl}, #7, mul vl]",
+                "ld1b {{z24.b}}, p0/z, [{mask}]",
+                "dup z26.d, #59",
+
+                "1:",
+                "mov x9, {row_ptrs}",
+                "mov x14, {buf}",
+                "mov x10, {groups8}",
+                "20:",
+                "mov w12, #0",
+                "21:",
+                "ldr x11, [x9], #8",
+                "add x11, x11, {first_bytes}",
+                "ld1d {{za0h.d[w12, 0]}}, p4/z, [x11]",
+                "add x11, x11, #64",
+                "ld1d {{za1h.d[w12, 0]}}, p4/z, [x11]",
+                "add w12, w12, #1",
+                "cmp w12, #8",
+                "b.lt 21b",
+                "mov x11, x14",
+                "add x15, x14, {half_buf}",
+                "mov w12, #0",
+                "22:",
+                "st1d {{za0v.d[w12, 0]}}, p4, [x11]",
+                "st1d {{za1v.d[w12, 0]}}, p4, [x15]",
+                "add x11, x11, {row_stride}",
+                "add x15, x15, {row_stride}",
+                "add w12, w12, #1",
+                "cmp w12, #8",
+                "b.lt 22b",
+                "add x14, x14, #64",
+                "subs x10, x10, #1",
+                "b.ne 20b",
+
+                "add {first_bytes}, {first_bytes}, #128",
+
+                "mov x9, {buf}",
+                "mov x15, #16",
+                "10:",
+                "zero {{za}}",
+                "mov x10, {w_pack}",
+                "mov x11, {groups8}",
+
+                "11:",
+                "ld1b {{z10.b}}, p0/z, [x9]",
+                "ld1b {{z4.b}}, p0/z, [x10]",
+                "ld1b {{z5.b}}, p0/z, [x10, #1, mul vl]",
+                "add x9, x9, #64",
+                "add x10, x10, #128",
+
+                "tbl z0.b, {{z10.b}}, z16.b",
+                "tbl z1.b, {{z10.b}}, z17.b",
+                "tbl z2.b, {{z10.b}}, z18.b",
+                "tbl z3.b, {{z10.b}}, z19.b",
+                "and z0.d, z0.d, z24.d",
+                "and z1.d, z1.d, z24.d",
+                "and z2.d, z2.d, z24.d",
+                "and z3.d, z3.d, z24.d",
+                "umin z0.b, z0.b, #1",
+                "umin z1.b, z1.b, #1",
+                "umin z2.b, z2.b, #1",
+                "umin z3.b, z3.b, #1",
+                "umopa za0.s, p0/m, p0/m, z0.b, z4.b",
+                "umopa za1.s, p0/m, p0/m, z1.b, z4.b",
+                "umopa za2.s, p0/m, p0/m, z2.b, z4.b",
+                "umopa za3.s, p0/m, p0/m, z3.b, z4.b",
+
+                "tbl z0.b, {{z10.b}}, z20.b",
+                "tbl z1.b, {{z10.b}}, z21.b",
+                "tbl z2.b, {{z10.b}}, z22.b",
+                "tbl z3.b, {{z10.b}}, z23.b",
+                "and z0.d, z0.d, z24.d",
+                "and z1.d, z1.d, z24.d",
+                "and z2.d, z2.d, z24.d",
+                "and z3.d, z3.d, z24.d",
+                "umin z0.b, z0.b, #1",
+                "umin z1.b, z1.b, #1",
+                "umin z2.b, z2.b, #1",
+                "umin z3.b, z3.b, #1",
+                "umopa za0.s, p0/m, p0/m, z0.b, z5.b",
+                "umopa za1.s, p0/m, p0/m, z1.b, z5.b",
+                "umopa za2.s, p0/m, p0/m, z2.b, z5.b",
+                "umopa za3.s, p0/m, p0/m, z3.b, z5.b",
+
+                "subs x11, x11, #1",
+                "b.ne 11b",
+
+                "mov w13, #0",
+                "add x12, {out}, #512",
+                "12:",
+                "mova {{z0.s-z3.s}}, za0h.s[w13, 0:3]",
+                "mova {{z4.s-z7.s}}, za1h.s[w13, 0:3]",
+
+                "uzp {{z8.s, z9.s}}, z0.s, z1.s",
+                "uzp {{z10.s, z11.s}}, z2.s, z3.s",
+                "uzp {{z12.s, z13.s}}, z4.s, z5.s",
+                "uzp {{z14.s, z15.s}}, z6.s, z7.s",
+                "lsl z9.s, z9.s, #8",
+                "lsl z11.s, z11.s, #8",
+                "lsl z13.s, z13.s, #8",
+                "lsl z15.s, z15.s, #8",
+                "add z8.s, z8.s, z9.s",
+                "add z10.s, z10.s, z11.s",
+                "add z12.s, z12.s, z13.s",
+                "add z14.s, z14.s, z15.s",
+                "uzp {{z0.s, z1.s}}, z8.s, z10.s",
+                "uzp {{z2.s, z3.s}}, z12.s, z14.s",
+
+                "lsl z4.d, z1.d, #16",
+                "lsr z5.d, z1.d, #48",
+                "lsl z6.d, z3.d, #16",
+                "lsr z7.d, z3.d, #48",
+                "add z0.d, z0.d, z4.d",
+                "add z2.d, z2.d, z6.d",
+                "bic z4.d, z4.d, z0.d",
+                "bic z6.d, z6.d, z2.d",
+                "lsr z4.d, z4.d, #63",
+                "lsr z6.d, z6.d, #63",
+                "add z5.d, z5.d, z4.d",
+                "add z7.d, z7.d, z6.d",
+                "lsl z8.d, z5.d, #6",
+                "lsl z9.d, z5.d, #2",
+                "lsl z10.d, z7.d, #6",
+                "lsl z11.d, z7.d, #2",
+                "sub z8.d, z8.d, z9.d",
+                "sub z10.d, z10.d, z11.d",
+                "sub z5.d, z8.d, z5.d",
+                "sub z7.d, z10.d, z7.d",
+                "add z8.d, z0.d, z5.d",
+                "add z10.d, z2.d, z7.d",
+                "bic z0.d, z0.d, z8.d",
+                "bic z2.d, z2.d, z10.d",
+                "add z9.d, z8.d, z26.d",
+                "add z11.d, z10.d, z26.d",
+                "bic z12.d, z8.d, z9.d",
+                "bic z13.d, z10.d, z11.d",
+                "orr z0.d, z0.d, z12.d",
+                "orr z2.d, z2.d, z13.d",
+                "asr z0.d, z0.d, #63",
+                "asr z2.d, z2.d, #63",
+                "bsl z9.d, z9.d, z8.d, z0.d",
+                "bsl z11.d, z11.d, z10.d, z2.d",
+                "st1d {{z9.d}}, p4, [{out}]",
+                "st1d {{z11.d}}, p4, [{out}, #4, mul vl]",
+
+                "mova {{z0.s-z3.s}}, za2h.s[w13, 0:3]",
+                "mova {{z4.s-z7.s}}, za3h.s[w13, 0:3]",
+
+                "uzp {{z8.s, z9.s}}, z0.s, z1.s",
+                "uzp {{z10.s, z11.s}}, z2.s, z3.s",
+                "uzp {{z12.s, z13.s}}, z4.s, z5.s",
+                "uzp {{z14.s, z15.s}}, z6.s, z7.s",
+                "lsl z9.s, z9.s, #8",
+                "lsl z11.s, z11.s, #8",
+                "lsl z13.s, z13.s, #8",
+                "lsl z15.s, z15.s, #8",
+                "add z8.s, z8.s, z9.s",
+                "add z10.s, z10.s, z11.s",
+                "add z12.s, z12.s, z13.s",
+                "add z14.s, z14.s, z15.s",
+                "uzp {{z0.s, z1.s}}, z8.s, z10.s",
+                "uzp {{z2.s, z3.s}}, z12.s, z14.s",
+
+                "lsl z4.d, z1.d, #16",
+                "lsr z5.d, z1.d, #48",
+                "lsl z6.d, z3.d, #16",
+                "lsr z7.d, z3.d, #48",
+                "add z0.d, z0.d, z4.d",
+                "add z2.d, z2.d, z6.d",
+                "bic z4.d, z4.d, z0.d",
+                "bic z6.d, z6.d, z2.d",
+                "lsr z4.d, z4.d, #63",
+                "lsr z6.d, z6.d, #63",
+                "add z5.d, z5.d, z4.d",
+                "add z7.d, z7.d, z6.d",
+                "lsl z8.d, z5.d, #6",
+                "lsl z9.d, z5.d, #2",
+                "lsl z10.d, z7.d, #6",
+                "lsl z11.d, z7.d, #2",
+                "sub z8.d, z8.d, z9.d",
+                "sub z10.d, z10.d, z11.d",
+                "sub z5.d, z8.d, z5.d",
+                "sub z7.d, z10.d, z7.d",
+                "add z8.d, z0.d, z5.d",
+                "add z10.d, z2.d, z7.d",
+                "bic z0.d, z0.d, z8.d",
+                "bic z2.d, z2.d, z10.d",
+                "add z9.d, z8.d, z26.d",
+                "add z11.d, z10.d, z26.d",
+                "bic z12.d, z8.d, z9.d",
+                "bic z13.d, z10.d, z11.d",
+                "orr z0.d, z0.d, z12.d",
+                "orr z2.d, z2.d, z13.d",
+                "asr z0.d, z0.d, #63",
+                "asr z2.d, z2.d, #63",
+                "bsl z9.d, z9.d, z8.d, z0.d",
+                "bsl z11.d, z11.d, z10.d, z2.d",
+                "st1d {{z9.d}}, p4, [x12]",
+                "st1d {{z11.d}}, p4, [x12, #4, mul vl]",
+
+                "add {out}, {out}, #64",
+                "add x12, x12, #64",
+                "add w13, w13, #4",
+                "cmp w13, #16",
+                "b.lt 12b",
+
+                "add {out}, {out}, #768",
+                "subs x15, x15, #1",
+                "b.ne 10b",
+
+                "subs {n_blocks16}, {n_blocks16}, #1",
+                "b.ne 1b",
+                "smstop",
+                row_ptrs = in(reg) row_ptrs,
+                first_bytes = inout(reg) first_word * 8 => _,
+                buf = in(reg) buf,
+                w_pack = in(reg) w_pack,
+                out = inout(reg) out => _,
+                groups8 = in(reg) groups8,
+                n_blocks16 = inout(reg) n_blocks16 => _,
+                row_stride = in(reg) row_stride_bytes,
+                half_buf = in(reg) 8 * row_stride_bytes,
+                tbl = in(reg) tbl_ptr,
+                mask = in(reg) mask_ptr,
+                out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _,
+                out("p0") _, out("p4") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack)
+            );
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn umopa_materialize_fp128_blocks16(
+        row_ptrs: *const *const u64,
+        first_word: usize,
+        buf: *mut u64,
+        w_pack: *const u8,
+        out: *mut u64,
+        groups8: usize,
+        n_blocks16: usize,
+    ) {
+        let tbl_ptr = TBL_IDX.0.as_ptr();
+        let mask_ptr = BIT_MASK.0.as_ptr();
+        let row_stride_bytes = groups8 * 64;
+        let c_val: u64 = 0x6A23_801F;
+        unsafe {
+            asm!(
+                ".arch_extension sme2",
+                "smstart",
+                "ptrue p0.b",
+                "ptrue p4.d",
+                "ld1b {{z16.b}}, p0/z, [{tbl}]",
+                "ld1b {{z17.b}}, p0/z, [{tbl}, #1, mul vl]",
+                "ld1b {{z18.b}}, p0/z, [{tbl}, #2, mul vl]",
+                "ld1b {{z19.b}}, p0/z, [{tbl}, #3, mul vl]",
+                "ld1b {{z20.b}}, p0/z, [{tbl}, #4, mul vl]",
+                "ld1b {{z21.b}}, p0/z, [{tbl}, #5, mul vl]",
+                "ld1b {{z22.b}}, p0/z, [{tbl}, #6, mul vl]",
+                "ld1b {{z23.b}}, p0/z, [{tbl}, #7, mul vl]",
+                "ld1b {{z24.b}}, p0/z, [{mask}]",
+                "dup z26.d, {c_val}",
+
+                "1:",
+                "mov x9, {row_ptrs}",
+                "mov x14, {buf}",
+                "mov x10, {groups8}",
+                "20:",
+                "mov w12, #0",
+                "21:",
+                "ldr x11, [x9], #8",
+                "add x11, x11, {first_bytes}",
+                "ld1d {{za0h.d[w12, 0]}}, p4/z, [x11]",
+                "add x11, x11, #64",
+                "ld1d {{za1h.d[w12, 0]}}, p4/z, [x11]",
+                "add w12, w12, #1",
+                "cmp w12, #8",
+                "b.lt 21b",
+                "mov x11, x14",
+                "add x15, x14, {half_buf}",
+                "mov w12, #0",
+                "22:",
+                "st1d {{za0v.d[w12, 0]}}, p4, [x11]",
+                "st1d {{za1v.d[w12, 0]}}, p4, [x15]",
+                "add x11, x11, {row_stride}",
+                "add x15, x15, {row_stride}",
+                "add w12, w12, #1",
+                "cmp w12, #8",
+                "b.lt 22b",
+                "add x14, x14, #64",
+                "subs x10, x10, #1",
+                "b.ne 20b",
+
+                "add {first_bytes}, {first_bytes}, #128",
+
+                "mov x9, {buf}",
+                "mov x15, #16",
+                "10:",
+                "zero {{za}}",
+                "mov x10, {w_pack}",
+                "mov x11, {groups8}",
+
+                "11:",
+                "ld1b {{z10.b}}, p0/z, [x9]",
+                "ld1b {{z4.b}}, p0/z, [x10]",
+                "ld1b {{z5.b}}, p0/z, [x10, #1, mul vl]",
+                "add x9, x9, #64",
+                "add x10, x10, #128",
+
+                "tbl z0.b, {{z10.b}}, z16.b",
+                "tbl z1.b, {{z10.b}}, z17.b",
+                "tbl z2.b, {{z10.b}}, z18.b",
+                "tbl z3.b, {{z10.b}}, z19.b",
+                "and z0.d, z0.d, z24.d",
+                "and z1.d, z1.d, z24.d",
+                "and z2.d, z2.d, z24.d",
+                "and z3.d, z3.d, z24.d",
+                "umin z0.b, z0.b, #1",
+                "umin z1.b, z1.b, #1",
+                "umin z2.b, z2.b, #1",
+                "umin z3.b, z3.b, #1",
+                "umopa za0.s, p0/m, p0/m, z0.b, z4.b",
+                "umopa za1.s, p0/m, p0/m, z1.b, z4.b",
+                "umopa za2.s, p0/m, p0/m, z2.b, z4.b",
+                "umopa za3.s, p0/m, p0/m, z3.b, z4.b",
+
+                "tbl z0.b, {{z10.b}}, z20.b",
+                "tbl z1.b, {{z10.b}}, z21.b",
+                "tbl z2.b, {{z10.b}}, z22.b",
+                "tbl z3.b, {{z10.b}}, z23.b",
+                "and z0.d, z0.d, z24.d",
+                "and z1.d, z1.d, z24.d",
+                "and z2.d, z2.d, z24.d",
+                "and z3.d, z3.d, z24.d",
+                "umin z0.b, z0.b, #1",
+                "umin z1.b, z1.b, #1",
+                "umin z2.b, z2.b, #1",
+                "umin z3.b, z3.b, #1",
+                "umopa za0.s, p0/m, p0/m, z0.b, z5.b",
+                "umopa za1.s, p0/m, p0/m, z1.b, z5.b",
+                "umopa za2.s, p0/m, p0/m, z2.b, z5.b",
+                "umopa za3.s, p0/m, p0/m, z3.b, z5.b",
+
+                "subs x11, x11, #1",
+                "b.ne 11b",
+
+                "mov w13, #0",
+                "add x12, {out}, #512",
+                "12:",
+                "add w14, w13, #4",
+
+                // za0
+                "mova {{z0.s-z3.s}}, za0h.s[w13, 0:3]",
+                "mova {{z4.s-z7.s}}, za0h.s[w14, 0:3]",
+                "uzp {{z8.s, z9.s}}, z0.s, z1.s", "uzp {{z10.s, z11.s}}, z2.s, z3.s",
+                "uzp {{z12.s, z13.s}}, z4.s, z5.s", "uzp {{z14.s, z15.s}}, z6.s, z7.s",
+                "lsl z9.s, z9.s, #8", "lsl z11.s, z11.s, #8",
+                "lsl z13.s, z13.s, #8", "lsl z15.s, z15.s, #8",
+                "add z8.s, z8.s, z9.s", "add z10.s, z10.s, z11.s",
+                "add z12.s, z12.s, z13.s", "add z14.s, z14.s, z15.s",
+                "uzp {{z0.s, z1.s}}, z8.s, z10.s", "uzp {{z2.s, z3.s}}, z12.s, z14.s",
+                "uzp {{z4.d, z5.d}}, z0.d, z2.d",
+                "uzp {{z6.d, z7.d}}, z1.d, z3.d",
+                "lsl z8.d, z6.d, #16", "lsr z9.d, z6.d, #48",
+                "add z0.d, z4.d, z8.d", "bic z8.d, z8.d, z0.d",
+                "lsr z8.d, z8.d, #63", "add z9.d, z9.d, z8.d",
+                "lsl z10.d, z7.d, #16", "lsr z11.d, z7.d, #48",
+                "add z1.d, z5.d, z10.d", "bic z10.d, z10.d, z1.d",
+                "lsr z10.d, z10.d, #63", "add z11.d, z11.d, z10.d",
+                "add z2.d, z1.d, z9.d", "bic z1.d, z1.d, z2.d",
+                "lsr z1.d, z1.d, #63", "add z11.d, z11.d, z1.d",
+                "mul z11.d, p4/m, z11.d, z26.d",
+                "add z3.d, z0.d, z11.d", "bic z0.d, z0.d, z3.d",
+                "lsr z0.d, z0.d, #63",
+                "add z4.d, z2.d, z0.d", "bic z2.d, z2.d, z4.d",
+                "add z5.d, z3.d, z26.d", "bic z6.d, z3.d, z5.d",
+                "lsr z6.d, z6.d, #63",
+                "add z7.d, z4.d, z6.d", "bic z6.d, z4.d, z7.d",
+                "orr z2.d, z2.d, z6.d", "asr z2.d, z2.d, #63",
+                "bsl z5.d, z5.d, z3.d, z2.d",
+                "bsl z7.d, z7.d, z4.d, z2.d",
+                "zip1 z6.d, z5.d, z7.d", "zip2 z7.d, z5.d, z7.d",
+                "st1d {{z6.d}}, p4, [{out}]",
+                "st1d {{z7.d}}, p4, [{out}, #1, mul vl]",
+
+                // za1
+                "mova {{z0.s-z3.s}}, za1h.s[w13, 0:3]",
+                "mova {{z4.s-z7.s}}, za1h.s[w14, 0:3]",
+                "uzp {{z8.s, z9.s}}, z0.s, z1.s", "uzp {{z10.s, z11.s}}, z2.s, z3.s",
+                "uzp {{z12.s, z13.s}}, z4.s, z5.s", "uzp {{z14.s, z15.s}}, z6.s, z7.s",
+                "lsl z9.s, z9.s, #8", "lsl z11.s, z11.s, #8",
+                "lsl z13.s, z13.s, #8", "lsl z15.s, z15.s, #8",
+                "add z8.s, z8.s, z9.s", "add z10.s, z10.s, z11.s",
+                "add z12.s, z12.s, z13.s", "add z14.s, z14.s, z15.s",
+                "uzp {{z0.s, z1.s}}, z8.s, z10.s", "uzp {{z2.s, z3.s}}, z12.s, z14.s",
+                "uzp {{z4.d, z5.d}}, z0.d, z2.d",
+                "uzp {{z6.d, z7.d}}, z1.d, z3.d",
+                "lsl z8.d, z6.d, #16", "lsr z9.d, z6.d, #48",
+                "add z0.d, z4.d, z8.d", "bic z8.d, z8.d, z0.d",
+                "lsr z8.d, z8.d, #63", "add z9.d, z9.d, z8.d",
+                "lsl z10.d, z7.d, #16", "lsr z11.d, z7.d, #48",
+                "add z1.d, z5.d, z10.d", "bic z10.d, z10.d, z1.d",
+                "lsr z10.d, z10.d, #63", "add z11.d, z11.d, z10.d",
+                "add z2.d, z1.d, z9.d", "bic z1.d, z1.d, z2.d",
+                "lsr z1.d, z1.d, #63", "add z11.d, z11.d, z1.d",
+                "mul z11.d, p4/m, z11.d, z26.d",
+                "add z3.d, z0.d, z11.d", "bic z0.d, z0.d, z3.d",
+                "lsr z0.d, z0.d, #63",
+                "add z4.d, z2.d, z0.d", "bic z2.d, z2.d, z4.d",
+                "add z5.d, z3.d, z26.d", "bic z6.d, z3.d, z5.d",
+                "lsr z6.d, z6.d, #63",
+                "add z7.d, z4.d, z6.d", "bic z6.d, z4.d, z7.d",
+                "orr z2.d, z2.d, z6.d", "asr z2.d, z2.d, #63",
+                "bsl z5.d, z5.d, z3.d, z2.d",
+                "bsl z7.d, z7.d, z4.d, z2.d",
+                "zip1 z6.d, z5.d, z7.d", "zip2 z7.d, z5.d, z7.d",
+                "st1d {{z6.d}}, p4, [{out}, #4, mul vl]",
+                "st1d {{z7.d}}, p4, [{out}, #5, mul vl]",
+
+                // za2
+                "mova {{z0.s-z3.s}}, za2h.s[w13, 0:3]",
+                "mova {{z4.s-z7.s}}, za2h.s[w14, 0:3]",
+                "uzp {{z8.s, z9.s}}, z0.s, z1.s", "uzp {{z10.s, z11.s}}, z2.s, z3.s",
+                "uzp {{z12.s, z13.s}}, z4.s, z5.s", "uzp {{z14.s, z15.s}}, z6.s, z7.s",
+                "lsl z9.s, z9.s, #8", "lsl z11.s, z11.s, #8",
+                "lsl z13.s, z13.s, #8", "lsl z15.s, z15.s, #8",
+                "add z8.s, z8.s, z9.s", "add z10.s, z10.s, z11.s",
+                "add z12.s, z12.s, z13.s", "add z14.s, z14.s, z15.s",
+                "uzp {{z0.s, z1.s}}, z8.s, z10.s", "uzp {{z2.s, z3.s}}, z12.s, z14.s",
+                "uzp {{z4.d, z5.d}}, z0.d, z2.d",
+                "uzp {{z6.d, z7.d}}, z1.d, z3.d",
+                "lsl z8.d, z6.d, #16", "lsr z9.d, z6.d, #48",
+                "add z0.d, z4.d, z8.d", "bic z8.d, z8.d, z0.d",
+                "lsr z8.d, z8.d, #63", "add z9.d, z9.d, z8.d",
+                "lsl z10.d, z7.d, #16", "lsr z11.d, z7.d, #48",
+                "add z1.d, z5.d, z10.d", "bic z10.d, z10.d, z1.d",
+                "lsr z10.d, z10.d, #63", "add z11.d, z11.d, z10.d",
+                "add z2.d, z1.d, z9.d", "bic z1.d, z1.d, z2.d",
+                "lsr z1.d, z1.d, #63", "add z11.d, z11.d, z1.d",
+                "mul z11.d, p4/m, z11.d, z26.d",
+                "add z3.d, z0.d, z11.d", "bic z0.d, z0.d, z3.d",
+                "lsr z0.d, z0.d, #63",
+                "add z4.d, z2.d, z0.d", "bic z2.d, z2.d, z4.d",
+                "add z5.d, z3.d, z26.d", "bic z6.d, z3.d, z5.d",
+                "lsr z6.d, z6.d, #63",
+                "add z7.d, z4.d, z6.d", "bic z6.d, z4.d, z7.d",
+                "orr z2.d, z2.d, z6.d", "asr z2.d, z2.d, #63",
+                "bsl z5.d, z5.d, z3.d, z2.d",
+                "bsl z7.d, z7.d, z4.d, z2.d",
+                "zip1 z6.d, z5.d, z7.d", "zip2 z7.d, z5.d, z7.d",
+                "st1d {{z6.d}}, p4, [x12]",
+                "st1d {{z7.d}}, p4, [x12, #1, mul vl]",
+
+                // za3
+                "mova {{z0.s-z3.s}}, za3h.s[w13, 0:3]",
+                "mova {{z4.s-z7.s}}, za3h.s[w14, 0:3]",
+                "uzp {{z8.s, z9.s}}, z0.s, z1.s", "uzp {{z10.s, z11.s}}, z2.s, z3.s",
+                "uzp {{z12.s, z13.s}}, z4.s, z5.s", "uzp {{z14.s, z15.s}}, z6.s, z7.s",
+                "lsl z9.s, z9.s, #8", "lsl z11.s, z11.s, #8",
+                "lsl z13.s, z13.s, #8", "lsl z15.s, z15.s, #8",
+                "add z8.s, z8.s, z9.s", "add z10.s, z10.s, z11.s",
+                "add z12.s, z12.s, z13.s", "add z14.s, z14.s, z15.s",
+                "uzp {{z0.s, z1.s}}, z8.s, z10.s", "uzp {{z2.s, z3.s}}, z12.s, z14.s",
+                "uzp {{z4.d, z5.d}}, z0.d, z2.d",
+                "uzp {{z6.d, z7.d}}, z1.d, z3.d",
+                "lsl z8.d, z6.d, #16", "lsr z9.d, z6.d, #48",
+                "add z0.d, z4.d, z8.d", "bic z8.d, z8.d, z0.d",
+                "lsr z8.d, z8.d, #63", "add z9.d, z9.d, z8.d",
+                "lsl z10.d, z7.d, #16", "lsr z11.d, z7.d, #48",
+                "add z1.d, z5.d, z10.d", "bic z10.d, z10.d, z1.d",
+                "lsr z10.d, z10.d, #63", "add z11.d, z11.d, z10.d",
+                "add z2.d, z1.d, z9.d", "bic z1.d, z1.d, z2.d",
+                "lsr z1.d, z1.d, #63", "add z11.d, z11.d, z1.d",
+                "mul z11.d, p4/m, z11.d, z26.d",
+                "add z3.d, z0.d, z11.d", "bic z0.d, z0.d, z3.d",
+                "lsr z0.d, z0.d, #63",
+                "add z4.d, z2.d, z0.d", "bic z2.d, z2.d, z4.d",
+                "add z5.d, z3.d, z26.d", "bic z6.d, z3.d, z5.d",
+                "lsr z6.d, z6.d, #63",
+                "add z7.d, z4.d, z6.d", "bic z6.d, z4.d, z7.d",
+                "orr z2.d, z2.d, z6.d", "asr z2.d, z2.d, #63",
+                "bsl z5.d, z5.d, z3.d, z2.d",
+                "bsl z7.d, z7.d, z4.d, z2.d",
+                "zip1 z6.d, z5.d, z7.d", "zip2 z7.d, z5.d, z7.d",
+                "st1d {{z6.d}}, p4, [x12, #4, mul vl]",
+                "st1d {{z7.d}}, p4, [x12, #5, mul vl]",
+
+                "add {out}, {out}, #128",
+                "add x12, x12, #128",
+                "add w13, w13, #8",
+                "cmp w13, #16",
+                "b.lt 12b",
+
+                "add {out}, {out}, #768",
+                "subs x15, x15, #1",
+                "b.ne 10b",
+
+                "subs {n_blocks16}, {n_blocks16}, #1",
+                "b.ne 1b",
+                "smstop",
+                row_ptrs = in(reg) row_ptrs,
+                first_bytes = inout(reg) first_word * 8 => _,
+                buf = in(reg) buf,
+                w_pack = in(reg) w_pack,
+                out = inout(reg) out => _,
+                groups8 = in(reg) groups8,
+                n_blocks16 = inout(reg) n_blocks16 => _,
+                row_stride = in(reg) row_stride_bytes,
+                half_buf = in(reg) 8 * row_stride_bytes,
+                tbl = in(reg) tbl_ptr,
+                mask = in(reg) mask_ptr,
+                c_val = in(reg) c_val,
+                out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _,
+                out("p0") _, out("p4") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack)
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn materialize_range<E: Field>(
+        words: &[u64],
+        tail_words: usize,
+        weights: &[E],
+        w_pack: &[u8],
+        row_ptrs: &[*const u64],
+        buf: &mut [u64],
+        start_word: usize,
+        n_words: usize,
+        dst: &mut [E],
+    ) {
+        let count = weights.len();
+        let groups8 = count.div_ceil(8);
+        let is_ext2 = std::any::TypeId::of::<E>() == std::any::TypeId::of::<Ext2>();
+        let blocks16 = n_words / 16;
+        if blocks16 > 0 {
+            let out_ptr = dst.as_mut_ptr().cast::<u64>();
+            unsafe {
+                if is_ext2 {
+                    umopa_materialize_ext2_blocks16(
+                        row_ptrs.as_ptr(),
+                        start_word,
+                        buf.as_mut_ptr(),
+                        w_pack.as_ptr(),
+                        out_ptr,
+                        groups8,
+                        blocks16,
+                    );
+                } else {
+                    umopa_materialize_fp128_blocks16(
+                        row_ptrs.as_ptr(),
+                        start_word,
+                        buf.as_mut_ptr(),
+                        w_pack.as_ptr(),
+                        out_ptr,
+                        groups8,
+                        blocks16,
+                    );
+                }
+            }
+        }
+        let done_words = blocks16 * 16;
+        if done_words < n_words {
+            for lw in done_words..n_words {
+                let w_idx = start_word + lw;
+                let mut acc = [E::ZERO; 64];
+                for (u, &wt) in weights.iter().enumerate() {
+                    let mut bits = words[u * tail_words + w_idx];
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        acc[bit] += wt;
+                        bits &= bits - 1;
+                    }
+                }
+                dst[lw * 64..(lw + 1) * 64].copy_from_slice(&acc);
+            }
+        }
+    }
+
+    pub(super) fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
+        let count = weights.len();
+        assert!(count > 0 && n % count == 0);
+        let tail = n / count;
+        assert!(tail % 64 == 0, "materialize needs whole-word blocks");
+        assert!(words.len() * 64 >= n);
+        assert_eq!(std::mem::size_of::<E>(), 16);
+        let tail_words = tail / 64;
+        let groups8 = count.div_ceil(8);
+        let k_pad = groups8 * 8;
+        let w_pack = pack_weights_umopa(weights);
+        let zero_row = if count < k_pad {
+            vec![0u64; tail_words]
+        } else {
+            Vec::new()
+        };
+        let mut xs = vec![E::ZERO; tail];
+        let chunk_elems = crate::par::chunk_len(tail, 64 * 16, 64 * 16);
+        crate::par::chunks_mut(
+            &mut xs,
+            chunk_elems,
+            || (),
+            |start_elem, dst| {
+                let row_ptrs: Vec<*const u64> = (0..k_pad)
+                    .map(|u| {
+                        if u < count {
+                            words[u * tail_words..].as_ptr()
+                        } else {
+                            zero_row.as_ptr()
+                        }
+                    })
+                    .collect();
+                let mut buf = vec![0u64; 16 * k_pad];
+                materialize_range(
+                    words,
+                    tail_words,
+                    weights,
+                    &w_pack,
+                    &row_ptrs,
+                    &mut buf,
+                    start_elem / 64,
+                    dst.len() / 64,
+                    dst,
+                );
+            },
+            |(), ()| (),
+        );
+        xs
     }
 }

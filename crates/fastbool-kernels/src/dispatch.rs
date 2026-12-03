@@ -297,6 +297,13 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
     match backend() {
         Backend::Reference => reference::materialize(words, n, weights),
         #[cfg(target_arch = "aarch64")]
+        Backend::Sme2
+            if (n / weights.len()) % 64 == 0
+                && crate::sme::supports_materialize::<E>(weights.len()) =>
+        {
+            crate::sme::materialize(words, n, weights)
+        }
+        #[cfg(target_arch = "aarch64")]
         Backend::Neon | Backend::Sme2 if (n / weights.len()) % 64 == 0 => {
             crate::neon::materialize(words, n, weights)
         }

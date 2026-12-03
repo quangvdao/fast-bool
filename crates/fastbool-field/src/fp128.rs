@@ -24,6 +24,7 @@ const _: () = assert!((C as u128) * (C as u128 + 1) < MODULUS);
 
 /// An element of `Z / (2^128 - 1780711455)`, stored canonically as
 /// little-endian limbs `[lo, hi]`.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Fp128([u64; 2]);
 

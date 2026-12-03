@@ -6,6 +6,7 @@ use crate::{assign_ops, ExtensionField, Field, Fp64, Fp64Acc};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// `c0 + c1 * u` with `u^2 = 2`.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Ext2 {
     /// The coordinate of 1.

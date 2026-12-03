@@ -11,6 +11,7 @@ const C: u64 = 59;
 pub const MODULUS: u64 = 0u64.wrapping_sub(C);
 
 /// An element of `Z / (2^64 - 59)`, stored canonically.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Fp64(u64);
 
