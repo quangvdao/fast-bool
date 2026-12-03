@@ -221,9 +221,35 @@ pub fn eq_weighted_defect<E: Field>(xs: &[E], high: &[E], low: &[E], linear: boo
     assert_eq!(high.len() * low.len(), half);
     let (lo, hi) = xs.split_at(half);
     let block = low.len();
+    let chunk = par::chunk_len(high.len(), MIN_CHUNK.div_ceil(block), 1);
+    if !linear {
+        return par::map_reduce(
+            high.len(),
+            chunk,
+            || [E::ZERO; 3],
+            |range| {
+                let mut q = [E::ZERO; 3];
+                for u in range {
+                    let (xs_lo, xs_hi) = (&lo[u * block..][..block], &hi[u * block..][..block]);
+                    let mut a0 = E::Acc::default();
+                    let mut a2 = E::Acc::default();
+                    for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
+                        let d = y - x;
+                        E::acc_product(&mut a0, w, x.square() - x);
+                        E::acc_product(&mut a2, w, d.square());
+                    }
+                    let outer = high[u];
+                    q[0] += outer * E::acc_value(a0);
+                    q[2] += outer * E::acc_value(a2);
+                }
+                q
+            },
+            |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+        );
+    }
     par::map_reduce(
         high.len(),
-        par::chunk_len(high.len(), MIN_CHUNK.div_ceil(block), 1),
+        chunk,
         || [E::ZERO; 3],
         |range| {
             let mut q = [E::ZERO; 3];
@@ -235,21 +261,55 @@ pub fn eq_weighted_defect<E: Field>(xs: &[E], high: &[E], low: &[E], linear: boo
                 for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
                     let d = y - x;
                     E::acc_product(&mut a0, w, x.square() - x);
+                    E::acc_product(&mut a1, w, d * (x + x - E::ONE));
                     E::acc_product(&mut a2, w, d.square());
-                    if linear {
-                        E::acc_product(&mut a1, w, d * (x + x - E::ONE));
-                    }
                 }
                 let outer = high[u];
                 q[0] += outer * E::acc_value(a0);
+                q[1] += outer * E::acc_value(a1);
                 q[2] += outer * E::acc_value(a2);
-                if linear {
-                    q[1] += outer * E::acc_value(a1);
-                }
             }
             q
         },
         |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+    )
+}
+
+/// Per-block quadratic coefficients `S[b] = sum_t eq_sub(t) (hi[b, t] - lo[b, t])^2`
+/// for `b in 0..blocks`, where `eq_sub` is factored as `high[u] * low[v]`.
+pub fn eq_weighted_q2_blocks<E: Field>(xs: &[E], high: &[E], low: &[E], blocks: usize) -> Vec<E> {
+    let half = xs.len() / 2;
+    let sub_high = high.len();
+    let block = low.len();
+    assert_eq!(blocks * sub_high * block, half);
+    let (lo, hi) = xs.split_at(half);
+    let total_outer = blocks * sub_high;
+    par::map_reduce(
+        total_outer,
+        par::chunk_len(total_outer, MIN_CHUNK.div_ceil(block), 1),
+        || vec![E::ZERO; blocks],
+        |range| {
+            let mut sums = vec![E::ZERO; blocks];
+            for idx in range {
+                let b = idx / sub_high;
+                let u = idx % sub_high;
+                let base = idx * block;
+                let (xs_lo, xs_hi) = (&lo[base..][..block], &hi[base..][..block]);
+                let mut a2 = E::Acc::default();
+                for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
+                    let d = y - x;
+                    E::acc_product(&mut a2, w, d.square());
+                }
+                sums[b] += high[u] * E::acc_value(a2);
+            }
+            sums
+        },
+        |mut a, b| {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+            a
+        },
     )
 }
 

@@ -291,6 +291,18 @@ mod tests {
         }
         assert_eq!(eq_weighted_defect(&xs, &high, &low, true), q);
         assert_eq!(eq_weighted_defect(&xs, &high, &low, false), [q[0], Ext2::ZERO, q[2]]);
+        let sub_high = &high[..2];
+        let blocks = eq_weighted_q2_blocks(&xs, sub_high, &low, 2);
+        assert_eq!(blocks.len(), 2);
+        for (b, &got) in blocks.iter().enumerate() {
+            let mut want = Ext2::ZERO;
+            for i in 0..16 {
+                let w = sub_high[i / 8] * low[i % 8];
+                let d = xs[half + b * 16 + i] - xs[b * 16 + i];
+                want += w * d * d;
+            }
+            assert_eq!(got, want);
+        }
         // Contraction through selector bytes against i8 coefficients.
         let (groups, c_out, c_in, radix) = (3usize, 7usize, 2usize, 600usize);
         let sel = selector_bytes(groups * c_out.div_ceil(4) * c_in * radix, 8);
