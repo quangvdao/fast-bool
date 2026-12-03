@@ -962,3 +962,56 @@ fn dense_layer_i16_tiled(
         },
     );
 }
+
+
+/// Prepare padded ternary coefficient rows for x86 signed 16-bit dot products.
+/// The input magnitude bound also keeps each dot product within i32.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dense_layer_i16_chunks(
+    groups: usize, c_in: usize, c_out: usize, radix: usize,
+    coeffs: &[i8], input: &[i64], out: &mut [i64],
+    kernel: impl Fn(usize, usize, usize, &[i16], Range<usize>, &mut par::Columns<'_, i64>) + Sync,
+) {
+    let k = c_in * radix;
+    let bound = par::map_reduce(
+        input.len(),
+        par::chunk_len(input.len(), 1 << 14, 1),
+        || 0,
+        |range| {
+            input[range]
+                .iter()
+                .map(|x| x.unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        },
+        u64::max,
+    );
+    if bound > i16::MAX as u64 || (bound as u128) * (k as u128) >= 1 << 31 {
+        return crate::field::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out);
+    }
+    assert_eq!(coeffs.len(), groups * c_out * k);
+    let remaining = input.len() / (groups * c_in);
+    assert_eq!(input.len(), groups * c_in * remaining);
+    assert!(remaining.is_multiple_of(radix), "partial input block");
+    let next = remaining / radix;
+    assert_eq!(out.len(), groups * c_out * next);
+    let k_pad = k.next_multiple_of(32);
+    let mut c_mat = vec![0i16; groups * c_out * k_pad];
+    for g in 0..groups {
+        for o in 0..c_out {
+            let src = &coeffs[(g * c_out + o) * k..][..k];
+            let dst = &mut c_mat[(g * c_out + o) * k_pad..][..k];
+            for (d, &c) in dst.iter_mut().zip(src) {
+                *d = i16::from(c);
+            }
+        }
+    }
+    par::column_chunks(
+        out,
+        groups * c_out,
+        next,
+        par::chunk_len(next, 16, 4),
+        |range, columns| kernel(remaining, k, k_pad, &c_mat, range, columns),
+    );
+}

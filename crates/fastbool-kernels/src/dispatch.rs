@@ -294,6 +294,8 @@ pub fn dense_layer_i64(
         Backend::Avx512 => {
             crate::avx512::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out)
         }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 => crate::avx2::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out),
         _ => field::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out),
     }
 }

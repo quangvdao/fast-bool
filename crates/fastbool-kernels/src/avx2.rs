@@ -186,3 +186,69 @@ unsafe fn count_words<const MASKED: bool>(x: &[u64], y: &[u64], inactive: &[u64]
     }
     total
 }
+
+pub(crate) fn dense_layer_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i64],
+    out: &mut [i64],
+) {
+    crate::field::dense_layer_i16_chunks(
+        groups,
+        c_in,
+        c_out,
+        radix,
+        coeffs,
+        input,
+        out,
+        |remaining, k, stride, coeffs, range, columns| {
+            let mut tile = vec![0i16; 4 * stride];
+            for g in 0..groups {
+                for first in (range.clone()).step_by(4) {
+                    let width = (range.end - first).min(4);
+                    for (offset, row) in tile.chunks_exact_mut(stride).take(width).enumerate() {
+                        for (i, dst) in row[..k].chunks_exact_mut(radix).enumerate() {
+                            let at = (g * c_in + i) * remaining + (first + offset) * radix;
+                            for (d, &v) in dst.iter_mut().zip(&input[at..at + radix]) {
+                                *d = v as i16;
+                            }
+                        }
+                    }
+                    for o in g * c_out..(g + 1) * c_out {
+                        let c = &coeffs[o * stride..][..stride];
+                        // SAFETY: Dispatch verified AVX2. All four rows include the zero padding.
+                        let sums = unsafe { dense_dot4(c, &tile) };
+                        columns.row(o)[first - range.start..][..width]
+                            .copy_from_slice(&sums[..width]);
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// VPMADDWD accumulates adjacent pairs of signed products into i32 lanes.
+#[target_feature(enable = "avx2")]
+unsafe fn dense_dot4(coeffs: &[i16], tile: &[i16]) -> [i64; 4] {
+    let mut sums = [_mm256_setzero_si256(); 4];
+    let rows = tile.as_chunks::<16>().0;
+    let vectors = coeffs.len() / 16;
+    for (i, c) in coeffs.as_chunks::<16>().0.iter().enumerate() {
+        // SAFETY: Each array contains 16 i16 values for one unaligned load.
+        let c = unsafe { _mm256_loadu_si256(c.as_ptr().cast()) };
+        for (r, sum) in sums.iter_mut().enumerate() {
+            let row = &rows[r * vectors + i];
+            // SAFETY: row contains 32 bytes.
+            let x = unsafe { _mm256_loadu_si256(row.as_ptr().cast()) };
+            *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(c, x));
+        }
+    }
+    sums.map(|s| {
+        // SAFETY: The vector contains eight initialized i32 lanes.
+        let lanes: [i32; 8] = unsafe { std::mem::transmute(s) };
+        i64::from(lanes.into_iter().sum::<i32>())
+    })
+}
