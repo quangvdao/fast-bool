@@ -901,8 +901,11 @@ fn eval_cubic<E: Field>(c: [E; 4], x: E) -> E {
 }
 
 /// Absorb the length and commitment before `tau` is drawn.
-fn begin(log_n: usize, commitment: &[u8], transcript: &mut impl Transcript) {
-    transcript.absorb(b"baseline-parameters", &(log_n as u64).to_le_bytes());
+/// Absorb `log_n`, the field and the commitment.
+fn begin<P: Prime>(log_n: usize, commitment: &[u8], transcript: &mut impl Transcript) {
+    let mut bound = (log_n as u64).to_le_bytes().to_vec();
+    bound.extend_from_slice(&crate::field_tag::<P>());
+    transcript.absorb(b"baseline-parameters", &bound);
     transcript.absorb(b"commitment", commitment);
 }
 
@@ -1103,7 +1106,9 @@ fn prove_patterns_with<P: Prime, Pt: Pattern>(
     telescope_depth: usize,
 ) -> Result<(BaselineProof<P>, OpeningClaim<P::E>), Error> {
     let k = Pt::ROUNDS;
-    check_length(1 << log_n, k)?;
+    let n =
+        crate::pow2(log_n).ok_or_else(|| Error::Input(format!("log_n = {log_n} is too large")))?;
+    check_length(n, k)?;
     if patterns.len() != 1 << (log_n - k) {
         return Err(Error::Input("patterns do not match the length".into()));
     }
@@ -1113,7 +1118,7 @@ fn prove_patterns_with<P: Prime, Pt: Pattern>(
         0
     };
     let (mut state, sub_h) = timings.time("startup", || {
-        begin(log_n, commitment, transcript);
+        begin::<P>(log_n, commitment, transcript);
         let tau = transcript.challenge_vector::<P::F, P::E>(b"baseline-tau", log_n);
         let (h, sub_h) = histogram_split(&patterns, &tau[k..], telescope_depth);
         let mut state = Rounds {
@@ -1257,7 +1262,7 @@ pub fn prove_dense<P: Prime>(
         return Err(Error::Input("witness length must be a power of two".into()));
     }
     let log_n = n.trailing_zeros() as usize;
-    begin(log_n, commitment, transcript);
+    begin::<P>(log_n, commitment, transcript);
     let tau = transcript.challenge_vector::<P::F, P::E>(b"baseline-tau", log_n);
     let mut state = Rounds {
         tau,
@@ -1280,13 +1285,19 @@ pub fn verify_reduction<P: Prime>(
     proof: &BaselineProof<P>,
     transcript: &mut impl Transcript,
 ) -> Result<OpeningClaim<P::E>, Error> {
+    // The prover needs n >= 2; accept no proof the prover cannot make.
+    if log_n == 0 {
+        return Err(Error::Input(
+            "the baseline zero-check needs log_n >= 1".into(),
+        ));
+    }
     if proof.rounds.len() != log_n {
         return Err(Error::ProofShape(format!(
             "{} rounds, expected {log_n}",
             proof.rounds.len()
         )));
     }
-    begin(log_n, commitment, transcript);
+    begin::<P>(log_n, commitment, transcript);
     let tau = transcript.challenge_vector::<P::F, P::E>(b"baseline-tau", log_n);
     let mut claim = P::E::ZERO;
     let mut eq = P::E::ONE;
@@ -1312,6 +1323,50 @@ mod tests {
     use super::*;
     use crate::transcript::Shake256Transcript;
     use fastbool_field::{P128, P64};
+
+    #[test]
+    fn oversized_log_n_is_an_input_error_not_a_panic() {
+        // 2^64 overflows usize; 2^76 used to wrap to 2^12 in release builds
+        // and pass the length check.
+        for log_n in [64, 76, usize::MAX] {
+            let result = prove_patterns_timed::<P64, u8>(
+                Vec::new(),
+                log_n,
+                b"c",
+                &mut Shake256Transcript::new(b"t"),
+                &mut Timings::default(),
+            );
+            assert!(matches!(result, Err(Error::Input(_))), "log_n {log_n}");
+        }
+    }
+
+    #[test]
+    fn verifier_rejects_log_n_zero_like_the_prover() {
+        let proof = BaselineProof::<P64> {
+            rounds: Vec::new(),
+            terminal: <P64 as Prime>::E::ZERO,
+        };
+        let result = verify_reduction::<P64>(0, b"c", &proof, &mut Shake256Transcript::new(b"t"));
+        assert!(matches!(result, Err(Error::Input(_))));
+        let witness = Witness::<<P64 as Prime>::F>::Values(vec![<P64 as Prime>::F::ZERO]);
+        assert!(
+            prove_reduction::<P64>(&witness, b"c", &mut Shake256Transcript::new(b"t")).is_err()
+        );
+    }
+
+    #[test]
+    fn transcript_binds_the_field() {
+        let seed = |t: &mut Shake256Transcript| {
+            let mut out = [0u8; 32];
+            t.challenge_bytes(b"x", &mut out);
+            out
+        };
+        let mut a = Shake256Transcript::new(b"t");
+        begin::<P64>(10, b"c", &mut a);
+        let mut b = Shake256Transcript::new(b"t");
+        begin::<P128>(10, b"c", &mut b);
+        assert_ne!(seed(&mut a), seed(&mut b));
+    }
 
     /// The pair round and the materialized table give the same proof.
     fn pair_round_matches<P: Prime, Pt: Pattern>(log_n: usize, from: impl Fn(u64) -> Pt) {

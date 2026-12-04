@@ -259,7 +259,7 @@ fn run<P: Prime>(
     check: bool,
     packed: bool,
 ) -> Result<Run, String> {
-    let log_n = params.log_n;
+    let log_n = params.log_n();
     let source = if packed {
         Source::Packed(
             BitVec::from_words(source_words(log_n, seed), 1 << log_n)
@@ -418,8 +418,8 @@ fn bench<P: Prime>(args: &Args, rustc: &str) -> Result<(), String> {
     let path = format!("{}/{}/n{}.json", args.params_dir, args.prime, args.log_n);
     let json = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let params = Parameters::from_json::<P::F>(&json).map_err(|e| e.to_string())?;
-    if params.log_n != args.log_n {
-        return Err(format!("{path} is for log_n = {}", params.log_n));
+    if params.log_n() != args.log_n {
+        return Err(format!("{path} is for log_n = {}", params.log_n()));
     }
     let threads = par::threads();
     if args.memory {

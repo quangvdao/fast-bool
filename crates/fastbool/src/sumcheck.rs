@@ -43,7 +43,8 @@ use fastbool_kernels::{dispatch, field};
 /// Equality weights of `point`, most significant coordinate first:
 /// `out[i] = prod_j (r_j if bit j of i else 1 - r_j)`, bit 0 the top bit.
 pub fn eq_table<E: Field>(point: &[E]) -> Vec<E> {
-    let mut out = Vec::with_capacity(1 << point.len());
+    let size = crate::pow2(point.len()).expect("eq_table: 2^point.len() overflows usize");
+    let mut out = Vec::with_capacity(size);
     out.push(E::ONE);
     for &r in point {
         let len = out.len();
@@ -367,9 +368,16 @@ pub struct Proof<P: Prime, C: crate::Commitment<P>> {
     pub opening: C::Opening,
 }
 
-/// Absorb the parameters and commitment, and draw the projection seed.
-fn begin(parameters: &Parameters, commitment: &[u8], transcript: &mut impl Transcript) -> [u8; 32] {
-    transcript.absorb(b"fastbool-parameters", &parameters.encode());
+/// Absorb the parameters, the field and the commitment, then draw the
+/// projection seed.
+fn begin<P: Prime>(
+    parameters: &Parameters,
+    commitment: &[u8],
+    transcript: &mut impl Transcript,
+) -> [u8; 32] {
+    let mut bound = parameters.encode();
+    bound.extend_from_slice(&crate::field_tag::<P>());
+    transcript.absorb(b"fastbool-parameters", &bound);
     transcript.absorb(b"commitment", commitment);
     let mut seed = [0u8; 32];
     transcript.challenge_bytes(b"projection-seed", &mut seed);
@@ -409,7 +417,7 @@ pub fn prove_reduction_timed<P: Prime>(
 ) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
     parameters.validate::<P::F>()?;
     let projection = timings.time("sample", || {
-        let seed = begin(parameters, commitment, transcript);
+        let seed = begin::<P>(parameters, commitment, transcript);
         Projection::sample(parameters, seed)
     })?;
     let forward = timings.time("forward", || -> Result<_, Error> {
@@ -477,7 +485,7 @@ pub fn verify_reduction_timed<P: Prime>(
                 parameters.log_n
             )));
         }
-        Ok(begin(parameters, commitment, transcript))
+        Ok(begin::<P>(parameters, commitment, transcript))
     })?;
     let projection = timings.time("sample", || Projection::sample(parameters, seed))?;
     timings.time("rest", || {
@@ -562,4 +570,22 @@ pub fn verify<P: Prime, C: crate::Commitment<P>>(
 /// `E` from a base-field element; a convenience for callers.
 pub fn lift<P: Prime>(x: P::F) -> P::E {
     <P::E as From<P::F>>::from(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::Shake256Transcript;
+    use fastbool_field::{P128, P64};
+
+    #[test]
+    fn projection_seed_binds_the_field() {
+        let params = Parameters::balanced(20).unwrap();
+        let mut a = Shake256Transcript::new(b"t");
+        let mut b = Shake256Transcript::new(b"t");
+        assert_ne!(
+            begin::<P64>(&params, b"c", &mut a),
+            begin::<P128>(&params, b"c", &mut b)
+        );
+    }
 }

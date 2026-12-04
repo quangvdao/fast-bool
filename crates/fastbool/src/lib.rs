@@ -86,3 +86,21 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// `2^k`, or `None` when it does not fit in a `usize`.
+pub(crate) fn pow2(k: usize) -> Option<usize> {
+    u32::try_from(k).ok().and_then(|k| 1usize.checked_shl(k))
+}
+
+/// Length of [`field_tag`].
+pub(crate) const FIELD_TAG_BYTES: usize = 24;
+
+/// Bytes that bind the fields of `P` into a transcript: the base field's
+/// modulus and the challenge field's extension degree.
+pub(crate) fn field_tag<P: fastbool_field::Prime>() -> [u8; FIELD_TAG_BYTES] {
+    use fastbool_field::{ExtensionField, PrimeField};
+    let mut tag = [0u8; FIELD_TAG_BYTES];
+    tag[..16].copy_from_slice(&<P::F as PrimeField>::MODULUS.to_le_bytes());
+    tag[16..].copy_from_slice(&(<P::E as ExtensionField<P::F>>::DEGREE as u64).to_le_bytes());
+    tag
+}

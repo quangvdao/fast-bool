@@ -190,7 +190,7 @@ impl Projection {
         point: &[E],
         lambda: &[E],
     ) -> Result<E, Error> {
-        if 1usize << point.len() != self.n() {
+        if crate::pow2(point.len()) != Some(self.n()) {
             return Err(Error::Input("point length does not match n".into()));
         }
         let top = self.cores.last().expect("at least one core");
@@ -274,6 +274,20 @@ mod tests {
 
     fn ext(i: u64) -> Ext2 {
         Ext2::new(Fp64::from_u64(3 + 7 * i), Fp64::from_u64(11 + i))
+    }
+
+    #[test]
+    fn weight_eval_rejects_a_point_too_long_for_usize() {
+        let p = Parameters::balanced(8).unwrap();
+        let pi = Projection::sample(&p, [1; 32]).unwrap();
+        let lambda = vec![Ext2::ZERO; p.outputs()];
+        for len in [64, 65] {
+            let point = vec![Ext2::ZERO; len];
+            assert!(matches!(
+                pi.weight_eval::<Fp64, Ext2>(&point, &lambda),
+                Err(Error::Input(_))
+            ));
+        }
     }
 
     #[test]

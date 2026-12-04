@@ -14,7 +14,15 @@
 //! [`Parameters::validate`] rechecks, with exact integers, every inequality
 //! that involves `n`, the cap or the modulus, including the per-stage
 //! no-overflow bound. The certificate's lower-tail bound is checked where the
-//! certificate is loaded (`fastbool_params::Certificate::check`).
+//! certificate is loaded (`fastbool_params::Certificate::check`), so the
+//! fields are private: every `Parameters` comes from one of the three
+//! constructors above, and a host cannot pair a certified topology with an
+//! uncertified `rho_grid_exponent`:
+//!
+//! ```compile_fail
+//! let mut p = fastbool::Parameters::balanced(20).unwrap();
+//! p.certificate.rho_grid_exponent = 10_000;
+//! ```
 use crate::Error;
 use fastbool_field::PrimeField;
 use num_bigint::BigUint;
@@ -71,19 +79,19 @@ pub const BALANCED_CERTIFICATE: Certificate = Certificate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parameters {
     /// `n = 2^log_n`.
-    pub log_n: usize,
+    pub(crate) log_n: usize,
     /// Independent projection groups `g`.
-    pub groups: usize,
+    pub(crate) groups: usize,
     /// Output width of each core, first core first.
-    pub widths: Vec<usize>,
+    pub(crate) widths: Vec<usize>,
     /// Address radix of each core, a power of two; the product is `n`.
-    pub radices: Vec<usize>,
+    pub(crate) radices: Vec<usize>,
     /// Exact bound on each group's centered squared output norm.
-    pub cap: u128,
+    pub(crate) cap: u128,
     /// Certificate constants for [`Parameters::validate`].
-    pub certificate: Certificate,
+    pub(crate) certificate: Certificate,
     /// SHA-256 of the params file these parameters came from, if any.
-    pub source: Option<[u8; 32]>,
+    pub(crate) source: Option<[u8; 32]>,
 }
 
 fn param_error(e: impl std::fmt::Display) -> Error {
@@ -129,7 +137,7 @@ impl Parameters {
     }
 
     /// Convert parameters sized by `fastbool-params`.
-    pub fn from_sized(p: &fastbool_params::Parameters) -> Result<Self, Error> {
+    fn from_sized(p: &fastbool_params::Parameters) -> Result<Self, Error> {
         let cap = u128::try_from(&p.cap).map_err(|_| param_error("cap exceeds 128 bits"))?;
         let parameters = Self {
             log_n: p.log_n as usize,
@@ -172,6 +180,36 @@ impl Parameters {
         parameters.validate::<F>()?;
         parameters.source = Some(hash);
         Ok(parameters)
+    }
+
+    /// `log_n`, where `n = 2^log_n`.
+    pub fn log_n(&self) -> usize {
+        self.log_n
+    }
+
+    /// Independent projection groups `g`.
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+
+    /// Output width of each core, first core first.
+    pub fn widths(&self) -> &[usize] {
+        &self.widths
+    }
+
+    /// Address radix of each core, a power of two; the product is `n`.
+    pub fn radices(&self) -> &[usize] {
+        &self.radices
+    }
+
+    /// Exact bound on each group's centered squared output norm.
+    pub fn cap(&self) -> u128 {
+        self.cap
+    }
+
+    /// Certificate constants for [`Parameters::validate`].
+    pub fn certificate(&self) -> &Certificate {
+        &self.certificate
     }
 
     /// SHA-256 of the source params file, bound into [`Parameters::encode`].

@@ -173,7 +173,7 @@ fn tampering<P: Prime>(log_n: usize) {
     for extreme in [i32::MAX, i32::MIN] {
         let mut bad = proof.clone();
         bad.reduction.outputs[params.outputs() - 1] = extreme;
-        let last_group = params.groups - 1;
+        let last_group = params.groups() - 1;
         assert_eq!(check(&bad), Err(Error::NormTooLarge { group: last_group }));
     }
     let mut bad = proof.clone();
@@ -268,7 +268,7 @@ fn to_bytes(bits: &BitVec) -> Vec<u8> {
 /// check that the verifier accepts and the claim opens to the source.
 fn json_round_trip<P: Prime>(json: &[u8]) {
     let params = Parameters::from_json::<P::F>(json).unwrap();
-    assert_eq!(params.log_n, 20);
+    assert_eq!(params.log_n(), 20);
     let bits = random_bits(20, 33);
     let bytes = to_bytes(&bits);
     let mut timings = fastbool::Timings::default();

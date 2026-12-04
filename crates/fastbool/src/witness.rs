@@ -103,7 +103,11 @@ impl<F: PrimeField> Witness<F> {
     /// The multilinear extension at `point` (most significant bit first),
     /// by folding a full table. O(n); for tests and the mock commitment.
     pub fn evaluate<E: ExtensionField<F>>(&self, point: &[E]) -> E {
-        assert_eq!(self.len(), 1usize << point.len());
+        assert_eq!(
+            crate::pow2(point.len()),
+            Some(self.len()),
+            "point length does not match the witness"
+        );
         let mut table: Vec<E> = (0..self.len()).map(|i| E::from(self.value(i))).collect();
         for &r in point {
             crate::sumcheck::fold_top(&mut table, r);

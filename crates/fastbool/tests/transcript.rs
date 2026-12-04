@@ -1,5 +1,6 @@
 //! The SHAKE256 transcript's outputs, pinned to the values of the
-//! implementation before the transcript became a trait, and the I/O
+//! implementation before the transcript became a trait (the proof digests
+//! were re-pinned when the parameter absorbs began binding the field), and the I/O
 //! patterns checked against the calls the protocols make.
 use fastbool::baseline;
 use fastbool::field::{Ext2, ExtensionField, Field, Fp128, Fp64, Prime, PrimeField, P128, P64};
@@ -108,21 +109,21 @@ fn shake256_proofs_are_pinned() {
     assert_eq!(
         fastbool_digest::<P64>(),
         pair(
-            "3a248f52a4102461685fa869ea0fdbb1",
-            "0240908354fd5705a5a9152d264cddd4"
+            "3850c204ed8c636d051df79bdc653206",
+            "8f1d6b5e5d54008ca0bde1df2e7bd25f"
         )
     );
     assert_eq!(
         fastbool_digest::<P128>(),
         pair(
-            "49a0f90c8c91901e139bedfccc350129",
-            "31f7a78c15cf811226c4267ad0a5c675"
+            "839fac3218c6a31acbcc44c888b65d50",
+            "ed32e00d40cb7affccb6975bc00354ef"
         )
     );
-    assert_eq!(baseline_digest::<P64>(), "a7658bb328225a4273532ed934fda597");
+    assert_eq!(baseline_digest::<P64>(), "aacd3bcf4990b0a29ff6b9d8b4ea70d6");
     assert_eq!(
         baseline_digest::<P128>(),
-        "bf517593b2ac5d18b2aef41bd036237b"
+        "26e2887ccdf0610899a1e18d262bb630"
     );
 }
 

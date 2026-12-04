@@ -79,7 +79,10 @@ impl IoPattern {
     pub fn fastbool<P: Prime>(parameters: &Parameters, commitment_bytes: usize) -> Self {
         let element = <P::E as Field>::ENCODED_BYTES;
         let mut p = Self::new::<P>();
-        p.absorb(b"fastbool-parameters", parameters.encode().len());
+        p.absorb(
+            b"fastbool-parameters",
+            parameters.encode().len() + crate::FIELD_TAG_BYTES,
+        );
         p.absorb(b"commitment", commitment_bytes);
         p.operations.push(Operation::ChallengeBytes {
             label: b"projection-seed",
@@ -103,7 +106,7 @@ impl IoPattern {
     pub fn baseline<P: Prime>(log_n: usize, commitment_bytes: usize) -> Self {
         let element = <P::E as Field>::ENCODED_BYTES;
         let mut p = Self::new::<P>();
-        p.absorb(b"baseline-parameters", 8);
+        p.absorb(b"baseline-parameters", 8 + crate::FIELD_TAG_BYTES);
         p.absorb(b"commitment", commitment_bytes);
         p.challenges(b"baseline-tau", log_n);
         for _ in 0..log_n {
