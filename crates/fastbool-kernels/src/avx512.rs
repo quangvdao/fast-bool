@@ -273,6 +273,25 @@ unsafe fn reduce_add_u64(v: __m512i) -> u64 {
     _mm_cvtsi128_si64(_mm_add_epi64(s128, hi64)) as u64
 }
 
+/// Horizontal sum of four ZMM registers of eight 64-bit lanes each, in parallel.
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn reduce_add_4_u64(v0: __m512i, v1: __m512i, v2: __m512i, v3: __m512i) -> [u64; 4] {
+    let a0 = _mm256_add_epi64(_mm512_castsi512_si256(v0), _mm512_extracti64x4_epi64(v0, 1));
+    let a1 = _mm256_add_epi64(_mm512_castsi512_si256(v1), _mm512_extracti64x4_epi64(v1, 1));
+    let a2 = _mm256_add_epi64(_mm512_castsi512_si256(v2), _mm512_extracti64x4_epi64(v2, 1));
+    let a3 = _mm256_add_epi64(_mm512_castsi512_si256(v3), _mm512_extracti64x4_epi64(v3, 1));
+    let s01 = _mm256_add_epi64(_mm256_unpacklo_epi64(a0, a1), _mm256_unpackhi_epi64(a0, a1));
+    let s23 = _mm256_add_epi64(_mm256_unpacklo_epi64(a2, a3), _mm256_unpackhi_epi64(a2, a3));
+    let lo = _mm256_permute2x128_si256::<0x20>(s01, s23);
+    let hi = _mm256_permute2x128_si256::<0x31>(s01, s23);
+    let res = _mm256_add_epi64(lo, hi);
+    let mut out = [0u64; 4];
+    // SAFETY: `out` is 32 valid bytes.
+    unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), res) };
+    out
+}
+
 /// `R x S` grid of `popcount((x & !inactive) ^ negative)` over `len` words
 /// using AVX-512 `vpternlogq` (0x9A) + `vpopcntq` + `vpaddq`.
 ///
@@ -306,9 +325,18 @@ unsafe fn first_layer_grid<const R: usize, const S: usize>(
         w += 8;
     }
     let mut counts = [[0u64; S]; R];
-    for r in 0..R {
-        for s in 0..S {
-            counts[r][s] = reduce_add_u64(acc[r][s]);
+    if S == 8 {
+        for r in 0..R {
+            let lo = reduce_add_4_u64(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+            let hi = reduce_add_4_u64(acc[r][4], acc[r][5], acc[r][6], acc[r][7]);
+            counts[r][0..4].copy_from_slice(&lo);
+            counts[r][4..8].copy_from_slice(&hi);
+        }
+    } else {
+        for r in 0..R {
+            for s in 0..S {
+                counts[r][s] = reduce_add_u64(acc[r][s]);
+            }
         }
     }
     while w < len {
@@ -1469,6 +1497,45 @@ pub fn prefix_contract_signed_chunk<E: Field>(
 }
 
 #[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn emit_signed_vec8<E: Field>(
+    s0: __m512i,
+    s1: __m512i,
+    s2: __m512i,
+    s3: __m512i,
+    sp: __m512i,
+    h: &mut par::Sink<'_, E>,
+) {
+    let mut b0 = [0i64; 8];
+    let mut b1 = [0i64; 8];
+    let mut b2 = [0i64; 8];
+    let mut b3 = [0i64; 8];
+    let mut bp = [0i64; 8];
+    // SAFETY: local arrays hold 8 `i64`s (64 bytes).
+    unsafe {
+        _mm512_storeu_si512(b0.as_mut_ptr().cast(), s0);
+        _mm512_storeu_si512(b1.as_mut_ptr().cast(), s1);
+        _mm512_storeu_si512(b2.as_mut_ptr().cast(), s2);
+        _mm512_storeu_si512(b3.as_mut_ptr().cast(), s3);
+        _mm512_storeu_si512(bp.as_mut_ptr().cast(), sp);
+    }
+    for k in 0..8 {
+        let bias = bp[k] << 31;
+        let raw = [b0[k] + bias, b1[k] + bias, b2[k] + bias, b3[k] + bias];
+        let mut pos = [0u64; 4];
+        let mut neg = [0u64; 4];
+        for i in 0..4 {
+            if raw[i] >= 0 {
+                pos[i] = raw[i] as u64;
+            } else {
+                neg[i] = raw[i].unsigned_abs();
+            }
+        }
+        h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
+    }
+}
+
+#[target_feature(enable = "avx512f")]
 unsafe fn prefix_contract_signed_inner<E: Field>(
     prefix: &[i64],
     radix: usize,
@@ -1477,6 +1544,74 @@ unsafe fn prefix_contract_signed_inner<E: Field>(
     h: &mut par::Sink<'_, E>,
 ) {
     let tail = w_shifted.len();
+    if radix == 8 {
+        for ch in ch_range {
+            let mut s0 = _mm512_setzero_si512();
+            let mut s1 = _mm512_setzero_si512();
+            let mut s2 = _mm512_setzero_si512();
+            let mut s3 = _mm512_setzero_si512();
+            let mut sp = _mm512_setzero_si512();
+            // SAFETY: `prefix.len() == channels * tail * 8`.
+            let base = unsafe { prefix.as_ptr().add(ch * tail * 8) };
+            for (t, &ws) in w_shifted.iter().enumerate() {
+                // SAFETY: `t < tail`, so `t * 8 + 8 <= tail * 8`.
+                let p = unsafe { _mm512_loadu_si512(base.add(t * 8).cast()) };
+                let l0 = _mm512_set1_epi64(i64::from(ws[0]));
+                let l1 = _mm512_set1_epi64(i64::from(ws[1]));
+                let l2 = _mm512_set1_epi64(i64::from(ws[2]));
+                let l3 = _mm512_set1_epi64(i64::from(ws[3]));
+                sp = _mm512_add_epi64(sp, p);
+                s0 = _mm512_add_epi64(s0, _mm512_mul_epi32(l0, p));
+                s1 = _mm512_add_epi64(s1, _mm512_mul_epi32(l1, p));
+                s2 = _mm512_add_epi64(s2, _mm512_mul_epi32(l2, p));
+                s3 = _mm512_add_epi64(s3, _mm512_mul_epi32(l3, p));
+            }
+            emit_signed_vec8(s0, s1, s2, s3, sp, h);
+        }
+        return;
+    }
+    if radix == 16 {
+        for ch in ch_range {
+            let mut s0a = _mm512_setzero_si512();
+            let mut s1a = _mm512_setzero_si512();
+            let mut s2a = _mm512_setzero_si512();
+            let mut s3a = _mm512_setzero_si512();
+            let mut spa = _mm512_setzero_si512();
+            let mut s0b = _mm512_setzero_si512();
+            let mut s1b = _mm512_setzero_si512();
+            let mut s2b = _mm512_setzero_si512();
+            let mut s3b = _mm512_setzero_si512();
+            let mut spb = _mm512_setzero_si512();
+            // SAFETY: `prefix.len() == channels * tail * 16`.
+            let base = unsafe { prefix.as_ptr().add(ch * tail * 16) };
+            for (t, &ws) in w_shifted.iter().enumerate() {
+                // SAFETY: `t < tail`, so `t * 16 + 16 <= tail * 16`.
+                let (pa, pb) = unsafe {
+                    (
+                        _mm512_loadu_si512(base.add(t * 16).cast()),
+                        _mm512_loadu_si512(base.add(t * 16 + 8).cast()),
+                    )
+                };
+                let l0 = _mm512_set1_epi64(i64::from(ws[0]));
+                let l1 = _mm512_set1_epi64(i64::from(ws[1]));
+                let l2 = _mm512_set1_epi64(i64::from(ws[2]));
+                let l3 = _mm512_set1_epi64(i64::from(ws[3]));
+                spa = _mm512_add_epi64(spa, pa);
+                s0a = _mm512_add_epi64(s0a, _mm512_mul_epi32(l0, pa));
+                s1a = _mm512_add_epi64(s1a, _mm512_mul_epi32(l1, pa));
+                s2a = _mm512_add_epi64(s2a, _mm512_mul_epi32(l2, pa));
+                s3a = _mm512_add_epi64(s3a, _mm512_mul_epi32(l3, pa));
+                spb = _mm512_add_epi64(spb, pb);
+                s0b = _mm512_add_epi64(s0b, _mm512_mul_epi32(l0, pb));
+                s1b = _mm512_add_epi64(s1b, _mm512_mul_epi32(l1, pb));
+                s2b = _mm512_add_epi64(s2b, _mm512_mul_epi32(l2, pb));
+                s3b = _mm512_add_epi64(s3b, _mm512_mul_epi32(l3, pb));
+            }
+            emit_signed_vec8(s0a, s1a, s2a, s3a, spa, h);
+            emit_signed_vec8(s0b, s1b, s2b, s3b, spb, h);
+        }
+        return;
+    }
     let vecs = radix / 8;
     let mut s0 = vec![_mm512_setzero_si512(); vecs];
     let mut s1 = vec![_mm512_setzero_si512(); vecs];

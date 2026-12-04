@@ -2402,6 +2402,332 @@ unsafe fn pair_fold_q2_split16_fp128(
     Fp128::acc_value(tot)
 }
 
+/// Vectorized Baseline Round 3 `s_blocks` inner block using the 256-entry
+/// L1D-resident table for 8-bit patterns (and 4-round `histogram_round_q` `j = 3`).
+pub fn pair_q2_u8_block<E: Field>(ls: &[u8], hs: &[u8], low: &[E], table: &[E; 256]) -> E {
+    let n = low.len();
+    assert!(ls.len() == n && hs.len() == n);
+    if TypeId::of::<E>() == TypeId::of::<Ext2>() {
+        // SAFETY: `TypeId` confirmed `E == Ext2` and the caller checked IFMA support.
+        unsafe {
+            let low = std::slice::from_raw_parts(low.as_ptr().cast::<Ext2>(), n);
+            let table: &[Ext2; 256] = &*(table.as_ptr().cast());
+            let v = pair_q2_u8_ext2(ls, hs, low, table);
+            *(&raw const v).cast::<E>()
+        }
+    } else if TypeId::of::<E>() == TypeId::of::<Fp128>() {
+        // SAFETY: `TypeId` confirmed `E == Fp128` and the caller checked IFMA support.
+        unsafe {
+            let low = std::slice::from_raw_parts(low.as_ptr().cast::<Fp128>(), n);
+            let table: &[Fp128; 256] = &*(table.as_ptr().cast());
+            let v = pair_q2_u8_fp128(ls, hs, low, table);
+            *(&raw const v).cast::<E>()
+        }
+    } else {
+        unreachable!("called only when enabled_for::<E>()")
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+unsafe fn pair_q2_u8_ext2(ls: &[u8], hs: &[u8], low: &[Ext2], table: &[Ext2; 256]) -> Ext2 {
+    let n = low.len();
+    let lsp = ls.as_ptr();
+    let hsp = hs.as_ptr();
+    let tp = table.as_ptr().cast::<u64>();
+    let wp = low.as_ptr().cast::<u64>();
+    let mut tot = Ext2Acc::default();
+    let mut i = 0;
+    while i + 8 <= n {
+        let end = (i + 1024).min(n & !7);
+        let mut acc = Ext2ProdAcc::zero();
+        while i < end {
+            // SAFETY: `i + 8 <= n` and u8 indices < 256.
+            let ((ha, hb), (la, lb), (w0, w1)) = unsafe {
+                let mut l_id = [0usize; 8];
+                let mut h_id = [0usize; 8];
+                for j in 0..8 {
+                    l_id[j] = usize::from(*lsp.add(i + j));
+                    h_id[j] = usize::from(*hsp.add(i + j));
+                }
+                (
+                    gather8_raw(tp, h_id),
+                    gather8_raw(tp, l_id),
+                    load8_pairs(wp.add(2 * i)),
+                )
+            };
+            let da = sub_fp64(ha, la);
+            let db = sub_fp64(hb, lb);
+            let ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+            let od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+            let d0 = _mm512_permutex2var_epi64(da, ev, db);
+            let d1 = _mm512_permutex2var_epi64(da, od, db);
+            let (s0, s1) = square8_ext2(d0, d1);
+            acc.add_product(w0, w1, s0, s1);
+            i += 8;
+        }
+        acc.flush_into(&mut tot);
+    }
+    while i < n {
+        let d = table[usize::from(hs[i])] - table[usize::from(ls[i])];
+        Ext2::acc_product(&mut tot, low[i], d.square());
+        i += 1;
+    }
+    Ext2::acc_value(tot)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+unsafe fn pair_q2_u8_fp128(ls: &[u8], hs: &[u8], low: &[Fp128], table: &[Fp128; 256]) -> Fp128 {
+    let n = low.len();
+    let lsp = ls.as_ptr();
+    let hsp = hs.as_ptr();
+    let tp = table.as_ptr().cast::<u64>();
+    let wp = low.as_ptr().cast::<u64>();
+    let mut tot = Fp128Acc::default();
+    let mut i = 0;
+    while i + 8 <= n {
+        let end = (i + 1024).min(n & !7);
+        let mut acc = Fp128IfmaAcc::zero();
+        while i < end {
+            // SAFETY: `i + 8 <= n` and u8 indices < 256.
+            let ((hl, hh), (ll, lh), (w_l, w_h)) = unsafe {
+                let mut l_id = [0usize; 8];
+                let mut h_id = [0usize; 8];
+                for j in 0..8 {
+                    l_id[j] = usize::from(*lsp.add(i + j));
+                    h_id[j] = usize::from(*hsp.add(i + j));
+                }
+                (
+                    gather8_table(tp, h_id),
+                    gather8_table(tp, l_id),
+                    load8_pairs(wp.add(2 * i)),
+                )
+            };
+            let (d_l, d_h) = sub_fp128(hl, hh, ll, lh);
+            let (s0, s1, s2) = square8_fp128_limbs(d_l, d_h);
+            acc.add_product_limbs(w_l, w_h, s0, s1, s2);
+            i += 8;
+        }
+        acc.flush_into(&mut tot);
+    }
+    while i < n {
+        let d = table[usize::from(hs[i])] - table[usize::from(ls[i])];
+        Fp128::acc_product(&mut tot, low[i], d.square());
+        i += 1;
+    }
+    Fp128::acc_value(tot)
+}
+
+/// Vectorized Baseline Round 3->4 fused `xs` creation + Round 4 `eq_q2` inner
+/// block for 8-bit patterns.
+#[allow(clippy::too_many_arguments)]
+pub fn pair_fold_q2_u8_block<E: Field>(
+    l0s: &[u8],
+    h0s: &[u8],
+    l1s: &[u8],
+    h1s: &[u8],
+    low: &[E],
+    left: &[E; 256],
+    right: &[E; 256],
+    xlo: &mut par::Sink<'_, E>,
+    xhi: &mut par::Sink<'_, E>,
+) -> E {
+    let n = low.len();
+    assert!(l0s.len() == n && h0s.len() == n && l1s.len() == n && h1s.len() == n);
+    if TypeId::of::<E>() == TypeId::of::<Ext2>() {
+        let dst0 = xlo.spare_ptr_mut(n).cast::<Ext2>();
+        let dst1 = xhi.spare_ptr_mut(n).cast::<Ext2>();
+        // SAFETY: `TypeId` confirmed `E == Ext2` and sinks have room for `n` elements.
+        unsafe {
+            let low = std::slice::from_raw_parts(low.as_ptr().cast::<Ext2>(), n);
+            let left: &[Ext2; 256] = &*(left.as_ptr().cast());
+            let right: &[Ext2; 256] = &*(right.as_ptr().cast());
+            let v = pair_fold_q2_u8_ext2(l0s, h0s, l1s, h1s, low, left, right, dst0, dst1);
+            xlo.advance(n);
+            xhi.advance(n);
+            *(&raw const v).cast::<E>()
+        }
+    } else if TypeId::of::<E>() == TypeId::of::<Fp128>() {
+        let dst0 = xlo.spare_ptr_mut(n).cast::<Fp128>();
+        let dst1 = xhi.spare_ptr_mut(n).cast::<Fp128>();
+        // SAFETY: `TypeId` confirmed `E == Fp128` and sinks have room for `n` elements.
+        unsafe {
+            let low = std::slice::from_raw_parts(low.as_ptr().cast::<Fp128>(), n);
+            let left: &[Fp128; 256] = &*(left.as_ptr().cast());
+            let right: &[Fp128; 256] = &*(right.as_ptr().cast());
+            let v = pair_fold_q2_u8_fp128(l0s, h0s, l1s, h1s, low, left, right, dst0, dst1);
+            xlo.advance(n);
+            xhi.advance(n);
+            *(&raw const v).cast::<E>()
+        }
+    } else {
+        unreachable!("called only when enabled_for::<E>()")
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pair_fold_q2_u8_ext2(
+    l0s: &[u8],
+    h0s: &[u8],
+    l1s: &[u8],
+    h1s: &[u8],
+    low: &[Ext2],
+    left: &[Ext2; 256],
+    right: &[Ext2; 256],
+    dst0: *mut Ext2,
+    dst1: *mut Ext2,
+) -> Ext2 {
+    let n = low.len();
+    let l0p = l0s.as_ptr();
+    let h0p = h0s.as_ptr();
+    let l1p = l1s.as_ptr();
+    let h1p = h1s.as_ptr();
+    let lp = left.as_ptr().cast::<u64>();
+    let rp = right.as_ptr().cast::<u64>();
+    let wp = low.as_ptr().cast::<u64>();
+    let d0p = dst0.cast::<u64>();
+    let d1p = dst1.cast::<u64>();
+    let mut tot = Ext2Acc::default();
+    let mut i = 0;
+    while i + 8 <= n {
+        let end = (i + 1024).min(n & !7);
+        let mut acc = Ext2ProdAcc::zero();
+        while i < end {
+            // SAFETY: `i + 8 <= n`, u8 indices < 256, `d0p`/`d1p` have `2 * n` writable u64s.
+            let (da, db, w0, w1) = unsafe {
+                let mut a_l = [0usize; 8];
+                let mut a_r = [0usize; 8];
+                for j in 0..8 {
+                    a_l[j] = usize::from(*l0p.add(i + j));
+                    a_r[j] = usize::from(*h0p.add(i + j));
+                }
+                let (pa, pb) = gather8_raw(lp, a_l);
+                let (ua, ub) = gather8_raw(rp, a_r);
+                let v0a = add_fp64(pa, ua);
+                let v0b = add_fp64(pb, ub);
+                _mm512_storeu_si512(d0p.add(2 * i).cast(), v0a);
+                _mm512_storeu_si512(d0p.add(2 * i + 8).cast(), v0b);
+
+                let mut b_l = [0usize; 8];
+                let mut b_r = [0usize; 8];
+                for j in 0..8 {
+                    b_l[j] = usize::from(*l1p.add(i + j));
+                    b_r[j] = usize::from(*h1p.add(i + j));
+                }
+                let (pa, pb) = gather8_raw(lp, b_l);
+                let (ua, ub) = gather8_raw(rp, b_r);
+                let v1a = add_fp64(pa, ua);
+                let v1b = add_fp64(pb, ub);
+                _mm512_storeu_si512(d1p.add(2 * i).cast(), v1a);
+                _mm512_storeu_si512(d1p.add(2 * i + 8).cast(), v1b);
+
+                let (w0, w1) = load8_pairs(wp.add(2 * i));
+                (sub_fp64(v1a, v0a), sub_fp64(v1b, v0b), w0, w1)
+            };
+            let ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+            let od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+            let (s0, s1) = square8_ext2(
+                _mm512_permutex2var_epi64(da, ev, db),
+                _mm512_permutex2var_epi64(da, od, db),
+            );
+            acc.add_product(w0, w1, s0, s1);
+            i += 8;
+        }
+        acc.flush_into(&mut tot);
+    }
+    while i < n {
+        let v0 = left[usize::from(l0s[i])] + right[usize::from(h0s[i])];
+        let v1 = left[usize::from(l1s[i])] + right[usize::from(h1s[i])];
+        // SAFETY: `i < n` and `dst0`/`dst1` have `n` writable slots.
+        unsafe {
+            dst0.add(i).write(v0);
+            dst1.add(i).write(v1);
+        }
+        let diff = v1 - v0;
+        Ext2::acc_product(&mut tot, low[i], diff.square());
+        i += 1;
+    }
+    Ext2::acc_value(tot)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pair_fold_q2_u8_fp128(
+    l0s: &[u8],
+    h0s: &[u8],
+    l1s: &[u8],
+    h1s: &[u8],
+    low: &[Fp128],
+    left: &[Fp128; 256],
+    right: &[Fp128; 256],
+    dst0: *mut Fp128,
+    dst1: *mut Fp128,
+) -> Fp128 {
+    let n = low.len();
+    let l0p = l0s.as_ptr();
+    let h0p = h0s.as_ptr();
+    let l1p = l1s.as_ptr();
+    let h1p = h1s.as_ptr();
+    let lp = left.as_ptr().cast::<u64>();
+    let rp = right.as_ptr().cast::<u64>();
+    let wp = low.as_ptr().cast::<u64>();
+    let d0p = dst0.cast::<u64>();
+    let d1p = dst1.cast::<u64>();
+    let mut tot = Fp128Acc::default();
+    let mut i = 0;
+    while i + 8 <= n {
+        let end = (i + 1024).min(n & !7);
+        let mut acc = Fp128IfmaAcc::zero();
+        while i < end {
+            // SAFETY: `i + 8 <= n`, u8 indices < 256, `d0p`/`d1p` have `2 * n` writable u64s.
+            let (v0_l, v0_h, v1_l, v1_h, w_l, w_h) = unsafe {
+                let mut a_l = [0usize; 8];
+                let mut a_r = [0usize; 8];
+                for j in 0..8 {
+                    a_l[j] = usize::from(*l0p.add(i + j));
+                    a_r[j] = usize::from(*h0p.add(i + j));
+                }
+                let (p_l, p_h) = gather8_table(lp, a_l);
+                let (u_l, u_h) = gather8_table(rp, a_r);
+                let (v0_l, v0_h) = add_fp128(p_l, p_h, u_l, u_h);
+                store8_pairs(d0p.add(2 * i), v0_l, v0_h);
+
+                let mut b_l = [0usize; 8];
+                let mut b_r = [0usize; 8];
+                for j in 0..8 {
+                    b_l[j] = usize::from(*l1p.add(i + j));
+                    b_r[j] = usize::from(*h1p.add(i + j));
+                }
+                let (p_l, p_h) = gather8_table(lp, b_l);
+                let (u_l, u_h) = gather8_table(rp, b_r);
+                let (v1_l, v1_h) = add_fp128(p_l, p_h, u_l, u_h);
+                store8_pairs(d1p.add(2 * i), v1_l, v1_h);
+
+                let (w_l, w_h) = load8_pairs(wp.add(2 * i));
+                (v0_l, v0_h, v1_l, v1_h, w_l, w_h)
+            };
+            let (d_l, d_h) = sub_fp128(v1_l, v1_h, v0_l, v0_h);
+            let (s0, s1, s2) = square8_fp128_limbs(d_l, d_h);
+            acc.add_product_limbs(w_l, w_h, s0, s1, s2);
+            i += 8;
+        }
+        acc.flush_into(&mut tot);
+    }
+    while i < n {
+        let v0 = left[usize::from(l0s[i])] + right[usize::from(h0s[i])];
+        let v1 = left[usize::from(l1s[i])] + right[usize::from(h1s[i])];
+        // SAFETY: `i < n` and `dst0`/`dst1` have `n` writable slots.
+        unsafe {
+            dst0.add(i).write(v0);
+            dst1.add(i).write(v1);
+        }
+        let diff = v1 - v0;
+        Fp128::acc_product(&mut tot, low[i], diff.square());
+        i += 1;
+    }
+    Fp128::acc_value(tot)
+}
+
 /// Vectorized `weighted_defect_coefficients` chunk for FastBool level 0.
 pub fn weighted_defect_chunk<E: Field>(
     x_lo: &[E],

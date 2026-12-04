@@ -18,11 +18,15 @@
 //!    and its complement share one bin: 128 bins for `k = 3`, 32,768 for
 //!    `k = 4`.
 //! 3. Answer the first `k` rounds from the histogram, after summing it
-//!    down to the endpoint patterns each round reads.
+//!    down to the endpoint patterns each round reads. For `k = 4` the
+//!    prover sums the histogram down one level at a time and takes the
+//!    last round's linear coefficient from the running claim.
 //! 4. Answer round `k + 1` from pairs of patterns, reading each folded
 //!    value and its defect from `2^(2^k)`-entry tables, and fold the pairs
 //!    through two more such tables into `n / 2^(k+1)` field elements. The
-//!    prover never stores the `n / 2^k` folded values.
+//!    prover never stores the `n / 2^k` folded values. For `k = 3` without
+//!    AVX-512 IFMA, it reads each squared difference of a pair from one
+//!    table of `3^8` entries instead.
 //! 5. Run the remaining rounds densely with split `eq` tables. The linear
 //!    coefficient of `q` follows from the running claim, so each pair costs
 //!    two products instead of three.
@@ -80,6 +84,38 @@ pub struct BaselineProof<P: Prime> {
     pub terminal: P::E,
 }
 
+/// The base-three encoding of the eight 0/1 digits in a byte.
+const TERNARY_INDEX: [usize; 256] = {
+    let mut codes = [0; 256];
+    let mut i = 1;
+    while i < 256 {
+        codes[i] = 3 * codes[i / 2] + (i & 1);
+        i += 1;
+    }
+    codes
+};
+
+/// Differences between two eight-bit subset sums have digits in {-1,0,1}.
+/// Tabulate their squares once the pair round has enough lookups to reuse them.
+fn squared_differences<E: Field>(weights: &[E]) -> Vec<E> {
+    debug_assert_eq!(weights.len(), 8);
+    let mut table = vec![E::ZERO; 6561];
+    let mut stride = 1;
+    for &w in weights {
+        for i in 0..stride {
+            let v = table[i];
+            table[i + 2 * stride] = v + w;
+            table[i + stride] = v;
+            table[i] = v - w;
+        }
+        stride *= 3;
+    }
+    for v in &mut table {
+        *v = v.square();
+    }
+    table
+}
+
 /// The bits of `2^k` source slices at one position: `u8` for `k = 3`,
 /// `u16` for `k = 4`.
 pub trait Pattern: Copy + Send + Sync + Into<usize> {
@@ -89,6 +125,10 @@ pub trait Pattern: Copy + Send + Sync + Into<usize> {
     fn class(self) -> usize;
     /// Accumulate `weights[i]` into `bins[patterns[i].class()]`.
     fn accumulate_histogram<E: Field>(patterns: &[Self], weights: &[E], bins: &mut [E::Wide]);
+    /// View a pattern slice as `&[u8]` when `Self` is `u8`.
+    fn as_u8_slice(_patterns: &[Self]) -> Option<&[u8]> {
+        None
+    }
     /// View a pattern slice as `&[u16]` when `Self` is `u16`.
     fn as_u16_slice(_patterns: &[Self]) -> Option<&[u16]> {
         None
@@ -106,6 +146,10 @@ impl Pattern for u8 {
         for (&p, &w) in patterns.iter().zip(weights) {
             E::wide_add(&mut bins[p.class()], w);
         }
+    }
+    #[inline(always)]
+    fn as_u8_slice(patterns: &[Self]) -> Option<&[u8]> {
+        Some(patterns)
     }
 }
 
@@ -197,6 +241,7 @@ fn histogram_split<E: Field, Pt: Pattern>(
     let block = low.len();
     let mut sub_h = vec![E::ZERO; num_sub * bins];
     let chunk_subs = par::chunk_len(num_sub, 1, 1);
+    let patterns16 = Pt::as_u16_slice(patterns).filter(|_| high_sub.len() == 1);
     let h = par::chunks_mut(
         &mut sub_h,
         chunk_subs * bins,
@@ -205,6 +250,18 @@ fn histogram_split<E: Field, Pt: Pattern>(
             let start_q = start_elem / bins;
             let count_q = piece.len() / bins;
             let mut h = vec![E::ZERO; bins];
+            if let Some(pat16) = patterns16 {
+                for (dq, dst) in piece.chunks_exact_mut(bins).enumerate() {
+                    let q = start_q + dq;
+                    let q_base = q * sub_len;
+                    dispatch::histogram_add_u16_direct(&pat16[q_base..][..block], &low, dst);
+                    let tw = top_w[q];
+                    for (h_bin, &s_bin) in h.iter_mut().zip(dst.iter()) {
+                        *h_bin += tw * s_bin;
+                    }
+                }
+                return h;
+            }
             let mut local = vec![E::Wide::default(); bins];
             for dq in 0..count_q {
                 let q = start_q + dq;
@@ -329,6 +386,111 @@ fn histogram_q<E: Field>(h: &[E], rounds: usize, r: &[E], tau_mid: &[E]) -> [E; 
     q
 }
 
+/// Extract even bits (0, 2, 4, 6) of a byte into bits 0..4.
+const EVEN4: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = (b & 1) | ((b >> 1) & 2) | ((b >> 2) & 4) | ((b >> 3) & 8);
+        i += 1;
+    }
+    t
+};
+
+/// Extract odd bits (1, 3, 5, 7) of a byte into bits 0..4.
+const ODD4: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = ((b >> 1) & 1) | ((b >> 2) & 2) | ((b >> 3) & 4) | ((b >> 4) & 8);
+        i += 1;
+    }
+    t
+};
+
+/// Marginalize a `2m`-bit pattern histogram (`2^(2m-1)` bins) down to an
+/// `m`-bit pattern histogram (`2^(m-1)` bins) by contracting the interleaved
+/// even/odd bit positions with `[1 - tau_bit, tau_bit]`.
+fn collapse_histogram<E: Field>(h: &[E], tau_bit: E) -> Vec<E> {
+    let out_bits = (h.len().trailing_zeros() as usize).div_ceil(2);
+    let mask = (1usize << out_bits) - 1;
+    let out_bins = 1usize << (out_bits - 1);
+    let mut loc0 = vec![E::Wide::default(); out_bins];
+    let mut loc1 = vec![E::Wide::default(); out_bins];
+    if out_bits == 8 {
+        for (p, &w) in h.iter().enumerate() {
+            let e0 = usize::from(EVEN4[p & 0xFF]) | (usize::from(EVEN4[p >> 8]) << 4);
+            let e1 = usize::from(ODD4[p & 0xFF]) | (usize::from(ODD4[p >> 8]) << 4);
+            E::wide_add(&mut loc0[e0.min(e0 ^ mask)], w);
+            E::wide_add(&mut loc1[e1.min(e1 ^ mask)], w);
+        }
+    } else {
+        for (p, &w) in h.iter().enumerate() {
+            let e0 = usize::from(EVEN4[p]);
+            let e1 = usize::from(ODD4[p]);
+            E::wide_add(&mut loc0[e0.min(e0 ^ mask)], w);
+            E::wide_add(&mut loc1[e1.min(e1 ^ mask)], w);
+        }
+    }
+    let w0 = E::ONE - tau_bit;
+    let w1 = tau_bit;
+    (0..out_bins)
+        .map(|i| w0 * E::wide_value(loc0[i]) + w1 * E::wide_value(loc1[i]))
+        .collect()
+}
+
+/// `(q0, q1, q2)` for pattern round `j = r.len() < k`, given the
+/// pre-collapsed endpoint histogram `endpoints` (`2^(2^(j+1) - 1)` bins),
+/// the bound challenges `r`, and the running sumcheck state for `q1` recovery.
+fn histogram_round_q<E: Field>(endpoints: &[E], r: &[E], prefix: E, claim: E, t: E) -> [E; 3] {
+    let Some(inverse) = (r.len() == 3).then(|| (prefix * t).inverse()).flatten() else {
+        return histogram_q(endpoints, r.len() + 1, r, &[]);
+    };
+    let values = subset_sums(&eq_table(r));
+    let val_arr: &[E; 256] = values.as_slice().try_into().unwrap();
+    let (q0, q2) = par::map_reduce(
+        endpoints.len(),
+        par::chunk_len(endpoints.len(), 1 << 12, 1),
+        || (E::ZERO, E::ZERO),
+        |range| {
+            let mut xp_sum = [E::Wide::default(); 256];
+            let mut xps = [0u8; 256];
+            let mut yps = [0u8; 256];
+            let mut q2_acc = E::ZERO;
+            let mut pos = range.start;
+            while pos < range.end {
+                let len = (range.end - pos).min(256);
+                for k in 0..len {
+                    let e = pos + k;
+                    let xp = EVEN4[e & 0xFF] | (EVEN4[e >> 8] << 4);
+                    let yp = ODD4[e & 0xFF] | (ODD4[e >> 8] << 4);
+                    xps[k] = xp;
+                    yps[k] = yp;
+                    E::wide_add(&mut xp_sum[usize::from(xp)], endpoints[e]);
+                }
+                q2_acc += dispatch::pair_q2_u8_block(
+                    &xps[..len],
+                    &yps[..len],
+                    &endpoints[pos..pos + len],
+                    val_arr,
+                );
+                pos += len;
+            }
+            let mut a0 = E::Acc::default();
+            for xp in 0..256 {
+                let x = val_arr[xp];
+                E::acc_product(&mut a0, E::wide_value(xp_sum[xp]), x.square() - x);
+            }
+            (E::acc_value(a0), q2_acc)
+        },
+        |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+    );
+    let q1 = (claim - prefix * q0) * inverse - q2;
+    [q0, q1, q2]
+}
+
 /// The folded source after the pattern rounds: `xs[t] = sum_u eq(r, u)
 /// bit u of patterns[t]`, through a subset-sum table over all patterns.
 fn materialize<E: Field, Pt: Pattern>(patterns: &[Pt], r: &[E]) -> Vec<E> {
@@ -429,6 +591,11 @@ where
         return state.dense::<F>(xs, Vec::new(), None);
     };
     let (lo, hi) = patterns.split_at(patterns.len() / 2);
+    let pairs8 = if Pt::ROUNDS == 3 && dispatch::has_pair_u8_simd::<E>() {
+        Pt::as_u8_slice(lo).zip(Pt::as_u8_slice(hi))
+    } else {
+        None
+    };
     let pairs16 = if Pt::ROUNDS == 4 {
         Pt::as_u16_slice(lo).zip(Pt::as_u16_slice(hi))
     } else {
@@ -471,14 +638,15 @@ where
         let sub_high = high_sub.len();
         let block = low.len();
         let total_outer = half_blocks * sub_high;
+        let diff_table = (Pt::ROUNDS == 3 && pairs8.is_none() && lo.len() >= 1 << 15)
+            .then(|| squared_differences(&weights));
         let s_blocks = par::map_reduce(
             total_outer,
             par::chunk_len(total_outer, 4, 1),
             || vec![E::ZERO; half_blocks],
             |range| {
                 let mut sums = vec![E::ZERO; half_blocks];
-                if let (Some((t_lo, t_hi)), Some((lo16, hi16))) = (&split_t, pairs16)
-                {
+                if let (Some((t_lo, t_hi)), Some((lo16, hi16))) = (&split_t, pairs16) {
                     for idx in range {
                         let b = idx / sub_high;
                         let u = idx % sub_high;
@@ -491,6 +659,33 @@ where
                             t_hi,
                         );
                         sums[b] += high_sub[u] * s2;
+                    }
+                } else if let Some((lo8, hi8)) = pairs8 {
+                    let table: &[E; 256] =
+                        full_table.as_ref().unwrap().as_slice().try_into().unwrap();
+                    for idx in range {
+                        let b = idx / sub_high;
+                        let u = idx % sub_high;
+                        let base = idx * block;
+                        let s2 = dispatch::pair_q2_u8_block(
+                            &lo8[base..][..block],
+                            &hi8[base..][..block],
+                            &low,
+                            table,
+                        );
+                        sums[b] += high_sub[u] * s2;
+                    }
+                } else if let Some(squares) = &diff_table {
+                    let center = squares.len() / 2;
+                    for idx in range {
+                        let base = idx * block;
+                        let mut a2 = E::Acc::default();
+                        let pairs = lo[base..][..block].iter().zip(&hi[base..][..block]);
+                        for ((&l, &h), &w) in pairs.zip(&low) {
+                            let key = center + TERNARY_INDEX[h.into()] - TERNARY_INDEX[l.into()];
+                            E::acc_product(&mut a2, w, squares[key]);
+                        }
+                        sums[idx / sub_high] += high_sub[idx % sub_high] * E::acc_value(a2);
                     }
                 } else {
                     let table = full_table.as_ref().unwrap();
@@ -627,6 +822,51 @@ where
             );
             (xs, None)
         }
+    } else if let Some((lo8, hi8)) = pairs8.filter(|_| FUSE_DENSE_ROUNDS && can_fuse_r5) {
+        let mut left = [E::ZERO; 256];
+        let mut right = [E::ZERO; 256];
+        fill_subset_sums(&weights, &mut left);
+        fill_subset_sums(&right_weights, &mut right);
+        let half = lo.len() / 2;
+        let half_blocks = defects.len() / 2;
+        let rem_bits = half_blocks.trailing_zeros() as usize;
+        let (high_sub, low5) = split_eq(&state.tau[j5 + 1 + rem_bits..], LOW_BITS);
+        let sub_high = high_sub.len();
+        let block = low5.len();
+        let total_outer = half_blocks * sub_high;
+        let outer_chunk = par::chunk_len(total_outer, (1usize << 14).div_ceil(block), 1);
+        let (xs, s5) = par::collect_halves(
+            half,
+            outer_chunk * block,
+            || vec![E::ZERO; half_blocks],
+            |range, xlo, xhi| {
+                let start_idx = range.start / block;
+                let count = range.len() / block;
+                let mut sums = vec![E::ZERO; half_blocks];
+                for di in 0..count {
+                    let idx = start_idx + di;
+                    let blk = idx / sub_high;
+                    let u = idx % sub_high;
+                    let p0_off = range.start + di * block;
+                    let p1_off = half + p0_off;
+                    let s2 = dispatch::pair_fold_q2_u8_block(
+                        &lo8[p0_off..][..block],
+                        &hi8[p0_off..][..block],
+                        &lo8[p1_off..][..block],
+                        &hi8[p1_off..][..block],
+                        &low5,
+                        &left,
+                        &right,
+                        xlo,
+                        xhi,
+                    );
+                    sums[blk] += high_sub[u] * s2;
+                }
+                sums
+            },
+            add_vectors,
+        );
+        (xs, Some(s5))
     } else {
         let left = subset_sums(&weights);
         let right = subset_sums(&right_weights);
@@ -884,11 +1124,30 @@ fn prove_patterns_with<P: Prime, Pt: Pattern>(
             claim: P::E::ZERO,
             transcript,
         };
-        for j in 0..k {
-            let q = histogram_q(&h, k, &state.point, &state.tau[j + 1..k]);
-            state.send::<P::F>(q);
+        if k == 4 {
+            let mut levels = Vec::with_capacity(k);
+            levels.push(h);
+            for j in (0..k - 1).rev() {
+                let next = collapse_histogram(levels.last().unwrap(), state.tau[j + 1]);
+                levels.push(next);
+            }
+            levels.reverse();
+            for (j, endpoints) in levels.iter().enumerate() {
+                let q = histogram_round_q(
+                    endpoints,
+                    &state.point,
+                    state.prefix,
+                    state.claim,
+                    state.tau[j],
+                );
+                state.send::<P::F>(q);
+            }
+        } else {
+            for j in 0..k {
+                let q = histogram_q(&h, k, &state.point, &state.tau[j + 1..k]);
+                state.send::<P::F>(q);
+            }
         }
-        drop(h);
         (state, sub_h)
     });
     let terminal = timings.time("dense", || {

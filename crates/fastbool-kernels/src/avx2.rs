@@ -131,17 +131,250 @@ pub(crate) fn first_layer_planes(
     source: &[u64],
     out: &mut [i64],
 ) {
-    crate::planes::first_layer_words(planes, source, out, |x, inactive, negative| {
-        // SAFETY: Dispatch checks AVX2 and POPCNT before calling this backend.
-        unsafe { count_words::<true>(x, negative, inactive) as i64 }
-    });
+    planes.check();
+    let words = planes.words;
+    assert!(source.len().is_multiple_of(words));
+    let blocks = source.len() / words;
+    assert_eq!(Some(out.len()), planes.rows.checked_mul(blocks));
+    if blocks == 0 {
+        return;
+    }
+    // SAFETY: Dispatch checks AVX2 and POPCNT before calling this backend.
+    unsafe { first_layer_tiled(planes, source, blocks, out) };
+}
+
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn first_layer_tiled(
+    planes: &crate::planes::TernaryPlanes,
+    source: &[u64],
+    blocks: usize,
+    out: &mut [i64],
+) {
+    let words = planes.words;
+    let rows = planes.rows;
+    for (dst, &negative) in out.chunks_exact_mut(blocks).zip(&planes.negative_counts) {
+        dst.fill(-(negative as i64));
+    }
+    let nibble = _mm256_set1_epi8(15);
+    let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    ));
+    let zero = _mm256_setzero_si256();
+    const L2_PLANE_BYTES: usize = 700 << 10;
+    let word_chunk = (L2_PLANE_BYTES / (2 * 8 * rows.max(1)) / 4 * 4)
+        .max(4)
+        .min(words);
+
+    for w0 in (0..words).step_by(word_chunk) {
+        let len = word_chunk.min(words - w0);
+        let vec_len = len & !3;
+        let mut b = 0;
+        while b + 4 <= blocks {
+            let sp = [
+                source[b * words + w0..].as_ptr(),
+                source[(b + 1) * words + w0..].as_ptr(),
+                source[(b + 2) * words + w0..].as_ptr(),
+                source[(b + 3) * words + w0..].as_ptr(),
+            ];
+            let mut row = 0;
+            while row + 2 <= rows {
+                let ap = [
+                    planes.inactive[row * words + w0..].as_ptr(),
+                    planes.inactive[(row + 1) * words + w0..].as_ptr(),
+                ];
+                let np = [
+                    planes.negative[row * words + w0..].as_ptr(),
+                    planes.negative[(row + 1) * words + w0..].as_ptr(),
+                ];
+                let mut sums = [[zero; 4]; 2];
+                for start in (0..vec_len).step_by(64) {
+                    let end = vec_len.min(start + 64);
+                    let mut bytes = [[zero; 4]; 2];
+                    for at in (start..end).step_by(4) {
+                        // SAFETY: `at + 4 <= len`, pointers cover `len` words.
+                        unsafe {
+                            let x0 = _mm256_loadu_si256(sp[0].add(at).cast());
+                            let x1 = _mm256_loadu_si256(sp[1].add(at).cast());
+                            let x2 = _mm256_loadu_si256(sp[2].add(at).cast());
+                            let x3 = _mm256_loadu_si256(sp[3].add(at).cast());
+                            let xs = [x0, x1, x2, x3];
+                            for r in 0..2 {
+                                let a = _mm256_loadu_si256(ap[r].add(at).cast());
+                                let n = _mm256_loadu_si256(np[r].add(at).cast());
+                                for s in 0..4 {
+                                    let bits = _mm256_xor_si256(_mm256_andnot_si256(a, xs[s]), n);
+                                    let lo = _mm256_and_si256(bits, nibble);
+                                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), nibble);
+                                    bytes[r][s] = _mm256_add_epi8(
+                                        bytes[r][s],
+                                        _mm256_add_epi8(
+                                            _mm256_shuffle_epi8(lut, lo),
+                                            _mm256_shuffle_epi8(lut, hi),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for r in 0..2 {
+                        for s in 0..4 {
+                            sums[r][s] =
+                                _mm256_add_epi64(sums[r][s], _mm256_sad_epu8(bytes[r][s], zero));
+                        }
+                    }
+                }
+                for r in 0..2 {
+                    let dst = &mut out[(row + r) * blocks + b..][..4];
+                    for s in 0..4 {
+                        // SAFETY: 256-bit vector holds 4 initialized u64 lanes.
+                        let lanes: [u64; 4] = unsafe { std::mem::transmute(sums[r][s]) };
+                        let mut tot: u64 = lanes.into_iter().sum();
+                        for at in vec_len..len {
+                            // SAFETY: `at < len`.
+                            unsafe {
+                                let v = (*sp[s].add(at) & !*ap[r].add(at)) ^ *np[r].add(at);
+                                tot += u64::from(v.count_ones());
+                            }
+                        }
+                        dst[s] += tot as i64;
+                    }
+                }
+                row += 2;
+            }
+            while row < rows {
+                let a_slice = &planes.inactive[row * words + w0..][..len];
+                let n_slice = &planes.negative[row * words + w0..][..len];
+                for s in 0..4 {
+                    let x_slice = &source[(b + s) * words + w0..][..len];
+                    out[row * blocks + b + s] +=
+                        count_words::<true>(x_slice, n_slice, a_slice) as i64;
+                }
+                row += 1;
+            }
+            b += 4;
+        }
+        while b < blocks {
+            let x_slice = &source[b * words + w0..][..len];
+            for row in 0..rows {
+                let a_slice = &planes.inactive[row * words + w0..][..len];
+                let n_slice = &planes.negative[row * words + w0..][..len];
+                out[row * blocks + b] += count_words::<true>(x_slice, n_slice, a_slice) as i64;
+            }
+            b += 1;
+        }
+    }
 }
 
 pub(crate) fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
-    crate::bits::xor_gram_words(blocks, |x, y| {
-        // SAFETY: Dispatch checks AVX2 and POPCNT before calling this backend.
-        unsafe { count_words::<false>(x, y, &[]) }
-    })
+    let k = blocks.len();
+    if k < 32 || blocks.first().is_none_or(|row| row.len() < 512) {
+        return crate::bits::xor_gram_words(blocks, |x, y| {
+            // SAFETY: Dispatch checks AVX2 and POPCNT before calling this backend.
+            unsafe { count_words::<false>(x, y, &[]) }
+        });
+    }
+    let mut gram = vec![0u64; k * k];
+    let Some(first) = blocks.first() else {
+        return gram;
+    };
+    let words = first.len();
+    assert!(
+        blocks.iter().all(|b| b.len() == words),
+        "blocks must have equal length"
+    );
+    // SAFETY: Dispatch checks AVX2 and POPCNT before calling this backend.
+    unsafe { xor_gram_tiled(blocks, words, &mut gram) };
+    gram
+}
+
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn xor_gram_tiled(blocks: &[&[u64]], words: usize, gram: &mut [u64]) {
+    let k = blocks.len();
+    let nibble = _mm256_set1_epi8(15);
+    let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    ));
+    let zero = _mm256_setzero_si256();
+    let chunk = ((768 << 10) / 8 / k.max(1) / 4 * 4).clamp(4, words.max(4));
+    for w0 in (0..words).step_by(chunk) {
+        let len = chunk.min(words - w0);
+        let vec_len = len & !3;
+        for u0 in (0..k).step_by(2) {
+            let ap = [
+                blocks[u0][w0..].as_ptr(),
+                blocks[(u0 + 1).min(k - 1)][w0..].as_ptr(),
+            ];
+            let mut v0 = u0;
+            while v0 < k {
+                let bp = [
+                    blocks[v0][w0..].as_ptr(),
+                    blocks[(v0 + 1).min(k - 1)][w0..].as_ptr(),
+                    blocks[(v0 + 2).min(k - 1)][w0..].as_ptr(),
+                    blocks[(v0 + 3).min(k - 1)][w0..].as_ptr(),
+                ];
+                let mut sums = [[zero; 4]; 2];
+                for start in (0..vec_len).step_by(64) {
+                    let end = vec_len.min(start + 64);
+                    let mut bytes = [[zero; 4]; 2];
+                    for at in (start..end).step_by(4) {
+                        // SAFETY: `at + 4 <= len`, pointers cover `len` words.
+                        unsafe {
+                            let y0 = _mm256_loadu_si256(bp[0].add(at).cast());
+                            let y1 = _mm256_loadu_si256(bp[1].add(at).cast());
+                            let y2 = _mm256_loadu_si256(bp[2].add(at).cast());
+                            let y3 = _mm256_loadu_si256(bp[3].add(at).cast());
+                            let ys = [y0, y1, y2, y3];
+                            for r in 0..2 {
+                                let x = _mm256_loadu_si256(ap[r].add(at).cast());
+                                for c in 0..4 {
+                                    let bits = _mm256_xor_si256(x, ys[c]);
+                                    let lo = _mm256_and_si256(bits, nibble);
+                                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), nibble);
+                                    bytes[r][c] = _mm256_add_epi8(
+                                        bytes[r][c],
+                                        _mm256_add_epi8(
+                                            _mm256_shuffle_epi8(lut, lo),
+                                            _mm256_shuffle_epi8(lut, hi),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for r in 0..2 {
+                        for c in 0..4 {
+                            sums[r][c] =
+                                _mm256_add_epi64(sums[r][c], _mm256_sad_epu8(bytes[r][c], zero));
+                        }
+                    }
+                }
+                for r in 0..2 {
+                    for c in 0..4 {
+                        let (u, v) = (u0 + r, v0 + c);
+                        if u < v && v < k {
+                            // SAFETY: 256-bit vector holds 4 initialized u64 lanes.
+                            let lanes: [u64; 4] = unsafe { std::mem::transmute(sums[r][c]) };
+                            let mut tot: u64 = lanes.into_iter().sum();
+                            for at in vec_len..len {
+                                // SAFETY: `at < len`.
+                                unsafe {
+                                    tot +=
+                                        u64::from((*ap[r].add(at) ^ *bp[c].add(at)).count_ones());
+                                }
+                            }
+                            gram[u * k + v] += tot;
+                        }
+                    }
+                }
+                v0 += 4;
+            }
+        }
+    }
+    for u in 0..k {
+        for v in u + 1..k {
+            gram[v * k + u] = gram[u * k + v];
+        }
+    }
 }
 
 /// Count ones in x XOR y, optionally clearing inactive bits of x first.
@@ -305,6 +538,161 @@ unsafe fn materialize_chunk<E: fastbool_field::Field>(
                 let limbs = unsafe { std::mem::transmute::<__m256i, [u64; 4]>(sum) };
                 out.push(E::from_limb_sums(limbs));
             }
+        }
+    }
+}
+
+/// AVX2 `vpmuldq` (`i32 x i32 -> i64`) path for [`crate::field::prefix_contract`].
+pub(crate) fn prefix_contract_signed_chunk<E: fastbool_field::Field>(
+    prefix: &[i64],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: std::ops::Range<usize>,
+    h: &mut par::Sink<'_, E>,
+) {
+    // SAFETY: Caller only invokes this under `Backend::Avx2`.
+    unsafe { prefix_contract_signed_inner(prefix, radix, w_shifted, ch_range, h) }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn emit_signed_vec4<E: fastbool_field::Field>(
+    s0: __m256i,
+    s1: __m256i,
+    s2: __m256i,
+    s3: __m256i,
+    sp: __m256i,
+    h: &mut par::Sink<'_, E>,
+) {
+    // SAFETY: each __m256i holds four initialized i64 lanes.
+    let [b0, b1, b2, b3, bp] =
+        [s0, s1, s2, s3, sp].map(|v| unsafe { std::mem::transmute::<__m256i, [i64; 4]>(v) });
+    for k in 0..4 {
+        let bias = bp[k] << 31;
+        let raw = [b0[k] + bias, b1[k] + bias, b2[k] + bias, b3[k] + bias];
+        let mut pos = [0u64; 4];
+        let mut neg = [0u64; 4];
+        for i in 0..4 {
+            if raw[i] >= 0 {
+                pos[i] = raw[i] as u64;
+            } else {
+                neg[i] = raw[i].unsigned_abs();
+            }
+        }
+        h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn prefix_contract_signed_inner<E: fastbool_field::Field>(
+    prefix: &[i64],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: std::ops::Range<usize>,
+    h: &mut par::Sink<'_, E>,
+) {
+    let tail = w_shifted.len();
+    if radix == 8 {
+        for ch in ch_range {
+            let mut s0a = _mm256_setzero_si256();
+            let mut s1a = _mm256_setzero_si256();
+            let mut s2a = _mm256_setzero_si256();
+            let mut s3a = _mm256_setzero_si256();
+            let mut spa = _mm256_setzero_si256();
+            let mut s0b = _mm256_setzero_si256();
+            let mut s1b = _mm256_setzero_si256();
+            let mut s2b = _mm256_setzero_si256();
+            let mut s3b = _mm256_setzero_si256();
+            let mut spb = _mm256_setzero_si256();
+            // SAFETY: `prefix.len() == channels * tail * 8`.
+            let base = unsafe { prefix.as_ptr().add(ch * tail * 8) };
+            for (t, &ws) in w_shifted.iter().enumerate() {
+                // SAFETY: `t < tail`.
+                let (pa, pb) = unsafe {
+                    (
+                        _mm256_loadu_si256(base.add(t * 8).cast()),
+                        _mm256_loadu_si256(base.add(t * 8 + 4).cast()),
+                    )
+                };
+                let l0 = _mm256_set1_epi64x(i64::from(ws[0]));
+                let l1 = _mm256_set1_epi64x(i64::from(ws[1]));
+                let l2 = _mm256_set1_epi64x(i64::from(ws[2]));
+                let l3 = _mm256_set1_epi64x(i64::from(ws[3]));
+                spa = _mm256_add_epi64(spa, pa);
+                s0a = _mm256_add_epi64(s0a, _mm256_mul_epi32(l0, pa));
+                s1a = _mm256_add_epi64(s1a, _mm256_mul_epi32(l1, pa));
+                s2a = _mm256_add_epi64(s2a, _mm256_mul_epi32(l2, pa));
+                s3a = _mm256_add_epi64(s3a, _mm256_mul_epi32(l3, pa));
+                spb = _mm256_add_epi64(spb, pb);
+                s0b = _mm256_add_epi64(s0b, _mm256_mul_epi32(l0, pb));
+                s1b = _mm256_add_epi64(s1b, _mm256_mul_epi32(l1, pb));
+                s2b = _mm256_add_epi64(s2b, _mm256_mul_epi32(l2, pb));
+                s3b = _mm256_add_epi64(s3b, _mm256_mul_epi32(l3, pb));
+            }
+            emit_signed_vec4(s0a, s1a, s2a, s3a, spa, h);
+            emit_signed_vec4(s0b, s1b, s2b, s3b, spb, h);
+        }
+        return;
+    }
+    let vecs = radix / 4;
+    let rem = radix % 4;
+    let mut s0 = vec![_mm256_setzero_si256(); vecs];
+    let mut s1 = vec![_mm256_setzero_si256(); vecs];
+    let mut s2 = vec![_mm256_setzero_si256(); vecs];
+    let mut s3 = vec![_mm256_setzero_si256(); vecs];
+    let mut sp = vec![_mm256_setzero_si256(); vecs];
+    for ch in ch_range {
+        s0.fill(_mm256_setzero_si256());
+        s1.fill(_mm256_setzero_si256());
+        s2.fill(_mm256_setzero_si256());
+        s3.fill(_mm256_setzero_si256());
+        sp.fill(_mm256_setzero_si256());
+        let mut r0 = [0i64; 4];
+        let mut r1 = [0i64; 4];
+        let mut r2 = [0i64; 4];
+        let mut r3 = [0i64; 4];
+        let mut rp = [0i64; 4];
+        for (t, &ws) in w_shifted.iter().enumerate() {
+            let row = &prefix[(ch * tail + t) * radix..][..radix];
+            let l0 = _mm256_set1_epi64x(i64::from(ws[0]));
+            let l1 = _mm256_set1_epi64x(i64::from(ws[1]));
+            let l2 = _mm256_set1_epi64x(i64::from(ws[2]));
+            let l3 = _mm256_set1_epi64x(i64::from(ws[3]));
+            let ptr = row.as_ptr();
+            for v in 0..vecs {
+                // SAFETY: `4 * (v + 1) <= radix`.
+                let p = unsafe { _mm256_loadu_si256(ptr.add(4 * v).cast()) };
+                sp[v] = _mm256_add_epi64(sp[v], p);
+                s0[v] = _mm256_add_epi64(s0[v], _mm256_mul_epi32(l0, p));
+                s1[v] = _mm256_add_epi64(s1[v], _mm256_mul_epi32(l1, p));
+                s2[v] = _mm256_add_epi64(s2[v], _mm256_mul_epi32(l2, p));
+                s3[v] = _mm256_add_epi64(s3[v], _mm256_mul_epi32(l3, p));
+            }
+            for r in 0..rem {
+                let p = row[4 * vecs + r];
+                rp[r] += p;
+                r0[r] += i64::from(ws[0]) * p;
+                r1[r] += i64::from(ws[1]) * p;
+                r2[r] += i64::from(ws[2]) * p;
+                r3[r] += i64::from(ws[3]) * p;
+            }
+        }
+        for v in 0..vecs {
+            emit_signed_vec4(s0[v], s1[v], s2[v], s3[v], sp[v], h);
+        }
+        for r in 0..rem {
+            let bias = rp[r] << 31;
+            let raw = [r0[r] + bias, r1[r] + bias, r2[r] + bias, r3[r] + bias];
+            let mut pos = [0u64; 4];
+            let mut neg = [0u64; 4];
+            for i in 0..4 {
+                if raw[i] >= 0 {
+                    pos[i] = raw[i] as u64;
+                } else {
+                    neg[i] = raw[i].unsigned_abs();
+                }
+            }
+            h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
         }
     }
 }

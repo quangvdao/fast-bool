@@ -8,7 +8,7 @@ use crate::bits::bit_planes64;
 
 /// Coefficient `j` (`0..4`) of a selector byte.
 #[inline(always)]
-pub fn selector_coefficient(byte: u8, j: usize) -> i8 {
+pub const fn selector_coefficient(byte: u8, j: usize) -> i8 {
     ((byte >> (2 * j)) & 1) as i8 - ((byte >> (2 * j + 1)) & 1) as i8
 }
 

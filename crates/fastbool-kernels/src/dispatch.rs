@@ -403,6 +403,79 @@ pub fn histogram_add_u16<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [
     }
 }
 
+/// Accumulate `weights[i]` directly into canonical `bins[min(p, !p)]` for
+/// 16-bit baseline patterns (`512 KiB` working set instead of `1 MiB`).
+pub fn histogram_add_u16_direct<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [E]) {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(backend(), Backend::Avx2 | Backend::Avx512) {
+        return crate::x86::histogram_add_u16_direct(patterns, weights, bins);
+    }
+    assert_eq!(patterns.len(), weights.len());
+    assert!(bins.len() >= 32768);
+    for (&p, &w) in patterns.iter().zip(weights) {
+        bins[usize::from(p.min(!p))] += w;
+    }
+}
+
+/// Whether `pair_fold_q2_u8_block` has a vectorized SIMD implementation for `E`.
+pub fn has_pair_u8_simd<E: Field>() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::avx512_ifma::enabled_for::<E>()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Baseline Round 3 `s_blocks` inner block using the 256-entry L1D-resident
+/// table for 8-bit patterns.
+pub fn pair_q2_u8_block<E: Field>(ls: &[u8], hs: &[u8], low: &[E], table: &[E; 256]) -> E {
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx512_ifma::enabled_for::<E>() {
+        return crate::avx512_ifma::pair_q2_u8_block(ls, hs, low, table);
+    }
+    let mut a2 = E::Acc::default();
+    for ((&l, &h), &w) in ls.iter().zip(hs).zip(low) {
+        let d = table[usize::from(h)] - table[usize::from(l)];
+        E::acc_product(&mut a2, w, d.square());
+    }
+    E::acc_value(a2)
+}
+
+/// Fused Baseline Round 3->4 `xs` materialization + Round 4 `eq_q2` inner
+/// block using 256-entry tables for 8-bit patterns.
+#[allow(clippy::too_many_arguments)]
+pub fn pair_fold_q2_u8_block<E: Field>(
+    l0s: &[u8],
+    h0s: &[u8],
+    l1s: &[u8],
+    h1s: &[u8],
+    low: &[E],
+    left: &[E; 256],
+    right: &[E; 256],
+    xlo: &mut crate::par::Sink<'_, E>,
+    xhi: &mut crate::par::Sink<'_, E>,
+) -> E {
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx512_ifma::enabled_for::<E>() {
+        return crate::avx512_ifma::pair_fold_q2_u8_block(
+            l0s, h0s, l1s, h1s, low, left, right, xlo, xhi,
+        );
+    }
+    let mut a2 = E::Acc::default();
+    for i in 0..low.len() {
+        let v0 = left[usize::from(l0s[i])] + right[usize::from(h0s[i])];
+        let v1 = left[usize::from(l1s[i])] + right[usize::from(h1s[i])];
+        xlo.push(v0);
+        xhi.push(v1);
+        let diff = v1 - v0;
+        E::acc_product(&mut a2, low[i], diff.square());
+    }
+    E::acc_value(a2)
+}
+
 /// Baseline Round 4 `s_blocks` inner block using L1D-resident 8+8 split tables
 /// `t_lo[256]`, `t_hi[256]` for 16-bit patterns.
 pub fn pair_q2_split16_block<E: Field>(

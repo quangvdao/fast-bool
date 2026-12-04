@@ -564,6 +564,25 @@ pub fn dot<E: Field>(a: &[E], b: &[E]) -> E {
     E::acc_value(acc)
 }
 
+/// Precomputed base-3 selector decode table for [`contract_selectors`].
+const SELECTOR_DECODE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut s = 0u8;
+        let mut j = 0;
+        while j < 4 {
+            let k = 3 - j;
+            let c = selector_coefficient(byte as u8, k);
+            s = s * 3 + (c + 1) as u8;
+            j += 1;
+        }
+        t[byte] = s;
+        byte += 1;
+    }
+    t
+};
+
 /// Contract a boundary through a core given by its selector bytes.
 ///
 /// `bytes` is laid out `[group][block][input][address]` (see
@@ -586,11 +605,6 @@ pub fn contract_selectors<E: Field>(
     let blocks = c_out.div_ceil(4);
     assert_eq!(bytes.len(), groups * blocks * c_in * radix);
     assert_eq!(boundary.len(), groups * c_out);
-    let decode: [u8; 256] = std::array::from_fn(|byte| {
-        (0..4).fold(0u8, |s, j| {
-            s * 3 + (selector_coefficient(byte as u8, 3 - j) + 1) as u8
-        })
-    });
     let luts: Vec<[E; 81]> = (0..groups * blocks)
         .map(|gb| {
             let (g, block) = (gb / blocks, gb % blocks);
@@ -602,47 +616,46 @@ pub fn contract_selectors<E: Field>(
                     E::ZERO
                 }
             });
-            std::array::from_fn(|s| {
-                // Digit j (weight 3^j) holds coefficient j plus one.
-                let mut v = E::ZERO;
-                let mut rest = s;
-                for &bj in &b {
-                    match rest % 3 {
-                        0 => v -= bj,
-                        2 => v += bj,
-                        _ => {}
-                    }
-                    rest /= 3;
+            // Incremental base-3 table: 80 additions/subtractions, zero divisions.
+            let mut lut = [E::ZERO; 81];
+            let mut stride = 1usize;
+            for &bj in &b {
+                for k in 0..stride {
+                    let v = lut[k];
+                    lut[stride + k] = v;
+                    lut[2 * stride + k] = v + bj;
+                    lut[k] = v - bj;
                 }
-                v
-            })
+                stride *= 3;
+            }
+            lut
         })
         .collect();
     let out_groups = if sum_groups { 1 } else { groups };
-    let mut out = vec![E::ZERO; out_groups * c_in * radix];
+    // Input channel and address are consecutive axes in both layouts.
+    // Tile their product so small-radix cores also get long inner loops.
+    let width = c_in * radix;
+    let mut out = vec![E::ZERO; out_groups * width];
     const TILE: usize = 512;
-    let mut wide = vec![E::Wide::default(); TILE.min(radix)];
+    let mut wide = vec![E::Wide::default(); TILE.min(width)];
     for og in 0..out_groups {
         let group_range = if sum_groups { 0..groups } else { og..og + 1 };
-        for i in 0..c_in {
-            for start in (0..radix).step_by(TILE) {
-                let len = TILE.min(radix - start);
-                let acc = &mut wide[..len];
-                acc.fill(E::Wide::default());
-                for g in group_range.clone() {
-                    for block in 0..blocks {
-                        let lut = &luts[g * blocks + block];
-                        let row =
-                            &bytes[((g * blocks + block) * c_in + i) * radix + start..][..len];
-                        for (w, &byte) in acc.iter_mut().zip(row) {
-                            E::wide_add(w, lut[decode[byte as usize] as usize]);
-                        }
+        for start in (0..width).step_by(TILE) {
+            let len = TILE.min(width - start);
+            let acc = &mut wide[..len];
+            acc.fill(E::Wide::default());
+            for g in group_range.clone() {
+                for block in 0..blocks {
+                    let lut = &luts[g * blocks + block];
+                    let row = &bytes[(g * blocks + block) * width + start..][..len];
+                    for (w, &byte) in acc.iter_mut().zip(row) {
+                        E::wide_add(w, lut[SELECTOR_DECODE[byte as usize] as usize]);
                     }
                 }
-                let dst = &mut out[(og * c_in + i) * radix + start..][..len];
-                for (d, &w) in dst.iter_mut().zip(acc.iter()) {
-                    *d = E::wide_value(w);
-                }
+            }
+            let dst = &mut out[og * width + start..][..len];
+            for (d, &w) in dst.iter_mut().zip(acc.iter()) {
+                *d = E::wide_value(w);
             }
         }
     }
@@ -688,6 +701,18 @@ pub fn prefix_contract<F: PrimeField, E: ExtensionField<F>>(
         if crate::dispatch::backend() == crate::Backend::Avx512 {
             return par::collect(channels * radix, chunk, |range, h| {
                 crate::avx512::prefix_contract_signed_chunk(
+                    prefix,
+                    radix,
+                    &w_shifted,
+                    range.start / radix..range.end / radix,
+                    h,
+                );
+            });
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::dispatch::backend() == crate::Backend::Avx2 {
+            return par::collect(channels * radix, chunk, |range, h| {
+                crate::avx2::prefix_contract_signed_chunk(
                     prefix,
                     radix,
                     &w_shifted,
