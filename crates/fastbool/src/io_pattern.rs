@@ -81,13 +81,14 @@ impl IoPattern {
         let mut p = Self::new::<P>();
         p.absorb(
             b"fastbool-parameters",
-            parameters.encode().len() + crate::FIELD_TAG_BYTES,
+            parameters.encode().len() + crate::FIELD_TAG_BYTES + 1,
         );
         p.absorb(b"commitment", commitment_bytes);
         p.operations.push(Operation::ChallengeBytes {
             label: b"projection-seed",
             bytes: 32,
         });
+        p.absorb(b"projection-attempt", 1);
         let outputs = parameters.outputs();
         p.absorb(b"outputs", outputs * 4);
         p.challenges(b"output-weights", outputs);

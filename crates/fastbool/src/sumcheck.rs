@@ -363,9 +363,21 @@ pub struct OpeningClaim<E> {
     pub value: E,
 }
 
+/// Maximum number of independent projection attempts per proof.
+///
+/// Each attempt derives an independent seed from the transcript's base seed
+/// and its 1-byte attempt index. With a single-shot honest rejection bound of
+/// `2^-40` and soundness error `2^-136`, `R = 4` attempts cut the honest
+/// completeness error to at most `2^-160` while keeping the projection
+/// soundness error at most `4 * 2^-136 = 2^-134`.
+pub const MAX_PROJECTION_ATTEMPTS: u8 = 4;
+
 /// The FastBool messages, without the commitment opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReductionProof<P: Prime> {
+    /// Index of the projection attempt that passed the norm check
+    /// (`0..MAX_PROJECTION_ATTEMPTS`).
+    pub attempt: u8,
     /// `y = Pi s`, laid out `[group][output]`, each output centered in
     /// `(-q/2, q/2]` and sent as an `i32`.
     pub outputs: Vec<i32>,
@@ -386,8 +398,8 @@ pub struct Proof<P: Prime, C: crate::Commitment<P>> {
     pub opening: C::Opening,
 }
 
-/// Absorb the parameters, the field and the commitment, then draw the
-/// projection seed.
+/// Absorb the parameters, the field, the retry bound and the commitment, then
+/// draw the base projection seed.
 fn begin<P: Prime>(
     parameters: &Parameters,
     commitment: &[u8],
@@ -395,10 +407,24 @@ fn begin<P: Prime>(
 ) -> [u8; 32] {
     let mut bound = parameters.encode();
     bound.extend_from_slice(&crate::field_tag::<P>());
+    bound.push(MAX_PROJECTION_ATTEMPTS);
     transcript.absorb(b"fastbool-parameters", &bound);
     transcript.absorb(b"commitment", commitment);
     let mut seed = [0u8; 32];
     transcript.challenge_bytes(b"projection-seed", &mut seed);
+    seed
+}
+
+/// Derive the independent 32-byte projection seed for `attempt` from
+/// `base_seed`.
+fn attempt_seed(base_seed: [u8; 32], attempt: u8) -> [u8; 32] {
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    let mut h = sha3::Shake256::default();
+    h.update(b"fastbool.projection.retry.v1");
+    h.update(&base_seed);
+    h.update(&[attempt]);
+    let mut seed = [0u8; 32];
+    h.finalize_xof().read(&mut seed);
     seed
 }
 
@@ -425,6 +451,10 @@ pub fn prove_reduction<P: Prime>(
 /// [`prove_reduction`], recording the phases `sample` (seed and matrix),
 /// `forward` (projection and norm check) and `sumcheck` (output weights,
 /// rounds and terminal) in `timings`.
+///
+/// If a sampled projection exceeds the output norm cap, the prover retries
+/// with independent projections up to [`MAX_PROJECTION_ATTEMPTS`] times and
+/// records the winning attempt index in [`ReductionProof::attempt`].
 pub fn prove_reduction_timed<P: Prime>(
     parameters: &Parameters,
     witness: &Witness<P::F>,
@@ -433,19 +463,58 @@ pub fn prove_reduction_timed<P: Prime>(
     transcript: &mut impl Transcript,
     timings: &mut Timings,
 ) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
+    prove_reduction_from_attempt::<P>(
+        parameters,
+        witness,
+        commitment,
+        startup,
+        0,
+        transcript,
+        timings,
+    )
+}
+
+fn prove_reduction_from_attempt<P: Prime>(
+    parameters: &Parameters,
+    witness: &Witness<P::F>,
+    commitment: &[u8],
+    startup: usize,
+    first_attempt: u8,
+    transcript: &mut impl Transcript,
+    timings: &mut Timings,
+) -> Result<(ReductionProof<P>, OpeningClaim<P::E>), Error> {
     parameters.validate::<P::F>()?;
-    let projection = timings.time("sample", || {
-        let seed = begin::<P>(parameters, commitment, transcript);
-        Projection::sample(parameters, seed)
-    })?;
-    let forward = timings.time("forward", || -> Result<_, Error> {
-        let forward = forward(&projection, witness)?;
-        // An honest prover aborts, rather than sends, outputs over the cap.
-        check_norms(parameters, forward.outputs())?;
-        Ok(forward)
-    })?;
+    let base_seed = timings.time("sample", || begin::<P>(parameters, commitment, transcript));
+    let mut chosen = None;
+    let mut last_norm_err = None;
+    for attempt in first_attempt..MAX_PROJECTION_ATTEMPTS {
+        let projection = timings.time("sample", || {
+            Projection::sample(parameters, attempt_seed(base_seed, attempt))
+        })?;
+        let fwd = timings.time("forward", || -> Result<_, Error> {
+            let fwd = forward(&projection, witness)?;
+            // Retry with a fresh projection if any group exceeds the cap.
+            check_norms(parameters, fwd.outputs())?;
+            Ok(fwd)
+        });
+        match fwd {
+            Ok(fwd) => {
+                chosen = Some((attempt, projection, fwd));
+                break;
+            }
+            Err(err @ Error::NormTooLarge { .. }) => {
+                last_norm_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let (attempt, projection, forward) = match chosen {
+        Some(found) => found,
+        None => return Err(last_norm_err.unwrap_or(Error::NormTooLarge { group: 0 })),
+    };
     timings.time("sumcheck", || {
         let outputs = encode_outputs(forward.outputs())?;
+        transcript.absorb(b"projection-attempt", &[attempt]);
         transcript.absorb(b"outputs", &output_bytes(&outputs));
         let lambda = transcript.challenge_vector::<P::F, P::E>(b"output-weights", outputs.len());
         let mut prover = Prover::<P>::new(witness, &projection, &forward, &lambda, startup)?;
@@ -462,6 +531,7 @@ pub fn prove_reduction_timed<P: Prime>(
         let terminal = prover.terminal().expect("every round is bound");
         transcript.absorb_fields(b"terminal", &[terminal]);
         let proof = ReductionProof {
+            attempt,
             outputs,
             rounds,
             terminal,
@@ -496,6 +566,12 @@ pub fn verify_reduction_timed<P: Prime>(
 ) -> Result<OpeningClaim<P::E>, Error> {
     let seed = timings.time("rest", || -> Result<_, Error> {
         parameters.validate::<P::F>()?;
+        if proof.attempt >= MAX_PROJECTION_ATTEMPTS {
+            return Err(Error::ProofShape(format!(
+                "projection attempt {} exceeds limit {}",
+                proof.attempt, MAX_PROJECTION_ATTEMPTS
+            )));
+        }
         if proof.rounds.len() != parameters.log_n {
             return Err(Error::ProofShape(format!(
                 "{} rounds, expected {}",
@@ -503,12 +579,14 @@ pub fn verify_reduction_timed<P: Prime>(
                 parameters.log_n
             )));
         }
-        Ok(begin::<P>(parameters, commitment, transcript))
+        let base_seed = begin::<P>(parameters, commitment, transcript);
+        Ok(attempt_seed(base_seed, proof.attempt))
     })?;
     let projection = timings.time("sample", || Projection::sample(parameters, seed))?;
     timings.time("rest", || {
         let outputs = decode_outputs::<P::F>(&proof.outputs);
         check_norms(parameters, &outputs)?;
+        transcript.absorb(b"projection-attempt", &[proof.attempt]);
         transcript.absorb(b"outputs", &output_bytes(&proof.outputs));
         let lambda = transcript.challenge_vector::<P::F, P::E>(b"output-weights", outputs.len());
         let mut claim = output_claim(&outputs, &lambda);
@@ -604,6 +682,140 @@ mod tests {
         assert_ne!(
             begin::<P64>(&params, b"c", &mut a),
             begin::<P128>(&params, b"c", &mut b)
+        );
+    }
+
+    #[test]
+    fn attempt_seeds_are_distinct() {
+        let base = [0x5au8; 32];
+        let seeds: Vec<_> = (0..MAX_PROJECTION_ATTEMPTS)
+            .map(|a| attempt_seed(base, a))
+            .collect();
+        for i in 0..seeds.len() {
+            for j in (i + 1)..seeds.len() {
+                assert_ne!(seeds[i], seeds[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn nonzero_attempt_verifies_and_rejects_tampering() {
+        let params = Parameters::balanced(10).unwrap();
+        let bits: Vec<u8> = (0..1u32 << 10).map(|i| (i.count_ones() % 2) as u8).collect();
+        let witness = Witness::Bits(BitVec::from_bits(&bits).unwrap());
+        for attempt in 1..MAX_PROJECTION_ATTEMPTS {
+            let (proof, claim) = prove_reduction_from_attempt::<P64>(
+                &params,
+                &witness,
+                b"c",
+                params.default_startup(),
+                attempt,
+                &mut Shake256Transcript::new(b"retry-test"),
+                &mut Timings::default(),
+            )
+            .unwrap();
+            assert_eq!(proof.attempt, attempt);
+            let checked = verify_reduction::<P64>(
+                &params,
+                b"c",
+                &proof,
+                &mut Shake256Transcript::new(b"retry-test"),
+            )
+            .unwrap();
+            assert_eq!(claim, checked);
+
+            // Tampering with the attempt index fails verification.
+            let mut wrong_attempt = proof.clone();
+            wrong_attempt.attempt = attempt - 1;
+            assert!(verify_reduction::<P64>(
+                &params,
+                b"c",
+                &wrong_attempt,
+                &mut Shake256Transcript::new(b"retry-test"),
+            )
+            .is_err());
+
+            // Out-of-range attempts are rejected immediately as malformed.
+            let mut too_high = proof.clone();
+            too_high.attempt = MAX_PROJECTION_ATTEMPTS;
+            assert!(matches!(
+                verify_reduction::<P64>(
+                    &params,
+                    b"c",
+                    &too_high,
+                    &mut Shake256Transcript::new(b"retry-test"),
+                ),
+                Err(Error::ProofShape(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn prover_retries_when_first_attempt_exceeds_cap() {
+        // Choose a non-Boolean witness whose squared norm sits right at the
+        // boundary of the projection cap so that at least one seed fails
+        // attempt 0 and succeeds on a later attempt in 1..MAX_PROJECTION_ATTEMPTS.
+        let params = Parameters::balanced(10).unwrap();
+        let n = params.n();
+        // Expected ||Y_L||^2 ~= (n/2) * scale^2 * prod(c_i/2) ~= 2.19e9 * scale^2;
+        // at scale = 260 this sits right around the balanced(10) cap (~1.12e14).
+        let scale = 260u64;
+        let values: Vec<_> = (0..n)
+            .map(|i| {
+                let v = if i % 2 == 0 { scale } else { 0 };
+                <P64 as Prime>::F::from_u64(v)
+            })
+            .collect();
+        let witness = Witness::Values(values);
+
+        let mut retried_and_succeeded = false;
+        let mut all_attempts_failed = false;
+        for trial in 0u64..128 {
+            let domain = format!("retry-boundary-{trial}");
+            let base = begin::<P64>(
+                &params,
+                b"c",
+                &mut Shake256Transcript::new(domain.as_bytes()),
+            );
+            let proj0 = Projection::sample(&params, attempt_seed(base, 0)).unwrap();
+            let fwd0 = forward(&proj0, &witness).unwrap();
+            if check_norms(&params, fwd0.outputs()).is_ok() {
+                continue;
+            }
+            match prove_reduction::<P64>(
+                &params,
+                &witness,
+                b"c",
+                0,
+                &mut Shake256Transcript::new(domain.as_bytes()),
+            ) {
+                Ok((proof, _)) => {
+                    assert!(proof.attempt >= 1 && proof.attempt < MAX_PROJECTION_ATTEMPTS);
+                    // Norm check passes on the verifier for this attempt;
+                    // the non-Boolean witness is caught by the terminal check.
+                    assert_eq!(
+                        verify_reduction::<P64>(
+                            &params,
+                            b"c",
+                            &proof,
+                            &mut Shake256Transcript::new(domain.as_bytes()),
+                        ),
+                        Err(Error::TerminalMismatch)
+                    );
+                    retried_and_succeeded = true;
+                }
+                Err(Error::NormTooLarge { .. }) => {
+                    all_attempts_failed = true;
+                }
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+            if retried_and_succeeded && all_attempts_failed {
+                break;
+            }
+        }
+        assert!(
+            retried_and_succeeded,
+            "expected at least one trial to fail attempt 0 and succeed on a retry"
         );
     }
 }
