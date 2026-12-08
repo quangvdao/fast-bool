@@ -79,6 +79,12 @@ fn round_trip<P: Prime>(log_n: usize) {
 
     // Changing one prover message makes verification fail.
     let mut bad = proof.clone();
+    bad.attempt = 1;
+    assert!(verify::<P>(&params, &bad, &narg).is_err());
+    let mut bad = proof.clone();
+    bad.attempt = fastbool::MAX_PROJECTION_ATTEMPTS;
+    assert!(matches!(verify::<P>(&params, &bad, &narg), Err(Error::ProofShape(_))));
+    let mut bad = proof.clone();
     bad.rounds[2][0] += P::E::ONE;
     assert!(verify::<P>(&params, &bad, &narg).is_err());
     let mut bad = proof.clone();

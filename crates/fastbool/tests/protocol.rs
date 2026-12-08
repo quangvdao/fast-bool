@@ -167,6 +167,12 @@ fn tampering<P: Prime>(log_n: usize) {
     bad.reduction.rounds[log_n - 1][1] += one;
     assert!(check(&bad).is_err());
     let mut bad = proof.clone();
+    bad.reduction.attempt = 1;
+    assert!(check(&bad).is_err());
+    let mut bad = proof.clone();
+    bad.reduction.attempt = fastbool::MAX_PROJECTION_ATTEMPTS;
+    assert!(matches!(check(&bad), Err(Error::ProofShape(_))));
+    let mut bad = proof.clone();
     bad.reduction.outputs[0] += 1;
     assert!(check(&bad).is_err());
     // Outputs at the ends of the i32 range exceed the norm cap.

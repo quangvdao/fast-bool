@@ -1,6 +1,7 @@
 //! The SHAKE256 transcript's outputs, pinned to the values of the
 //! implementation before the transcript became a trait (the proof digests
-//! were re-pinned when the parameter absorbs began binding the field), and the I/O
+//! were re-pinned when the parameter absorbs began binding the field and again
+//! when the bounded projection retry counter was added), and the I/O
 //! patterns checked against the calls the protocols make.
 use fastbool::baseline;
 use fastbool::field::{Ext2, ExtensionField, Field, Fp128, Fp64, Prime, PrimeField, P128, P64};
@@ -109,15 +110,15 @@ fn shake256_proofs_are_pinned() {
     assert_eq!(
         fastbool_digest::<P64>(),
         pair(
-            "3850c204ed8c636d051df79bdc653206",
-            "8f1d6b5e5d54008ca0bde1df2e7bd25f"
+            "41dc9501cb5b31e1eb3a9499a739ff03",
+            "9f05928ab2e79b8ea4bd1154514db3cd"
         )
     );
     assert_eq!(
         fastbool_digest::<P128>(),
         pair(
-            "839fac3218c6a31acbcc44c888b65d50",
-            "ed32e00d40cb7affccb6975bc00354ef"
+            "7716ccb4d9e77a53bf9ae8703e07fd7b",
+            "64f61e3183fed301149531e0c7436f5f"
         )
     );
     assert_eq!(baseline_digest::<P64>(), "aacd3bcf4990b0a29ff6b9d8b4ea70d6");

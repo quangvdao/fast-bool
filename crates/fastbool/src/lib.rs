@@ -47,7 +47,7 @@ pub use fastbool_kernels as kernels;
 pub use opening::{Commitment, MockCommitment};
 pub use params::Parameters;
 pub use projection::Projection;
-pub use sumcheck::{OpeningClaim, Proof, ReductionProof};
+pub use sumcheck::{OpeningClaim, Proof, ReductionProof, MAX_PROJECTION_ATTEMPTS};
 pub use timing::Timings;
 pub use transcript::{Shake256Transcript, Transcript};
 pub use witness::{BitVec, Witness};
