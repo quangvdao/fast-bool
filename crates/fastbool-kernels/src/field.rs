@@ -778,11 +778,29 @@ fn fold_weighted_defect_chunk<E: Field>(
 /// `sum_i a_i b_i` for the rounds' linear terms.
 pub fn dot<E: Field>(a: &[E], b: &[E]) -> E {
     assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    if a.len() >= 8 && crate::avx512_ifma::enabled_for::<E>() {
+        return crate::avx512_ifma::dot_slice(a, b);
+    }
     let mut acc = E::Acc::default();
     for (&x, &y) in a.iter().zip(b) {
         E::acc_product(&mut acc, x, y);
     }
     E::acc_value(acc)
+}
+
+/// For each row of length `eq.len()` in `rows`, append `dot(row, eq)` to `out`.
+pub fn dot_rows<E: Field>(rows: &[E], eq: &[E], out: &mut Vec<E>) {
+    assert!(!eq.is_empty() && rows.len().is_multiple_of(eq.len()));
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx512_ifma::enabled_for::<E>() {
+        crate::avx512_ifma::dot_rows(rows, eq, out);
+        return;
+    }
+    out.reserve(rows.len() / eq.len());
+    for row in rows.chunks_exact(eq.len()) {
+        out.push(dot(row, eq));
+    }
 }
 
 /// Precomputed base-3 selector decode table for [`contract_selectors`].
@@ -804,66 +822,116 @@ const SELECTOR_DECODE: [u8; 256] = {
     t
 };
 
+/// Build direct 256-entry `[u32; 4]` selector LUTs (4 KiB per block) for one
+/// group's boundary slice of length `c_out`, appending to `out`.
+fn selector_limb_luts_group<E: Field>(
+    c_out: usize,
+    boundary: &[E],
+    out: &mut Vec<[[u32; 4]; 256]>,
+) {
+    assert_eq!(boundary.len(), c_out);
+    let blocks = c_out.div_ceil(4);
+    out.reserve(blocks);
+    for block in 0..blocks {
+        let b: [E; 4] = std::array::from_fn(|j| {
+            let o = 4 * block + j;
+            if o < c_out {
+                boundary[o]
+            } else {
+                E::ZERO
+            }
+        });
+        // Incremental base-3 table: 80 additions/subtractions, zero divisions.
+        let mut lut81 = [E::ZERO; 81];
+        let mut stride = 1usize;
+        for &bj in &b {
+            for k in 0..stride {
+                let v = lut81[k];
+                lut81[stride + k] = v;
+                lut81[2 * stride + k] = v + bj;
+                lut81[k] = v - bj;
+            }
+            stride *= 3;
+        }
+        let limbs81: [[u32; 4]; 81] = lut81.map(E::to_limbs);
+        out.push(std::array::from_fn(|byte| {
+            limbs81[usize::from(SELECTOR_DECODE[byte])]
+        }));
+    }
+}
+
 /// Build direct 256-entry `[u32; 4]` selector LUTs (4 KiB per block) from `boundary`.
 fn selector_limb_luts<E: Field>(
     groups: usize,
     c_out: usize,
     boundary: &[E],
 ) -> Vec<[[u32; 4]; 256]> {
-    let blocks = c_out.div_ceil(4);
     assert_eq!(boundary.len(), groups * c_out);
-    (0..groups * blocks)
-        .map(|gb| {
-            let (g, block) = (gb / blocks, gb % blocks);
-            let b: [E; 4] = std::array::from_fn(|j| {
-                let o = 4 * block + j;
-                if o < c_out {
-                    boundary[g * c_out + o]
-                } else {
-                    E::ZERO
-                }
-            });
-            // Incremental base-3 table: 80 additions/subtractions, zero divisions.
-            let mut lut81 = [E::ZERO; 81];
-            let mut stride = 1usize;
-            for &bj in &b {
-                for k in 0..stride {
-                    let v = lut81[k];
-                    lut81[stride + k] = v;
-                    lut81[2 * stride + k] = v + bj;
-                    lut81[k] = v - bj;
-                }
-                stride *= 3;
-            }
-            let limbs81: [[u32; 4]; 81] = lut81.map(E::to_limbs);
-            std::array::from_fn(|byte| limbs81[usize::from(SELECTOR_DECODE[byte])])
-        })
-        .collect()
+    let mut out = Vec::with_capacity(groups * c_out.div_ceil(4));
+    for g in 0..groups {
+        selector_limb_luts_group(c_out, &boundary[g * c_out..(g + 1) * c_out], &mut out);
+    }
+    out
 }
 
-/// Accumulate `lut[row[k]]` limbs into `acc[k]` (`k < len`).
+/// Accumulate `luts.len()` selector rows of stride `stride` starting at column
+/// `start` into `acc[..len]`.
 #[inline]
-fn accum_selector_limb_tile(acc: &mut [[u64; 4]], row: &[u8], lut: &[[u32; 4]; 256]) {
+fn accum_selector_rows(
+    acc: &mut [[u64; 4]],
+    bytes: &[u8],
+    stride: usize,
+    start: usize,
+    luts: &[[[u32; 4]; 256]],
+) {
     #[cfg(target_arch = "aarch64")]
-    {
-        crate::neon::accum_selector_limb_tile(acc, row, lut);
+    if matches!(
+        crate::dispatch::backend(),
+        crate::Backend::Neon | crate::Backend::Sme2
+    ) {
+        crate::neon::accum_selector_limb_rows(acc, bytes, stride, start, luts);
+        return;
     }
     #[cfg(target_arch = "x86_64")]
     if matches!(
         crate::dispatch::backend(),
         crate::Backend::Avx2 | crate::Backend::Avx512
     ) {
-        crate::avx2::accum_selector_limb_tile(acc, row, lut);
+        crate::avx2::accum_selector_limb_rows(acc, bytes, stride, start, luts);
         return;
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    for (w, &byte) in acc.iter_mut().zip(row) {
-        let l = lut[usize::from(byte)];
-        w[0] += u64::from(l[0]);
-        w[1] += u64::from(l[1]);
-        w[2] += u64::from(l[2]);
-        w[3] += u64::from(l[3]);
+    acc.fill([0u64; 4]);
+    let len = acc.len();
+    for (gb, lut) in luts.iter().enumerate() {
+        let row = &bytes[gb * stride + start..][..len];
+        for (w, &byte) in acc.iter_mut().zip(row) {
+            let l = lut[usize::from(byte)];
+            w[0] += u64::from(l[0]);
+            w[1] += u64::from(l[1]);
+            w[2] += u64::from(l[2]);
+            w[3] += u64::from(l[3]);
+        }
     }
+}
+
+/// Whether the current backend should use AVX-512 VBMI nibble LUTs for `E`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn use_avx512_byte_luts<E: Field>() -> bool {
+    crate::dispatch::backend() == crate::Backend::Avx512
+        && crate::avx512::selector_byte_supported::<E>()
+}
+
+/// Whether the current backend should use NEON nibble LUTs for narrow rows of `E`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn use_neon_byte_luts<E: Field>(width: usize) -> bool {
+    width < 2048
+        && matches!(
+            crate::dispatch::backend(),
+            crate::Backend::Neon | crate::Backend::Sme2
+        )
+        && crate::neon::selector_byte_supported::<E>()
 }
 
 /// Contract a boundary through a core given by its selector bytes.
@@ -872,10 +940,6 @@ fn accum_selector_limb_tile(acc: &mut [[u64; 4]], row: &[u8], lut: &[[u32; 4]; 2
 /// [`crate::planes`]) and `boundary` `[group][output]`. Returns
 /// `v[(g * c_in + i) * radix + a] = sum_o boundary[g][o] coeff(g, o, i,
 /// a)`, or, with `sum_groups`, `v[i * radix + a]` summed over groups.
-///
-/// Each block of four outputs gets a direct 256-entry `[u32; 4]` table of
-/// the signed sums of its four boundary values, so each selector byte costs
-/// one L1D lookup and four 64-bit limb additions with no decode indirection.
 pub fn contract_selectors<E: Field>(
     bytes: &[u8],
     groups: usize,
@@ -887,10 +951,76 @@ pub fn contract_selectors<E: Field>(
 ) -> Vec<E> {
     let blocks = c_out.div_ceil(4);
     assert_eq!(bytes.len(), groups * blocks * c_in * radix);
-    let luts = selector_limb_luts(groups, c_out, boundary);
     let out_groups = if sum_groups { 1 } else { groups };
     let width = c_in * radix;
-    const TILE: usize = 256;
+
+    #[cfg(target_arch = "x86_64")]
+    if use_avx512_byte_luts::<E>() {
+        let luts = crate::avx512::selector_byte_luts(groups, c_out, boundary);
+        if sum_groups && width >= 4096 && par::threads() > 1 {
+            let chunk = par::chunk_len(width, 2048, 256);
+            return par::collect(width, chunk, |range, sink| {
+                let mut buf = vec![E::ZERO; range.len()];
+                crate::avx512::contract_byte_luts_slice(bytes, width, range.start, &luts, &mut buf);
+                sink.extend(buf);
+            });
+        }
+        let mut out = vec![E::ZERO; out_groups * width];
+        for og in 0..out_groups {
+            let (sub_bytes, sub_luts) = if sum_groups {
+                (bytes, &luts[..])
+            } else {
+                (
+                    &bytes[og * blocks * width..(og + 1) * blocks * width],
+                    &luts[og * blocks..(og + 1) * blocks],
+                )
+            };
+            crate::avx512::contract_byte_luts_slice(
+                sub_bytes,
+                width,
+                0,
+                sub_luts,
+                &mut out[og * width..(og + 1) * width],
+            );
+        }
+        return out;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if use_neon_byte_luts::<E>(width) {
+        let mut out = vec![E::ZERO; out_groups * width];
+        let mut luts = Vec::with_capacity(if sum_groups { groups * blocks } else { blocks });
+        if sum_groups {
+            for g in 0..groups {
+                crate::neon::selector_byte_luts_group(
+                    c_out,
+                    &boundary[g * c_out..(g + 1) * c_out],
+                    &mut luts,
+                );
+            }
+            crate::neon::contract_byte_luts_slice(bytes, width, 0, &luts, &mut out);
+        } else {
+            for g in 0..groups {
+                luts.clear();
+                crate::neon::selector_byte_luts_group(
+                    c_out,
+                    &boundary[g * c_out..(g + 1) * c_out],
+                    &mut luts,
+                );
+                crate::neon::contract_byte_luts_slice(
+                    &bytes[g * blocks * width..(g + 1) * blocks * width],
+                    width,
+                    0,
+                    &luts,
+                    &mut out[g * width..(g + 1) * width],
+                );
+            }
+        }
+        return out;
+    }
+
+    let luts = selector_limb_luts(groups, c_out, boundary);
+    const TILE: usize = 1024;
     if sum_groups && width >= 4096 && par::threads() > 1 {
         let chunk = par::chunk_len(width, 2048, TILE);
         return par::collect(width, chunk, |range, sink| {
@@ -899,11 +1029,7 @@ pub fn contract_selectors<E: Field>(
             while pos < range.end {
                 let len = TILE.min(range.end - pos);
                 let slice = &mut acc[..len];
-                slice.fill([0u64; 4]);
-                for gb in 0..groups * blocks {
-                    let row = &bytes[gb * width + pos..][..len];
-                    accum_selector_limb_tile(slice, row, &luts[gb]);
-                }
+                accum_selector_rows(slice, bytes, width, pos, &luts);
                 for &limbs in slice.iter() {
                     sink.push(E::from_limb_sums(limbs));
                 }
@@ -914,19 +1040,18 @@ pub fn contract_selectors<E: Field>(
     let mut out = vec![E::ZERO; out_groups * width];
     let mut acc = vec![[0u64; 4]; TILE.min(width)];
     for og in 0..out_groups {
-        let gb_range = if sum_groups {
-            0..groups * blocks
+        let (sub_bytes, sub_luts) = if sum_groups {
+            (bytes, &luts[..])
         } else {
-            og * blocks..(og + 1) * blocks
+            (
+                &bytes[og * blocks * width..(og + 1) * blocks * width],
+                &luts[og * blocks..(og + 1) * blocks],
+            )
         };
         for start in (0..width).step_by(TILE) {
             let len = TILE.min(width - start);
             let slice = &mut acc[..len];
-            slice.fill([0u64; 4]);
-            for gb in gb_range.clone() {
-                let row = &bytes[gb * width + start..][..len];
-                accum_selector_limb_tile(slice, row, &luts[gb]);
-            }
+            accum_selector_rows(slice, sub_bytes, width, start, sub_luts);
             let dst = &mut out[og * width + start..][..len];
             for (d, &limbs) in dst.iter_mut().zip(slice.iter()) {
                 *d = E::from_limb_sums(limbs);
@@ -934,6 +1059,145 @@ pub fn contract_selectors<E: Field>(
         }
     }
     out
+}
+
+/// Contract a core per group (`sum_groups = false`) and immediately dot each
+/// `(group, input)` channel of length `radix` with `eq`, avoiding the
+/// intermediate `groups * c_in * radix` allocation.
+pub fn contract_selectors_dot_groups<E: Field>(
+    bytes: &[u8],
+    groups: usize,
+    c_out: usize,
+    c_in: usize,
+    radix: usize,
+    boundary: &[E],
+    eq: &[E],
+) -> Vec<E> {
+    let blocks = c_out.div_ceil(4);
+    let width = c_in * radix;
+    assert_eq!(bytes.len(), groups * blocks * width);
+    assert_eq!(boundary.len(), groups * c_out);
+    assert_eq!(eq.len(), radix);
+    let group_stride = blocks * width;
+    contract_selectors_dot_groups_streaming(
+        groups,
+        c_out,
+        c_in,
+        radix,
+        boundary,
+        eq,
+        || (),
+        |_, g, dst| dst.copy_from_slice(&bytes[g * group_stride..(g + 1) * group_stride]),
+    )
+}
+
+/// Streaming version of [`contract_selectors_dot_groups`]: generates each
+/// group's `blocks * c_in * radix` selector bytes on demand into an L1-resident
+/// buffer, contracts through that group's boundary, and dots each `radix`-wide
+/// channel with `eq`.
+#[allow(clippy::too_many_arguments)]
+pub fn contract_selectors_dot_groups_streaming<E, S, MakeState, FillGroup>(
+    groups: usize,
+    c_out: usize,
+    c_in: usize,
+    radix: usize,
+    boundary: &[E],
+    eq: &[E],
+    make_state: MakeState,
+    fill_group: FillGroup,
+) -> Vec<E>
+where
+    E: Field,
+    MakeState: Fn() -> S + Sync,
+    FillGroup: Fn(&mut S, usize, &mut [u8]) + Sync,
+{
+    let blocks = c_out.div_ceil(4);
+    let width = c_in * radix;
+    assert_eq!(boundary.len(), groups * c_out);
+    assert_eq!(eq.len(), radix);
+    let group_bytes = blocks * width;
+
+    let run_groups = |range: Range<usize>, out: &mut Vec<E>| {
+        let mut state = make_state();
+        let mut buf = vec![0u8; group_bytes];
+        let mut vals = vec![E::ZERO; width];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512_byte_luts::<E>() {
+            let mut luts = Vec::with_capacity(blocks);
+            for g in range {
+                fill_group(&mut state, g, &mut buf);
+                luts.clear();
+                crate::avx512::selector_byte_luts_group(
+                    c_out,
+                    &boundary[g * c_out..(g + 1) * c_out],
+                    &mut luts,
+                );
+                crate::avx512::contract_byte_luts_slice(&buf, width, 0, &luts, &mut vals);
+                dot_rows(&vals, eq, out);
+            }
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if use_neon_byte_luts::<E>(width) {
+            let mut luts = Vec::with_capacity(blocks);
+            for g in range {
+                fill_group(&mut state, g, &mut buf);
+                luts.clear();
+                crate::neon::selector_byte_luts_group(
+                    c_out,
+                    &boundary[g * c_out..(g + 1) * c_out],
+                    &mut luts,
+                );
+                crate::neon::contract_byte_luts_slice(&buf, width, 0, &luts, &mut vals);
+                dot_rows(&vals, eq, out);
+            }
+            return;
+        }
+        const TILE: usize = 1024;
+        let mut luts = Vec::with_capacity(blocks);
+        let mut acc = vec![[0u64; 4]; TILE.min(width)];
+        for g in range {
+            fill_group(&mut state, g, &mut buf);
+            luts.clear();
+            selector_limb_luts_group(c_out, &boundary[g * c_out..(g + 1) * c_out], &mut luts);
+            for start in (0..width).step_by(TILE) {
+                let len = TILE.min(width - start);
+                let slice = &mut acc[..len];
+                accum_selector_rows(slice, &buf, width, start, &luts);
+                for (d, &limbs) in vals[start..start + len].iter_mut().zip(slice.iter()) {
+                    *d = E::from_limb_sums(limbs);
+                }
+            }
+            dot_rows(&vals, eq, out);
+        }
+    };
+
+    if par::threads() > 1 && groups >= 2 && group_bytes >= 8192 {
+        let chunk = par::chunk_len(groups, 1, 1);
+        return par::collect(groups * c_in, chunk * c_in, |range, sink| {
+            let g_start = range.start / c_in;
+            let g_end = range.end / c_in;
+            let mut local = Vec::with_capacity((g_end - g_start) * c_in);
+            run_groups(g_start..g_end, &mut local);
+            sink.extend(local);
+        });
+    }
+    let mut out = Vec::with_capacity(groups * c_in);
+    run_groups(0..groups, &mut out);
+    out
+}
+
+/// Choose how many `eq_lo` tiles to batch per super-tile (targeting ~1024
+/// addresses for L1D LUT reuse while keeping enough chunks for worker threads).
+#[inline]
+fn dot_super_tile(eq_hi_len: usize, tile: usize) -> usize {
+    let target = (1024 / tile.max(1)).max(1);
+    let max_st = if par::threads() > 1 {
+        (eq_hi_len / par::threads()).max(1)
+    } else {
+        eq_hi_len.max(1)
+    };
+    target.min(max_st).min(eq_hi_len.max(1))
 }
 
 /// Contract a first core (`c_in = 1`, `sum_groups = true`) and immediately
@@ -951,23 +1215,140 @@ pub fn contract_selectors_dot<E: Field>(
     let blocks = c_out.div_ceil(4);
     assert_eq!(bytes.len(), groups * blocks * radix);
     assert_eq!(eq_hi.len() * eq_lo.len(), radix);
-    let luts = selector_limb_luts(groups, c_out, boundary);
     let tile = eq_lo.len();
+    let st = dot_super_tile(eq_hi.len(), tile);
+
+    #[cfg(target_arch = "x86_64")]
+    if use_avx512_byte_luts::<E>() {
+        let luts = crate::avx512::selector_byte_luts(groups, c_out, boundary);
+        let run_range = |range: Range<usize>| {
+            let mut vals = vec![E::ZERO; tile];
+            let mut total = E::ZERO;
+            for hi_idx in range {
+                let start = hi_idx * tile;
+                crate::avx512::contract_byte_luts_slice(bytes, radix, start, &luts, &mut vals);
+                total += eq_hi[hi_idx] * dot(&vals, eq_lo);
+            }
+            total
+        };
+        if radix >= 4096 && eq_hi.len() > 1 && par::threads() > 1 {
+            let chunk = par::chunk_len(eq_hi.len(), 2048usize.div_ceil(tile).max(1), 1);
+            return par::map_reduce(eq_hi.len(), chunk, || E::ZERO, run_range, |a, b| a + b);
+        }
+        return run_range(0..eq_hi.len());
+    }
+
+    let luts = selector_limb_luts(groups, c_out, boundary);
     let run_range = |range: Range<usize>| {
-        let mut acc = vec![[0u64; 4]; tile];
+        let mut acc = vec![[0u64; 4]; st * tile];
+        let mut vals = vec![E::ZERO; tile];
         let mut total = E::ZERO;
-        for hi_idx in range {
-            let start = hi_idx * tile;
-            acc.fill([0u64; 4]);
-            for gb in 0..groups * blocks {
-                let row = &bytes[gb * radix + start..][..tile];
-                accum_selector_limb_tile(&mut acc, row, &luts[gb]);
+        let mut hi0 = range.start;
+        while hi0 < range.end {
+            let count = st.min(range.end - hi0);
+            let len = count * tile;
+            let start = hi0 * tile;
+            accum_selector_rows(&mut acc[..len], bytes, radix, start, &luts);
+            for sub in 0..count {
+                let off = sub * tile;
+                for (dst, &limbs) in vals.iter_mut().zip(&acc[off..off + tile]) {
+                    *dst = E::from_limb_sums(limbs);
+                }
+                total += eq_hi[hi0 + sub] * dot(&vals, eq_lo);
             }
-            let mut dot_acc = E::Acc::default();
-            for (&limbs, &wlo) in acc.iter().zip(eq_lo) {
-                E::acc_product(&mut dot_acc, wlo, E::from_limb_sums(limbs));
+            hi0 += count;
+        }
+        total
+    };
+    if radix >= 4096 && eq_hi.len() > 1 && par::threads() > 1 {
+        let chunk = par::chunk_len(eq_hi.len(), 2048usize.div_ceil(tile).max(1), 1);
+        par::map_reduce(eq_hi.len(), chunk, || E::ZERO, run_range, |a, b| a + b)
+    } else {
+        run_range(0..eq_hi.len())
+    }
+}
+
+/// Streaming version of [`contract_selectors_dot`]: generates each super-tile's
+/// selector bytes on demand into a small L1/L2-resident buffer per thread
+/// (`gb_len * len` bytes, row stride `len`), avoiding allocating the full core
+/// and parallelizing keystream expansion across worker threads.
+#[allow(clippy::too_many_arguments)]
+pub fn contract_selectors_dot_streaming<E, S, MakeState, FillTile>(
+    groups: usize,
+    c_out: usize,
+    radix: usize,
+    boundary: &[E],
+    eq_hi: &[E],
+    eq_lo: &[E],
+    make_state: MakeState,
+    fill_tile: FillTile,
+) -> E
+where
+    E: Field,
+    MakeState: Fn() -> S + Sync,
+    FillTile: Fn(&mut S, usize, usize, usize, &mut [u8]) + Sync,
+{
+    let blocks = c_out.div_ceil(4);
+    let gb_len = groups * blocks;
+    assert_eq!(boundary.len(), groups * c_out);
+    assert_eq!(eq_hi.len() * eq_lo.len(), radix);
+    let tile = eq_lo.len();
+    let st = dot_super_tile(eq_hi.len(), tile);
+
+    #[cfg(target_arch = "x86_64")]
+    if use_avx512_byte_luts::<E>() {
+        let luts = crate::avx512::selector_byte_luts(groups, c_out, boundary);
+        let run_range = |range: Range<usize>| {
+            let mut state = make_state();
+            let mut tile_bytes = vec![0u8; gb_len * st * tile];
+            let mut vals = vec![E::ZERO; tile];
+            let mut total = E::ZERO;
+            let mut hi0 = range.start;
+            while hi0 < range.end {
+                let count = st.min(range.end - hi0);
+                let len = count * tile;
+                let start = hi0 * tile;
+                let slice = &mut tile_bytes[..gb_len * len];
+                fill_tile(&mut state, gb_len, start, len, slice);
+                for sub in 0..count {
+                    let off = sub * tile;
+                    crate::avx512::contract_byte_luts_slice(slice, len, off, &luts, &mut vals);
+                    total += eq_hi[hi0 + sub] * dot(&vals, eq_lo);
+                }
+                hi0 += count;
             }
-            total += eq_hi[hi_idx] * E::acc_value(dot_acc);
+            total
+        };
+        if radix >= 4096 && eq_hi.len() > 1 && par::threads() > 1 {
+            let chunk = par::chunk_len(eq_hi.len(), 2048usize.div_ceil(tile).max(1), 1);
+            return par::map_reduce(eq_hi.len(), chunk, || E::ZERO, run_range, |a, b| a + b);
+        }
+        return run_range(0..eq_hi.len());
+    }
+
+    let luts = selector_limb_luts(groups, c_out, boundary);
+    let run_range = |range: Range<usize>| {
+        let mut state = make_state();
+        let mut tile_bytes = vec![0u8; gb_len * st * tile];
+        let mut acc = vec![[0u64; 4]; st * tile];
+        let mut vals = vec![E::ZERO; tile];
+        let mut total = E::ZERO;
+        let mut hi0 = range.start;
+        while hi0 < range.end {
+            let count = st.min(range.end - hi0);
+            let len = count * tile;
+            let start = hi0 * tile;
+            let slice = &mut tile_bytes[..gb_len * len];
+            fill_tile(&mut state, gb_len, start, len, slice);
+            accum_selector_rows(&mut acc[..len], slice, len, 0, &luts);
+            for sub in 0..count {
+                let off = sub * tile;
+                for (dst, &limbs) in vals.iter_mut().zip(&acc[off..off + tile]) {
+                    *dst = E::from_limb_sums(limbs);
+                }
+                total += eq_hi[hi0 + sub] * dot(&vals, eq_lo);
+            }
+            hi0 += count;
         }
         total
     };

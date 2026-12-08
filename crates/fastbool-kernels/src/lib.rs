@@ -636,4 +636,146 @@ mod tests {
     fn sme_dense_layer_handles_zero_groups() {
         assert!(!crate::sme::dense_layer_i64(0, 1, 1, 1, &[], &[], &mut []));
     }
+
+    #[test]
+    fn dot_and_dot_rows_match_scalar_across_backends() {
+        fn check<E: Field>(mk: fn(u64) -> E) {
+            for len in [0usize, 1, 7, 8, 9, 16, 31, 32, 300] {
+                let a: Vec<E> = (0..len as u64).map(|i| mk(10 + i)).collect();
+                let b: Vec<E> = (0..len as u64).map(|i| mk(500 + 3 * i)).collect();
+                let expected = a.iter().zip(&b).fold(E::ZERO, |s, (&x, &y)| s + x * y);
+                each_backend(|bk| {
+                    assert_eq!(crate::field::dot(&a, &b), expected, "dot len={len} {bk:?}");
+                });
+            }
+            for (n_rows, radix) in [(1, 8), (7, 16), (8, 8), (17, 32), (9, 140)] {
+                let rows: Vec<E> = (0..(n_rows * radix) as u64).map(|i| mk(7 + i)).collect();
+                let eq: Vec<E> = (0..radix as u64).map(|i| mk(900 + i)).collect();
+                let expected: Vec<E> = rows
+                    .chunks_exact(radix)
+                    .map(|r| r.iter().zip(&eq).fold(E::ZERO, |s, (&x, &y)| s + x * y))
+                    .collect();
+                each_backend(|bk| {
+                    let mut got = Vec::new();
+                    crate::field::dot_rows(&rows, &eq, &mut got);
+                    assert_eq!(got, expected, "dot_rows ({n_rows},{radix}) {bk:?}");
+                });
+            }
+        }
+        check::<Ext2>(ext);
+        check::<Fp128>(|i| Fp128::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678) * Fp128::from_u64(i + 7));
+    }
+
+    #[test]
+    fn selector_contraction_variants_match_across_backends() {
+        fn check<E: Field>(mk: fn(u64) -> E) {
+            // Cover narrow/non-multiple-of-32 widths, wide widths, partial output blocks,
+            // and > 128 total blocks (testing u16 byte-limb batch flushing).
+            let shapes = [
+                (2usize, 3usize, 5usize, 8usize),   // partial block, width=40
+                (3, 5, 7, 16),                      // width=112
+                (4, 43, 43, 8),                     // upper-core shape, width=344
+                (4, 17, 1, 2048),                   // wide core-0 shape
+                (3, 180, 1, 64),                    // 3 * 45 = 135 > 128 blocks!
+            ];
+            for (groups, c_out, c_in, radix) in shapes {
+                let blocks = c_out.div_ceil(4);
+                let width = c_in * radix;
+                let sel = selector_bytes(groups * blocks * width, 77 + groups as u64 + c_out as u64);
+                let boundary: Vec<E> = (0..(groups * c_out) as u64).map(|i| mk(100 + i)).collect();
+                let eq: Vec<E> = (0..radix as u64).map(|i| mk(700 + i)).collect();
+
+                let mut ref_full: Option<Vec<E>> = None;
+                let mut ref_sum: Option<Vec<E>> = None;
+                let mut ref_groups_dot: Option<Vec<E>> = None;
+                let mut ref_c0_dot: Option<E> = None;
+
+                each_backend(|bk| {
+                    let full = crate::field::contract_selectors(
+                        &sel, groups, c_out, c_in, radix, &boundary, false,
+                    );
+                    let sum = crate::field::contract_selectors(
+                        &sel, groups, c_out, c_in, radix, &boundary, true,
+                    );
+                    let groups_dot = crate::field::contract_selectors_dot_groups(
+                        &sel, groups, c_out, c_in, radix, &boundary, &eq,
+                    );
+                    let expected_gd: Vec<E> = full
+                        .chunks_exact(radix)
+                        .map(|ch| ch.iter().zip(&eq).fold(E::ZERO, |s, (&a, &b)| s + a * b))
+                        .collect();
+                    assert_eq!(groups_dot, expected_gd, "dot_groups vs full {bk:?}");
+                    if let Some(rf) = &ref_full {
+                        assert_eq!(
+                            &full, rf,
+                            "contract(false) ({groups},{c_out},{c_in},{radix}) {bk:?}"
+                        );
+                    } else {
+                        ref_full = Some(full);
+                    }
+                    if let Some(rs) = &ref_sum {
+                        assert_eq!(
+                            &sum, rs,
+                            "contract(true) ({groups},{c_out},{c_in},{radix}) {bk:?}"
+                        );
+                    } else {
+                        ref_sum = Some(sum);
+                    }
+                    if let Some(rgd) = &ref_groups_dot {
+                        assert_eq!(
+                            &groups_dot, rgd,
+                            "dot_groups ({groups},{c_out},{c_in},{radix}) {bk:?}"
+                        );
+                    } else {
+                        ref_groups_dot = Some(groups_dot);
+                    }
+                    if c_in == 1 {
+                        let lo_len = radix.min(16);
+                        let hi_len = radix / lo_len;
+                        let eq_hi: Vec<E> = (0..hi_len as u64).map(|i| mk(300 + i)).collect();
+                        let eq_lo: Vec<E> = (0..lo_len as u64).map(|i| mk(400 + i)).collect();
+                        let rs = ref_sum.as_ref().unwrap();
+                        let mut expected = E::ZERO;
+                        for (h, &wh) in eq_hi.iter().enumerate() {
+                            let mut sub = E::ZERO;
+                            for (l, &wl) in eq_lo.iter().enumerate() {
+                                sub += wl * rs[h * lo_len + l];
+                            }
+                            expected += wh * sub;
+                        }
+                        if let Some(rc) = ref_c0_dot {
+                            assert_eq!(expected, rc);
+                        } else {
+                            ref_c0_dot = Some(expected);
+                        }
+                        let got = crate::field::contract_selectors_dot(
+                            &sel, groups, c_out, radix, &boundary, &eq_hi, &eq_lo,
+                        );
+                        assert_eq!(got, expected, "dot_c0 ({groups},{c_out},{radix}) {bk:?}");
+                        let got_s = crate::field::contract_selectors_dot_streaming(
+                            groups,
+                            c_out,
+                            radix,
+                            &boundary,
+                            &eq_hi,
+                            &eq_lo,
+                            || (),
+                            |_, gb_len, start, len, dst| {
+                                for gb in 0..gb_len {
+                                    dst[gb * len..(gb + 1) * len]
+                                        .copy_from_slice(&sel[gb * radix + start..][..len]);
+                                }
+                            },
+                        );
+                        assert_eq!(
+                            got_s, expected,
+                            "dot_c0_stream ({groups},{c_out},{radix}) {bk:?}"
+                        );
+                    }
+                });
+            }
+        }
+        check::<Ext2>(ext);
+        check::<Fp128>(|i| Fp128::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xabcdef01) * Fp128::from_u64(i + 13));
+    }
 }

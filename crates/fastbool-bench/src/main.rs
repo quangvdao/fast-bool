@@ -25,7 +25,8 @@
 //! gathering (untimed), so the largest sizes fit in memory.
 //!
 //! - `fastbool` records `pack`, `sample`, `forward` and `sumcheck` for the
-//!   prover, and `sample` and `rest` for the verifier.
+//!   prover, and `weight` (streaming matrix expansion and evaluation) and
+//!   `rest` for the verifier.
 //! - `baseline` (the published baseline: three pattern rounds with 8-bit
 //!   patterns below `n = 2^23`, four with 16-bit patterns from there on)
 //!   and `baseline3` (three rounds at every size) record

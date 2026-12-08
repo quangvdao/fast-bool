@@ -27,7 +27,7 @@
 use crate::params::{Parameters, SAMPLER_VERSION};
 use crate::sumcheck::eq_table;
 use crate::Error;
-use aes::cipher::{KeyIvInit, StreamCipher};
+use aes::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use fastbool_field::{ExtensionField, Field, PrimeField};
 use fastbool_kernels::field;
 use fastbool_kernels::planes::{selector_coefficient, selectors_to_coeffs};
@@ -219,25 +219,88 @@ impl Projection {
                     &eq_lo,
                 ));
             }
-            let values = core.contract(&boundary, false);
             let eq = eq_table(block);
-            boundary = values
-                .chunks_exact(core.radix)
-                .map(|channel| field::dot(channel, &eq))
-                .collect();
+            boundary = field::contract_selectors_dot_groups(
+                &core.bytes,
+                core.groups,
+                core.c_out,
+                core.c_in,
+                core.radix,
+                &boundary,
+                &eq,
+            );
         }
         unreachable!("the loop returns at the first core")
     }
 
-    /// `w~(point)` straight from the seed, as a verifier that never sampled
-    /// the projection would compute it.
+    /// `w~(point)` straight from the seed, streaming each core's AES-128-CTR
+    /// keystream into small L1/L2-resident buffers without materializing the
+    /// full projection matrix.
     pub fn weight_from_seed<F: PrimeField, E: ExtensionField<F>>(
         parameters: &Parameters,
         seed: [u8; 32],
         point: &[E],
         lambda: &[E],
     ) -> Result<E, Error> {
-        Self::sample(parameters, seed)?.weight_eval::<F, E>(point, lambda)
+        parameters.check_shape()?;
+        if crate::pow2(point.len()) != Some(parameters.n()) {
+            return Err(Error::Input("point length does not match n".into()));
+        }
+        if lambda.len() != parameters.outputs() {
+            return Err(Error::Input("wrong number of output weights".into()));
+        }
+        let widths = parameters.widths();
+        let radices = parameters.radices();
+        let groups = parameters.groups();
+        let mut boundary = lambda.to_vec();
+        let mut offset = 0usize;
+        for level in (0..widths.len()).rev() {
+            let c_out = widths[level];
+            let c_in = if level == 0 { 1 } else { widths[level - 1] };
+            let radix = radices[level];
+            let bits = radix.trailing_zeros() as usize;
+            let block = &point[offset..offset + bits];
+            offset += bits;
+            let (key, iv) = key_iv(&core_domain(&seed, level, groups, c_out, c_in, radix));
+            if level == 0 {
+                let low_bits = bits.min(8);
+                let eq_hi = eq_table(&block[..bits - low_bits]);
+                let eq_lo = eq_table(&block[bits - low_bits..]);
+                return Ok(field::contract_selectors_dot_streaming(
+                    groups,
+                    c_out,
+                    radix,
+                    &boundary,
+                    &eq_hi,
+                    &eq_lo,
+                    || Aes128Ctr::new(&key.into(), &iv.into()),
+                    |cipher, gb_len, start, len, dst| {
+                        dst.fill(0);
+                        for gb in 0..gb_len {
+                            cipher.seek(gb * radix + start);
+                            cipher.apply_keystream(&mut dst[gb * len..(gb + 1) * len]);
+                        }
+                    },
+                ));
+            }
+            let eq = eq_table(block);
+            let group_bytes = c_out.div_ceil(4) * c_in * radix;
+            boundary = field::contract_selectors_dot_groups_streaming(
+                groups,
+                c_out,
+                c_in,
+                radix,
+                &boundary,
+                &eq,
+                || Aes128Ctr::new(&key.into(), &iv.into()),
+                |cipher, g, dst| {
+                    cipher.seek(g * group_bytes);
+                    dst.fill(0);
+                    cipher.apply_keystream(dst);
+                },
+            );
+        }
+        unreachable!("check_shape guarantees at least one core")
     }
 
     /// The dense column `Pi e_index`, for tests: entry `(g, o)` of the
@@ -335,6 +398,33 @@ mod tests {
         assert_eq!(
             pi.weight_eval::<Fp64, Ext2>(&point, &lambda).unwrap(),
             eq_dot(&w, &point)
+        );
+        assert_eq!(
+            Projection::weight_from_seed::<Fp64, Ext2>(&p, [1; 32], &point, &lambda).unwrap(),
+            eq_dot(&w, &point)
+        );
+    }
+
+    #[test]
+    fn weight_from_seed_matches_weight_eval_p64_and_p128() {
+        use fastbool_field::Fp128;
+        let p = Parameters::balanced(14).unwrap();
+        let pi = Projection::sample(&p, [42; 32]).unwrap();
+        let pt64: Vec<Ext2> = (0..14).map(ext).collect();
+        let lam64: Vec<Ext2> = (0..p.outputs() as u64).map(|i| ext(100 + i)).collect();
+        assert_eq!(
+            Projection::weight_from_seed::<Fp64, Ext2>(&p, [42; 32], &pt64, &lam64).unwrap(),
+            pi.weight_eval::<Fp64, Ext2>(&pt64, &lam64).unwrap()
+        );
+        let pt128: Vec<Fp128> = (0..14)
+            .map(|i| Fp128::from_u64(7 + 19 * i) * Fp128::from_u64(101 + i))
+            .collect();
+        let lam128: Vec<Fp128> = (0..p.outputs() as u64)
+            .map(|i| Fp128::from_u64(31 + 11 * i) * Fp128::from_u64(17 + i))
+            .collect();
+        assert_eq!(
+            Projection::weight_from_seed::<Fp128, Fp128>(&p, [42; 32], &pt128, &lam128).unwrap(),
+            pi.weight_eval::<Fp128, Fp128>(&pt128, &lam128).unwrap()
         );
     }
 }

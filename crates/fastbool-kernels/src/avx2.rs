@@ -749,16 +749,6 @@ unsafe fn materialize_chunk<E: fastbool_field::Field>(
 }
 
 /// Accumulate `lut[row[k]]` 4x`u32` limbs into `acc[k]` 4x`u64` using AVX2 `vpmovzxdq`.
-pub(crate) fn accum_selector_limb_tile(
-    acc: &mut [[u64; 4]],
-    row: &[u8],
-    lut: &[[u32; 4]; 256],
-) {
-    assert_eq!(acc.len(), row.len());
-    // SAFETY: Caller only invokes this when AVX2 is available.
-    unsafe { accum_selector_limb_tile_inner(acc, row, lut) }
-}
-
 #[target_feature(enable = "avx2")]
 unsafe fn accum_selector_limb_tile_inner(
     acc: &mut [[u64; 4]],
@@ -792,6 +782,138 @@ unsafe fn accum_selector_limb_tile_inner(
             let a0 = _mm256_loadu_si256(ap.add(k).cast());
             _mm256_storeu_si256(ap.add(k).cast(), _mm256_add_epi64(a0, v0));
         }
+    }
+}
+
+/// Accumulate `luts.len()` selector rows of stride `stride` starting at column
+/// `start` into `acc[..len]` in 4-row batches, keeping 4 `[u64; 4]` accumulators
+/// in YMM registers across each batch.
+pub(crate) fn accum_selector_limb_rows(
+    acc: &mut [[u64; 4]],
+    bytes: &[u8],
+    stride: usize,
+    start: usize,
+    luts: &[[[u32; 4]; 256]],
+) {
+    let gb_len = luts.len();
+    assert!(start + acc.len() <= stride);
+    assert!(bytes.len() >= gb_len * stride);
+    if gb_len == 0 {
+        acc.fill([0u64; 4]);
+        return;
+    }
+    let mut gb = 0usize;
+    while gb + 4 <= gb_len {
+        // SAFETY: caller only invokes this under AVX2; bounds asserted above.
+        unsafe {
+            accum_selector_batch4_inner(acc, bytes, stride, start, gb, luts, gb == 0);
+        }
+        gb += 4;
+    }
+    if gb == 0 {
+        acc.fill([0u64; 4]);
+    }
+    while gb < gb_len {
+        let row = &bytes[gb * stride + start..][..acc.len()];
+        // SAFETY: caller only invokes this under AVX2.
+        unsafe { accum_selector_limb_tile_inner(acc, row, &luts[gb]) };
+        gb += 1;
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn accum_selector_batch4_inner(
+    acc: &mut [[u64; 4]],
+    bytes: &[u8],
+    stride: usize,
+    start: usize,
+    gb0: usize,
+    luts: &[[[u32; 4]; 256]],
+    first: bool,
+) {
+    let n = acc.len();
+    let ap = acc.as_mut_ptr();
+    // SAFETY: `gb0 + 4 <= luts.len()` and `bytes.len() >= luts.len() * stride`.
+    let (rps, lps) = unsafe {
+        (
+            [
+                bytes.as_ptr().add(gb0 * stride + start),
+                bytes.as_ptr().add((gb0 + 1) * stride + start),
+                bytes.as_ptr().add((gb0 + 2) * stride + start),
+                bytes.as_ptr().add((gb0 + 3) * stride + start),
+            ],
+            [
+                luts[gb0].as_ptr(),
+                luts[gb0 + 1].as_ptr(),
+                luts[gb0 + 2].as_ptr(),
+                luts[gb0 + 3].as_ptr(),
+            ],
+        )
+    };
+    let mut k = 0usize;
+    while k + 4 <= n {
+        // SAFETY: `k + 4 <= n == acc.len()`, `start + n <= stride`, `lps[j]` has 256 entries.
+        unsafe {
+            let (mut a0, mut a1, mut a2, mut a3) = if first {
+                let z = _mm256_setzero_si256();
+                (z, z, z, z)
+            } else {
+                (
+                    _mm256_loadu_si256(ap.add(k).cast()),
+                    _mm256_loadu_si256(ap.add(k + 1).cast()),
+                    _mm256_loadu_si256(ap.add(k + 2).cast()),
+                    _mm256_loadu_si256(ap.add(k + 3).cast()),
+                )
+            };
+            for j in 0..4 {
+                let w = rps[j].add(k).cast::<u32>().read_unaligned();
+                let lp = lps[j];
+                a0 = _mm256_add_epi64(
+                    a0,
+                    _mm256_cvtepu32_epi64(_mm_loadu_si128(lp.add((w & 0xFF) as usize).cast())),
+                );
+                a1 = _mm256_add_epi64(
+                    a1,
+                    _mm256_cvtepu32_epi64(_mm_loadu_si128(
+                        lp.add(((w >> 8) & 0xFF) as usize).cast(),
+                    )),
+                );
+                a2 = _mm256_add_epi64(
+                    a2,
+                    _mm256_cvtepu32_epi64(_mm_loadu_si128(
+                        lp.add(((w >> 16) & 0xFF) as usize).cast(),
+                    )),
+                );
+                a3 = _mm256_add_epi64(
+                    a3,
+                    _mm256_cvtepu32_epi64(_mm_loadu_si128(lp.add((w >> 24) as usize).cast())),
+                );
+            }
+            _mm256_storeu_si256(ap.add(k).cast(), a0);
+            _mm256_storeu_si256(ap.add(k + 1).cast(), a1);
+            _mm256_storeu_si256(ap.add(k + 2).cast(), a2);
+            _mm256_storeu_si256(ap.add(k + 3).cast(), a3);
+        }
+        k += 4;
+    }
+    while k < n {
+        // SAFETY: `k < n`.
+        unsafe {
+            let mut a0 = if first {
+                _mm256_setzero_si256()
+            } else {
+                _mm256_loadu_si256(ap.add(k).cast())
+            };
+            for j in 0..4 {
+                let b0 = usize::from(*rps[j].add(k));
+                a0 = _mm256_add_epi64(
+                    a0,
+                    _mm256_cvtepu32_epi64(_mm_loadu_si128(lps[j].add(b0).cast())),
+                );
+            }
+            _mm256_storeu_si256(ap.add(k).cast(), a0);
+        }
+        k += 1;
     }
 }
 

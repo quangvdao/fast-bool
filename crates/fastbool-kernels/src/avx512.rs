@@ -6,7 +6,7 @@
 //! `avx512vbmi` (present on AMD Zen 4+ and Intel Ice Lake+).
 use crate::par;
 use crate::planes::TernaryPlanes;
-use fastbool_field::{Ext2, Field, Fp128};
+use fastbool_field::{Ext2, Field, Fp128, Fp64, PrimeField};
 use std::any::TypeId;
 use std::arch::x86_64::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1991,5 +1991,362 @@ unsafe fn prefix_contract_signed_inner<E: Field>(
             }
             h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
         }
+    }
+}
+
+// ============================================================================
+// AVX-512 VBMI byte-limb nibble-LUT selector contraction (`Ext2` and `Fp128`)
+// ============================================================================
+
+/// Whether AVX-512 VBMI byte-limb selector contraction supports `E`.
+#[inline]
+pub(crate) fn selector_byte_supported<E: Field>() -> bool {
+    TypeId::of::<E>() == TypeId::of::<Ext2>() || TypeId::of::<E>() == TypeId::of::<Fp128>()
+}
+
+/// Convert an `Ext2` or `Fp128` into its 16 little-endian canonical bytes.
+#[inline(always)]
+fn field_to_le16<E: Field>(x: E) -> [u8; 16] {
+    if TypeId::of::<E>() == TypeId::of::<Ext2>() {
+        // SAFETY: `E` is `Ext2`.
+        let v: Ext2 = unsafe { std::mem::transmute_copy(&x) };
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&v.c0.value().to_le_bytes());
+        out[8..].copy_from_slice(&v.c1.value().to_le_bytes());
+        out
+    } else {
+        // SAFETY: caller checked `selector_byte_supported::<E>()`, so `E` is `Fp128`.
+        let v: Fp128 = unsafe { std::mem::transmute_copy(&x) };
+        v.value().to_le_bytes()
+    }
+}
+
+/// Transpose 16 rows of `[lo[i]: 16B, hi[i]: 16B]` into 16 byte-limb tables `[u8; 32]`.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn transpose_nibble_luts(lo: &[[u8; 16]; 16], hi: &[[u8; 16]; 16]) -> [[u8; 32]; 16] {
+    let mut a = [_mm256_setzero_si256(); 16];
+    for i in 0..16 {
+        // SAFETY: `lo[i]` and `hi[i]` are 16-byte arrays.
+        unsafe {
+            let l = _mm_loadu_si128(lo[i].as_ptr().cast());
+            let h = _mm_loadu_si128(hi[i].as_ptr().cast());
+            a[i] = _mm256_inserti128_si256(_mm256_castsi128_si256(l), h, 1);
+        }
+    }
+    let mut b = [_mm256_setzero_si256(); 16];
+    for k in 0..8 {
+        b[2 * k] = _mm256_unpacklo_epi8(a[2 * k], a[2 * k + 1]);
+        b[2 * k + 1] = _mm256_unpackhi_epi8(a[2 * k], a[2 * k + 1]);
+    }
+    let mut c = [_mm256_setzero_si256(); 16];
+    for k in 0..4 {
+        for h in 0..2 {
+            c[4 * k + 2 * h] = _mm256_unpacklo_epi16(b[4 * k + h], b[4 * k + 2 + h]);
+            c[4 * k + 2 * h + 1] = _mm256_unpackhi_epi16(b[4 * k + h], b[4 * k + 2 + h]);
+        }
+    }
+    let mut d = [_mm256_setzero_si256(); 16];
+    for k in 0..2 {
+        for q in 0..4 {
+            d[8 * k + 2 * q] = _mm256_unpacklo_epi32(c[8 * k + q], c[8 * k + 4 + q]);
+            d[8 * k + 2 * q + 1] = _mm256_unpackhi_epi32(c[8 * k + q], c[8 * k + 4 + q]);
+        }
+    }
+    let mut out = [[0u8; 32]; 16];
+    for m in 0..8 {
+        let o0 = _mm256_unpacklo_epi64(d[m], d[8 + m]);
+        let o1 = _mm256_unpackhi_epi64(d[m], d[8 + m]);
+        // SAFETY: `out[2*m]` and `out[2*m + 1]` are 32-byte arrays.
+        unsafe {
+            _mm256_storeu_si256(out[2 * m].as_mut_ptr().cast(), o0);
+            _mm256_storeu_si256(out[2 * m + 1].as_mut_ptr().cast(), o1);
+        }
+    }
+    out
+}
+
+/// Build 512-byte (`16 x [u8; 32]`) nibble LUTs for one group's boundary slice
+/// of length `c_out`, appending `c_out.div_ceil(4)` entries to `out`.
+pub(crate) fn selector_byte_luts_group<E: Field>(
+    c_out: usize,
+    boundary: &[E],
+    out: &mut Vec<[[u8; 32]; 16]>,
+) {
+    assert_eq!(boundary.len(), c_out);
+    let blocks = c_out.div_ceil(4);
+    out.reserve(blocks);
+    let zero_b = [0u8; 16];
+    let nibble_bytes = |x: E, y: E| -> [[u8; 16]; 16] {
+        let nx = -x;
+        let ny = -y;
+        let px = field_to_le16(x);
+        let mx = field_to_le16(nx);
+        let py = field_to_le16(y);
+        let my = field_to_le16(ny);
+        let px_py = field_to_le16(x + y);
+        let mx_py = field_to_le16(nx + y);
+        let px_my = field_to_le16(x + ny);
+        let mx_my = field_to_le16(nx + ny);
+        [
+            zero_b, px, mx, zero_b, py, px_py, mx_py, py, my, px_my, mx_my, my, zero_b, px, mx,
+            zero_b,
+        ]
+    };
+    for block in 0..blocks {
+        let o0 = 4 * block;
+        let b0 = if o0 < c_out { boundary[o0] } else { E::ZERO };
+        let b1 = if o0 + 1 < c_out { boundary[o0 + 1] } else { E::ZERO };
+        let b2 = if o0 + 2 < c_out { boundary[o0 + 2] } else { E::ZERO };
+        let b3 = if o0 + 3 < c_out { boundary[o0 + 3] } else { E::ZERO };
+        let lo = nibble_bytes(b0, b1);
+        let hi = nibble_bytes(b2, b3);
+        // SAFETY: caller checks `Backend::Avx512` (which includes AVX-512F/BW/DQ/VL).
+        out.push(unsafe { transpose_nibble_luts(&lo, &hi) });
+    }
+}
+
+/// Build 512-byte nibble LUTs for every `(group, block)` pair.
+pub(crate) fn selector_byte_luts<E: Field>(
+    groups: usize,
+    c_out: usize,
+    boundary: &[E],
+) -> Vec<[[u8; 32]; 16]> {
+    assert_eq!(boundary.len(), groups * c_out);
+    let mut out = Vec::with_capacity(groups * c_out.div_ceil(4));
+    for g in 0..groups {
+        selector_byte_luts_group(c_out, &boundary[g * c_out..(g + 1) * c_out], &mut out);
+    }
+    out
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn pack4_u16_to_u64(a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> [__m512i; 4] {
+    let ab_lo = _mm512_unpacklo_epi16(a, b);
+    let ab_hi = _mm512_unpackhi_epi16(a, b);
+    let cd_lo = _mm512_unpacklo_epi16(c, d);
+    let cd_hi = _mm512_unpackhi_epi16(c, d);
+    [
+        _mm512_unpacklo_epi32(ab_lo, cd_lo),
+        _mm512_unpackhi_epi32(ab_lo, cd_lo),
+        _mm512_unpacklo_epi32(ab_hi, cd_hi),
+        _mm512_unpackhi_epi32(ab_hi, cd_hi),
+    ]
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn transpose4x4_128_store(r: [__m512i; 4], out: *mut u64) {
+    let t0 = _mm512_shuffle_i64x2::<0x44>(r[0], r[1]);
+    let t1 = _mm512_shuffle_i64x2::<0xEE>(r[0], r[1]);
+    let t2 = _mm512_shuffle_i64x2::<0x44>(r[2], r[3]);
+    let t3 = _mm512_shuffle_i64x2::<0xEE>(r[2], r[3]);
+    // SAFETY: caller ensures `out` addresses 32 writable `u64`s.
+    unsafe {
+        _mm512_storeu_si512(out.cast(), _mm512_shuffle_i64x2::<0x88>(t0, t2));
+        _mm512_storeu_si512(out.add(8).cast(), _mm512_shuffle_i64x2::<0xDD>(t0, t2));
+        _mm512_storeu_si512(out.add(16).cast(), _mm512_shuffle_i64x2::<0x88>(t1, t3));
+        _mm512_storeu_si512(out.add(24).cast(), _mm512_shuffle_i64x2::<0xDD>(t1, t3));
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn reduce8_to_32_fp64(acc: &[__m512i; 8], out: &mut [u64; 32]) {
+    let ev = pack4_u16_to_u64(acc[0], acc[2], acc[4], acc[6]);
+    let od = pack4_u16_to_u64(acc[1], acc[3], acc[5], acc[7]);
+    let p_vec = _mm512_set1_epi64(<Fp64 as PrimeField>::MODULUS as i64);
+    let c59 = _mm512_set1_epi64(59);
+    let one = _mm512_set1_epi64(1);
+    let mut r = [_mm512_setzero_si512(); 4];
+    for j in 0..4 {
+        let od_lo = _mm512_slli_epi64::<8>(od[j]);
+        let od_hi = _mm512_srli_epi64::<56>(od[j]);
+        let lo = _mm512_add_epi64(ev[j], od_lo);
+        let c0 = _mm512_cmpgt_epu64_mask(ev[j], lo);
+        let hi = _mm512_mask_add_epi64(od_hi, c0, od_hi, one);
+        let fold = _mm512_mullo_epi64(hi, c59);
+        let v0 = _mm512_add_epi64(lo, fold);
+        let c1 = _mm512_cmpgt_epu64_mask(lo, v0);
+        let v1 = _mm512_mask_add_epi64(v0, c1, v0, c59);
+        let g = _mm512_cmpge_epu64_mask(v1, p_vec);
+        r[j] = _mm512_mask_sub_epi64(v1, g, v1, p_vec);
+    }
+    transpose4x4_128_store(r, out.as_mut_ptr());
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[inline]
+unsafe fn reduce16_to_32_fp128(acc: &[__m512i; 16], out: &mut [Fp128; 32]) {
+    const C128_I64: i64 = 0x6A23_801Fi64;
+    const P128_LO_I64: i64 = 0u64.wrapping_sub(0x6A23_801F) as i64;
+    let ev_lo = pack4_u16_to_u64(acc[0], acc[2], acc[4], acc[6]);
+    let od_lo = pack4_u16_to_u64(acc[1], acc[3], acc[5], acc[7]);
+    let ev_hi = pack4_u16_to_u64(acc[8], acc[10], acc[12], acc[14]);
+    let od_hi = pack4_u16_to_u64(acc[9], acc[11], acc[13], acc[15]);
+    let c128 = _mm512_set1_epi64(C128_I64);
+    let p_lo = _mm512_set1_epi64(P128_LO_I64);
+    let ones_all = _mm512_set1_epi64(-1);
+    let one = _mm512_set1_epi64(1);
+    let mut r_lo = [_mm512_setzero_si512(); 4];
+    let mut r_hi = [_mm512_setzero_si512(); 4];
+    for j in 0..4 {
+        let lo0 = _mm512_add_epi64(ev_lo[j], _mm512_slli_epi64::<8>(od_lo[j]));
+        let c0 = _mm512_cmplt_epu64_mask(lo0, ev_lo[j]);
+        let hi_carry = _mm512_mask_add_epi64(
+            _mm512_srli_epi64::<56>(od_lo[j]),
+            c0,
+            _mm512_srli_epi64::<56>(od_lo[j]),
+            one,
+        );
+        let hi1 = _mm512_add_epi64(ev_hi[j], _mm512_slli_epi64::<8>(od_hi[j]));
+        let c1 = _mm512_cmplt_epu64_mask(hi1, ev_hi[j]);
+        let hi0 = _mm512_add_epi64(hi1, hi_carry);
+        let c2 = _mm512_cmplt_epu64_mask(hi0, hi1);
+        let top0 = _mm512_srli_epi64::<56>(od_hi[j]);
+        let top1 = _mm512_mask_add_epi64(top0, c1, top0, one);
+        let top = _mm512_mask_add_epi64(top1, c2, top1, one); // <= 257
+        let fold = _mm512_mul_epu32(top, c128); // <= 257 * C128 < 2^39
+        let lo1 = _mm512_add_epi64(lo0, fold);
+        let cf = _mm512_cmplt_epu64_mask(lo1, lo0);
+        let hi2 = _mm512_mask_add_epi64(hi0, cf, hi0, one);
+        let ov = cf & _mm512_cmpeq_epi64_mask(hi0, ones_all);
+        let ge_p = _mm512_cmpeq_epi64_mask(hi2, ones_all) & _mm512_cmpge_epu64_mask(lo1, p_lo);
+        let adj = ov | ge_p;
+        let lo2 = _mm512_mask_add_epi64(lo1, adj, lo1, c128);
+        let c3 = adj & _mm512_cmplt_epu64_mask(lo2, lo1);
+        let hi3 = _mm512_mask_add_epi64(hi2, c3, hi2, one);
+        r_lo[j] = lo2;
+        r_hi[j] = hi3;
+    }
+    let mut lo_arr = [0u64; 32];
+    let mut hi_arr = [0u64; 32];
+    transpose4x4_128_store(r_lo, lo_arr.as_mut_ptr());
+    transpose4x4_128_store(r_hi, hi_arr.as_mut_ptr());
+    for i in 0..32 {
+        // SAFETY: `[lo, hi]` is in `[0, p)` and `Fp128` is a `#[repr(transparent)]` `[u64; 2]`.
+        out[i] = unsafe { std::mem::transmute_copy(&[lo_arr[i], hi_arr[i]]) };
+    }
+}
+
+/// Accumulate `<= 128` rows of 32 selector bytes into `16` `u16` byte-limb vectors
+/// in canonical element order `0..32`.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn accum_32_vpermb(
+    bytes: &[u8],
+    stride: usize,
+    offset: usize,
+    luts: &[[[u8; 32]; 16]],
+) -> [__m512i; 16] {
+    debug_assert!(luts.len() <= 128);
+    let mut acc = [_mm512_setzero_si512(); 16];
+    let mask_lo = _mm256_set1_epi8(0x0F);
+    let hi_bias = _mm256_set1_epi8(0x10);
+    let ones = _mm512_set1_epi8(1);
+    for (gb, lut) in luts.iter().enumerate() {
+        // SAFETY: caller ensures `bytes.len() >= (gb + 1) * stride` and `offset + 32 <= stride`.
+        let raw = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(gb * stride + offset).cast()) };
+        let lo = _mm256_and_si256(raw, mask_lo);
+        let hi = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_lo),
+            hi_bias,
+        );
+        let u_lo = _mm256_unpacklo_epi8(lo, hi);
+        let u_hi = _mm256_unpackhi_epi8(lo, hi);
+        let idx = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(u_lo), u_hi);
+        for p in 0..16 {
+            // SAFETY: `lut[p]` is 32 bytes; `idx` bytes are in `0..32`.
+            let tbl = _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(lut[p].as_ptr().cast()) });
+            let v = _mm512_permutexvar_epi8(idx, tbl);
+            acc[p] = _mm512_add_epi16(acc[p], _mm512_maddubs_epi16(v, ones));
+        }
+    }
+    for v in &mut acc {
+        *v = _mm512_shuffle_i64x2::<0xD8>(*v, *v);
+    }
+    acc
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+unsafe fn contract_32_chunk<E: Field>(
+    bytes: &[u8],
+    stride: usize,
+    offset: usize,
+    luts: &[[[u8; 32]; 16]],
+    out: &mut [E; 32],
+) {
+    let is_ext2 = TypeId::of::<E>() == TypeId::of::<Ext2>();
+    let mut first = true;
+    for (chunk_idx, lut_chunk) in luts.chunks(128).enumerate() {
+        let base_gb = chunk_idx * 128;
+        let sub_bytes = &bytes[base_gb * stride..];
+        let acc = accum_32_vpermb(sub_bytes, stride, offset, lut_chunk);
+        if is_ext2 {
+            let mut c0 = [0u64; 32];
+            let mut c1 = [0u64; 32];
+            reduce8_to_32_fp64(acc[0..8].try_into().unwrap(), &mut c0);
+            reduce8_to_32_fp64(acc[8..16].try_into().unwrap(), &mut c1);
+            for i in 0..32 {
+                let v = Ext2::new(Fp64::from_u64(c0[i]), Fp64::from_u64(c1[i]));
+                // SAFETY: `E` is `Ext2`.
+                let e: E = unsafe { std::mem::transmute_copy(&v) };
+                if first {
+                    out[i] = e;
+                } else {
+                    out[i] += e;
+                }
+            }
+        } else {
+            let mut tmp = [Fp128::ZERO; 32];
+            reduce16_to_32_fp128(&acc, &mut tmp);
+            for i in 0..32 {
+                // SAFETY: `E` is `Fp128`.
+                let e: E = unsafe { std::mem::transmute_copy(&tmp[i]) };
+                if first {
+                    out[i] = e;
+                } else {
+                    out[i] += e;
+                }
+            }
+        }
+        first = false;
+    }
+    if first {
+        out.fill(E::ZERO);
+    }
+}
+
+/// Contract `luts.len()` selector rows of stride `stride` starting at column
+/// `offset` for `out.len()` elements into `out` using AVX-512 VBMI nibble LUTs.
+pub(crate) fn contract_byte_luts_slice<E: Field>(
+    bytes: &[u8],
+    stride: usize,
+    offset: usize,
+    luts: &[[[u8; 32]; 16]],
+    out: &mut [E],
+) {
+    let len = out.len();
+    assert!(offset + len <= stride);
+    assert!(bytes.len() >= luts.len() * stride);
+    let mut off = 0usize;
+    while off + 32 <= len {
+        let dst: &mut [E; 32] = (&mut out[off..off + 32]).try_into().unwrap();
+        // SAFETY: caller checked `Backend::Avx512` and `selector_byte_supported::<E>()`.
+        unsafe { contract_32_chunk(bytes, stride, offset + off, luts, dst) };
+        off += 32;
+    }
+    let rem = len - off;
+    if rem > 0 {
+        let mut pad = vec![0u8; luts.len() * 32];
+        for gb in 0..luts.len() {
+            pad[gb * 32..gb * 32 + rem]
+                .copy_from_slice(&bytes[gb * stride + offset + off..gb * stride + offset + len]);
+        }
+        let mut tail = [E::ZERO; 32];
+        // SAFETY: `pad` has `luts.len() * 32` bytes.
+        unsafe { contract_32_chunk(&pad, 32, 0, luts, &mut tail) };
+        out[off..len].copy_from_slice(&tail[..rem]);
     }
 }

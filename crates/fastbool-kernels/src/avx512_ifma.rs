@@ -2967,3 +2967,297 @@ unsafe fn weighted_defect_fp128(
         Fp128::acc_value(t2),
     )
 }
+
+// ============================================================================
+// Dot product kernels (`field::dot` and batched upper-core `dot_rows`)
+// ============================================================================
+
+/// `sum_i a[i] * b[i]` with 8-wide AVX-512 IFMA (`Ext2` or `Fp128`).
+pub fn dot_slice<E: Field>(a: &[E], b: &[E]) -> E {
+    assert_eq!(a.len(), b.len());
+    if TypeId::of::<E>() == TypeId::of::<Ext2>() {
+        // SAFETY: `E` is `Ext2`; caller checks `enabled_for::<E>()`.
+        unsafe {
+            let a = std::slice::from_raw_parts(a.as_ptr().cast::<Ext2>(), a.len());
+            let b = std::slice::from_raw_parts(b.as_ptr().cast::<Ext2>(), b.len());
+            let r = dot_ext2_inner(a, b);
+            return std::mem::transmute_copy(&r);
+        }
+    }
+    if TypeId::of::<E>() == TypeId::of::<Fp128>() {
+        // SAFETY: `E` is `Fp128`; caller checks `enabled_for::<E>()`.
+        unsafe {
+            let a = std::slice::from_raw_parts(a.as_ptr().cast::<Fp128>(), a.len());
+            let b = std::slice::from_raw_parts(b.as_ptr().cast::<Fp128>(), b.len());
+            let r = dot_fp128_inner(a, b);
+            return std::mem::transmute_copy(&r);
+        }
+    }
+    unreachable!("avx512_ifma::dot_slice called for unsupported field");
+}
+
+/// For each row of length `eq.len()` in `rows`, append `dot(row, eq)` to `out`.
+///
+/// Processes 8 rows in parallel per lane so short rows (`radix = 8, 16, 32`)
+/// share broadcasted `eq[a]` limbs with zero horizontal lane reductions.
+pub fn dot_rows<E: Field>(rows: &[E], eq: &[E], out: &mut Vec<E>) {
+    let radix = eq.len();
+    assert!(radix > 0 && rows.len().is_multiple_of(radix));
+    let n_rows = rows.len() / radix;
+    out.reserve(n_rows);
+    if TypeId::of::<E>() == TypeId::of::<Ext2>() {
+        // SAFETY: `E` is `Ext2`; caller checks `enabled_for::<E>()`.
+        unsafe {
+            let rows = std::slice::from_raw_parts(rows.as_ptr().cast::<Ext2>(), rows.len());
+            let eq = std::slice::from_raw_parts(eq.as_ptr().cast::<Ext2>(), eq.len());
+            dot_rows_ext2_inner(rows, eq, |v| out.push(std::mem::transmute_copy(&v)));
+            return;
+        }
+    }
+    if TypeId::of::<E>() == TypeId::of::<Fp128>() {
+        // SAFETY: `E` is `Fp128`; caller checks `enabled_for::<E>()`.
+        unsafe {
+            let rows = std::slice::from_raw_parts(rows.as_ptr().cast::<Fp128>(), rows.len());
+            let eq = std::slice::from_raw_parts(eq.as_ptr().cast::<Fp128>(), eq.len());
+            dot_rows_fp128_inner(rows, eq, |v| out.push(std::mem::transmute_copy(&v)));
+            return;
+        }
+    }
+    unreachable!("avx512_ifma::dot_rows called for unsupported field");
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+unsafe fn dot_ext2_inner(a: &[Ext2], b: &[Ext2]) -> Ext2 {
+    let n = a.len();
+    let ap = a.as_ptr().cast::<u64>();
+    let bp = b.as_ptr().cast::<u64>();
+    let mut scalar = Ext2Acc::default();
+    let mut vec_acc = Ext2ProdAcc::zero();
+    let mut i = 0usize;
+    let mut step = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`.
+        let ((a0, a1), (b0, b1)) = unsafe { (load8_pairs(ap.add(2 * i)), load8_pairs(bp.add(2 * i))) };
+        vec_acc.add_product(a0, a1, b0, b1);
+        i += 8;
+        step += 1;
+        if step == 128 {
+            vec_acc.flush_into(&mut scalar);
+            step = 0;
+        }
+    }
+    if step > 0 {
+        vec_acc.flush_into(&mut scalar);
+    }
+    while i < n {
+        Ext2::acc_product(&mut scalar, a[i], b[i]);
+        i += 1;
+    }
+    Ext2::acc_value(scalar)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+unsafe fn dot_fp128_inner(a: &[Fp128], b: &[Fp128]) -> Fp128 {
+    let n = a.len();
+    let ap = a.as_ptr().cast::<u64>();
+    let bp = b.as_ptr().cast::<u64>();
+    let mut scalar = Fp128Acc::default();
+    let mut vec_acc = Fp128IfmaAcc::zero();
+    let mut i = 0usize;
+    let mut step = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`.
+        let ((al, ah), (bl, bh)) = unsafe { (load8_pairs(ap.add(2 * i)), load8_pairs(bp.add(2 * i))) };
+        vec_acc.add_product(al, ah, bl, bh);
+        i += 8;
+        step += 1;
+        if step == 128 {
+            vec_acc.flush_into(&mut scalar);
+            step = 0;
+        }
+    }
+    if step > 0 {
+        vec_acc.flush_into(&mut scalar);
+    }
+    while i < n {
+        Fp128::acc_product(&mut scalar, a[i], b[i]);
+        i += 1;
+    }
+    Fp128::acc_value(scalar)
+}
+
+/// Gather one 16-byte element at offset `a` from 8 strided rows starting at `base`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+#[inline]
+unsafe fn load8_strided_pairs(base: *const u64, stride_u64: usize, a: usize) -> (__m512i, __m512i) {
+    let ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    let od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+    // SAFETY: caller ensures all 8 rows have at least `a + 1` elements.
+    let (z03, z47) = unsafe {
+        let off = 2 * a;
+        let e0 = _mm_loadu_si128(base.add(off).cast());
+        let e1 = _mm_loadu_si128(base.add(stride_u64 + off).cast());
+        let e2 = _mm_loadu_si128(base.add(2 * stride_u64 + off).cast());
+        let e3 = _mm_loadu_si128(base.add(3 * stride_u64 + off).cast());
+        let e4 = _mm_loadu_si128(base.add(4 * stride_u64 + off).cast());
+        let e5 = _mm_loadu_si128(base.add(5 * stride_u64 + off).cast());
+        let e6 = _mm_loadu_si128(base.add(6 * stride_u64 + off).cast());
+        let e7 = _mm_loadu_si128(base.add(7 * stride_u64 + off).cast());
+        let y01 = _mm256_inserti128_si256(_mm256_castsi128_si256(e0), e1, 1);
+        let y23 = _mm256_inserti128_si256(_mm256_castsi128_si256(e2), e3, 1);
+        let y45 = _mm256_inserti128_si256(_mm256_castsi128_si256(e4), e5, 1);
+        let y67 = _mm256_inserti128_si256(_mm256_castsi128_si256(e6), e7, 1);
+        (
+            _mm512_inserti64x4(_mm512_castsi256_si512(y01), y23, 1),
+            _mm512_inserti64x4(_mm512_castsi256_si512(y45), y67, 1),
+        )
+    };
+    (
+        _mm512_permutex2var_epi64(z03, ev, z47),
+        _mm512_permutex2var_epi64(z03, od, z47),
+    )
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+unsafe fn flush_fp64_lanes(acc: &mut Fp64IfmaAcc, dst: &mut [Fp64Acc; 8]) {
+    let mut a0 = [0u64; 8];
+    let mut a1 = [0u64; 8];
+    let mut a2 = [0u64; 8];
+    // SAFETY: local 64-byte arrays.
+    unsafe {
+        _mm512_storeu_si512(a0.as_mut_ptr().cast(), acc.p0);
+        _mm512_storeu_si512(a1.as_mut_ptr().cast(), acc.p1);
+        _mm512_storeu_si512(a2.as_mut_ptr().cast(), acc.p2);
+    }
+    const C_SHL40: u128 = 59u128 << 40;
+    for lane in 0..8 {
+        dst[lane].add_wide(u128::from(a0[lane]) + (u128::from(a1[lane]) << 52));
+        dst[lane].add_wide(u128::from(a2[lane]) * C_SHL40);
+    }
+    let z = _mm512_setzero_si512();
+    acc.p0 = z;
+    acc.p1 = z;
+    acc.p2 = z;
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+unsafe fn dot_rows_ext2_inner(rows: &[Ext2], eq: &[Ext2], mut emit: impl FnMut(Ext2)) {
+    let radix = eq.len();
+    let n_rows = rows.len() / radix;
+    let rp = rows.as_ptr().cast::<u64>();
+    let stride_u64 = 2 * radix;
+    let mut r = 0usize;
+    while r + 8 <= n_rows {
+        // SAFETY: `r + 8 <= n_rows`.
+        let base = unsafe { rp.add(r * stride_u64) };
+        let mut prod = Ext2ProdAcc::zero();
+        let mut s00 = [Fp64Acc::default(); 8];
+        let mut s11 = [Fp64Acc::default(); 8];
+        let mut ss = [Fp64Acc::default(); 8];
+        let mut step = 0usize;
+        for (a, &e) in eq.iter().enumerate() {
+            let (x0, x1) = load8_strided_pairs(base, stride_u64, a);
+            let e0 = _mm512_set1_epi64(e.c0.value() as i64);
+            let e1 = _mm512_set1_epi64(e.c1.value() as i64);
+            let es = _mm512_set1_epi64((e.c0 + e.c1).value() as i64);
+            prod.add_product_with_sum(x0, x1, e0, e1, es);
+            step += 1;
+            if step == 128 {
+                flush_fp64_lanes(&mut prod.c00, &mut s00);
+                flush_fp64_lanes(&mut prod.c11, &mut s11);
+                flush_fp64_lanes(&mut prod.cs, &mut ss);
+                step = 0;
+            }
+        }
+        if step > 0 {
+            flush_fp64_lanes(&mut prod.c00, &mut s00);
+            flush_fp64_lanes(&mut prod.c11, &mut s11);
+            flush_fp64_lanes(&mut prod.cs, &mut ss);
+        }
+        for lane in 0..8 {
+            let v00 = Fp64::acc_value(s00[lane]);
+            let v11 = Fp64::acc_value(s11[lane]);
+            let vs = Fp64::acc_value(ss[lane]);
+            emit(Ext2::new(v00 + v11 + v11, vs - v00 - v11));
+        }
+        r += 8;
+    }
+    while r < n_rows {
+        emit(dot_ext2_inner(&rows[r * radix..(r + 1) * radix], eq));
+        r += 1;
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+unsafe fn flush_fp128_lanes(acc: &mut Fp128IfmaAcc, dst: &mut [Fp128Acc; 8]) {
+    let mut a0 = [0u64; 8];
+    let mut a1 = [0u64; 8];
+    let mut a2 = [0u64; 8];
+    let mut a3 = [0u64; 8];
+    let mut a4 = [0u64; 8];
+    // SAFETY: local 64-byte arrays.
+    unsafe {
+        _mm512_storeu_si512(a0.as_mut_ptr().cast(), acc.p0);
+        _mm512_storeu_si512(a1.as_mut_ptr().cast(), acc.p1);
+        _mm512_storeu_si512(a2.as_mut_ptr().cast(), acc.p2);
+        _mm512_storeu_si512(a3.as_mut_ptr().cast(), acc.p3);
+        _mm512_storeu_si512(a4.as_mut_ptr().cast(), acc.p4);
+    }
+    for lane in 0..8 {
+        let d = &mut dst[lane];
+        let lo_part = u128::from(a0[lane]) + (u128::from(a1[lane]) << 52);
+        let (s, c0) = d.lo.overflowing_add(lo_part);
+        let (s, c1) = s.overflowing_add(u128::from(a2[lane] & 0x00FF_FFFF) << 104);
+        d.lo = s;
+        d.lo_carries += u64::from(c0) + u64::from(c1);
+
+        let hi_part = u128::from(a2[lane] >> 24) + (u128::from(a3[lane]) << 28);
+        let (h, c2) = d.hi.overflowing_add(hi_part);
+        let (h, c3) = h.overflowing_add(u128::from(a4[lane] & 0xFFFF_FFFF_FFFF) << 80);
+        d.hi = h;
+        d.hi_carries += u64::from(c2) + u64::from(c3) + (a4[lane] >> 48);
+    }
+    let z = _mm512_setzero_si512();
+    acc.p0 = z;
+    acc.p1 = z;
+    acc.p2 = z;
+    acc.p3 = z;
+    acc.p4 = z;
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+unsafe fn dot_rows_fp128_inner(rows: &[Fp128], eq: &[Fp128], mut emit: impl FnMut(Fp128)) {
+    let radix = eq.len();
+    let n_rows = rows.len() / radix;
+    let rp = rows.as_ptr().cast::<u64>();
+    let stride_u64 = 2 * radix;
+    let mut r = 0usize;
+    while r + 8 <= n_rows {
+        // SAFETY: `r + 8 <= n_rows`.
+        let base = unsafe { rp.add(r * stride_u64) };
+        let mut acc = Fp128IfmaAcc::zero();
+        let mut dst = [Fp128Acc::default(); 8];
+        let mut step = 0usize;
+        for (a, &e) in eq.iter().enumerate() {
+            let (xl, xh) = load8_strided_pairs(base, stride_u64, a);
+            let ec = Fp128FoldConsts::new(e);
+            acc.add_product_limbs(xl, xh, ec.r0, ec.r1, ec.r2);
+            step += 1;
+            if step == 128 {
+                flush_fp128_lanes(&mut acc, &mut dst);
+                step = 0;
+            }
+        }
+        if step > 0 {
+            flush_fp128_lanes(&mut acc, &mut dst);
+        }
+        for lane in 0..8 {
+            emit(Fp128::acc_value(dst[lane]));
+        }
+        r += 8;
+    }
+    while r < n_rows {
+        emit(dot_fp128_inner(&rows[r * radix..(r + 1) * radix], eq));
+        r += 1;
+    }
+}

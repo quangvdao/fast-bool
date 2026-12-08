@@ -555,8 +555,9 @@ pub fn verify_reduction<P: Prime>(
     verify_reduction_timed(parameters, commitment, proof, transcript, &mut Timings::default())
 }
 
-/// [`verify_reduction`], recording `sample` (expanding the matrix from the
-/// seed) and `rest` (everything else) in `timings`.
+/// [`verify_reduction`], recording `weight` (streaming keystream expansion and
+/// evaluation of the `V` weights) and `rest` (transcript, norm checks,
+/// sumcheck rounds and terminal check) in `timings`.
 pub fn verify_reduction_timed<P: Prime>(
     parameters: &Parameters,
     commitment: &[u8],
@@ -564,7 +565,7 @@ pub fn verify_reduction_timed<P: Prime>(
     transcript: &mut impl Transcript,
     timings: &mut Timings,
 ) -> Result<OpeningClaim<P::E>, Error> {
-    let seed = timings.time("rest", || -> Result<_, Error> {
+    let (seed, point, lambda, claim) = timings.time("rest", || -> Result<_, Error> {
         parameters.validate::<P::F>()?;
         if proof.attempt >= MAX_PROJECTION_ATTEMPTS {
             return Err(Error::ProofShape(format!(
@@ -580,10 +581,7 @@ pub fn verify_reduction_timed<P: Prime>(
             )));
         }
         let base_seed = begin::<P>(parameters, commitment, transcript);
-        Ok(attempt_seed(base_seed, proof.attempt))
-    })?;
-    let projection = timings.time("sample", || Projection::sample(parameters, seed))?;
-    timings.time("rest", || {
+        let seed = attempt_seed(base_seed, proof.attempt);
         let outputs = decode_outputs::<P::F>(&proof.outputs);
         check_norms(parameters, &outputs)?;
         transcript.absorb(b"projection-attempt", &[proof.attempt]);
@@ -598,7 +596,12 @@ pub fn verify_reduction_timed<P: Prime>(
             point.push(r);
         }
         transcript.absorb_fields(b"terminal", &[proof.terminal]);
-        let w = projection.weight_eval::<P::F, P::E>(&point, &lambda)?;
+        Ok((seed, point, lambda, claim))
+    })?;
+    let w = timings.time("weight", || {
+        Projection::weight_from_seed::<P::F, P::E>(parameters, seed, &point, &lambda)
+    })?;
+    timings.time("rest", || {
         let v = proof.terminal;
         if claim != v * (v - P::E::ONE + w) {
             return Err(Error::TerminalMismatch);

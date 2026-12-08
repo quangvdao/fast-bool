@@ -227,8 +227,9 @@ def main(argv):
 
     for name in ["pack", "sample", "forward", "sumcheck"]:
         out[f"fb-phase-{name}"] = prover(phase("fastbool", "prover", name))
-    for name in ["sample", "rest"]:
-        out[f"fb-verifier-{name}"] = verifier(phase("fastbool", "verifier", name))
+    for name in ["weight", "sample", "rest"]:
+        if name in groups[("fastbool", "p64", PHASE_N)][0]["verifier_phases"]:
+            out[f"fb-verifier-{name}"] = verifier(phase("fastbool", "verifier", name))
     for name in ["startup", "dense"]:
         out[f"base-phase-{name}"] = prover(phase(base, "prover", name))
     depths = {r["startup_depth"] for r in groups[("fastbool", "p64", PHASE_N)]}
@@ -297,9 +298,11 @@ def main(argv):
     for spec in threads_paths:
         label, path, extra = labeled(spec)
         by = {}
+        by_v = {}
         for r in extra:
             if r["log_n"] == PHASE_N:
                 by.setdefault((r["variant"], r["prime"], r["threads"]), []).append(r["prover_ms"])
+                by_v.setdefault((r["variant"], r["prime"], r["threads"]), []).append(r["verifier_ms"])
         counts = sorted({t for (_, _, t) in by})
         out[f"{label}-max-threads"] = str(counts[-1])
         for prime in PRIMES:
@@ -314,6 +317,9 @@ def main(argv):
                 out[f"{label}-{t}-fb-prover-{prime}"] = rounded(fb)
                 out[f"{label}-{t}-base-prover-{prime}"] = rounded(base_ms)
                 out[f"{label}-{t}-speedup-{prime}"] = f"{base_ms / fb:.1f}"
+                out[f"{label}-{t}-fb-verifier-{prime}"] = verifier(
+                    statistics.median(by_v[("fastbool", prime, t)])
+                )
                 lines.append(f"{t} {base_ms:.2f} {fb:.2f}")
             lo, hi = counts[0], counts[-1]
             if lo in med and hi in med:

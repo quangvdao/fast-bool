@@ -3,7 +3,8 @@
 //!
 //! Byte-lane popcount accumulators are flushed every 31 vectors, so a lane never exceeds `31 * 8 = 248`.
 use crate::planes::TernaryPlanes;
-use fastbool_field::Field;
+use fastbool_field::{Ext2, Field, Fp128, Fp64};
+use std::any::TypeId;
 use std::arch::aarch64::*;
 
 /// Whether the SHA3 extension (for `BCAX`) is present.
@@ -1204,6 +1205,358 @@ pub(crate) fn accum_selector_limb_tile(
             vst1q_u64(ap.add(4 * k), vaddw_u32(a0_lo, vget_low_u32(v0)));
             vst1q_u64(ap.add(4 * k + 2), vaddw_high_u32(a0_hi, v0));
         }
+    }
+}
+
+/// Accumulate `B` selector rows at once into `acc[..len]`, keeping 4 elements
+/// in 8 NEON `uint64x2_t` registers so `acc` is loaded and stored once per batch.
+unsafe fn accum_selector_batch_neon<const B: usize>(
+    acc: &mut [[u64; 4]],
+    bytes: &[u8],
+    stride: usize,
+    start: usize,
+    gb0: usize,
+    luts: &[[[u32; 4]; 256]],
+    first: bool,
+) {
+    let n = acc.len();
+    let ap = acc.as_mut_ptr().cast::<u64>();
+    let mut rps = [std::ptr::null::<u8>(); B];
+    let mut lps = [std::ptr::null::<u32>(); B];
+    // SAFETY: caller ensures `gb0 + B <= luts.len()`, `start + n <= stride`,
+    // and `bytes.len() >= luts.len() * stride`.
+    unsafe {
+        for j in 0..B {
+            rps[j] = bytes.as_ptr().add((gb0 + j) * stride + start);
+            lps[j] = luts[gb0 + j].as_ptr().cast::<u32>();
+        }
+        let mut k = 0usize;
+        while k + 4 <= n {
+            let (mut a0l, mut a0h, mut a1l, mut a1h, mut a2l, mut a2h, mut a3l, mut a3h) = if first
+            {
+                let z = vdupq_n_u64(0);
+                (z, z, z, z, z, z, z, z)
+            } else {
+                (
+                    vld1q_u64(ap.add(4 * k)),
+                    vld1q_u64(ap.add(4 * k + 2)),
+                    vld1q_u64(ap.add(4 * (k + 1))),
+                    vld1q_u64(ap.add(4 * (k + 1) + 2)),
+                    vld1q_u64(ap.add(4 * (k + 2))),
+                    vld1q_u64(ap.add(4 * (k + 2) + 2)),
+                    vld1q_u64(ap.add(4 * (k + 3))),
+                    vld1q_u64(ap.add(4 * (k + 3) + 2)),
+                )
+            };
+            for j in 0..B {
+                let w = rps[j].add(k).cast::<u32>().read_unaligned();
+                let lp = lps[j];
+                let v0 = vld1q_u32(lp.add(4 * ((w & 0xFF) as usize)));
+                let v1 = vld1q_u32(lp.add(4 * (((w >> 8) & 0xFF) as usize)));
+                let v2 = vld1q_u32(lp.add(4 * (((w >> 16) & 0xFF) as usize)));
+                let v3 = vld1q_u32(lp.add(4 * ((w >> 24) as usize)));
+                a0l = vaddw_u32(a0l, vget_low_u32(v0));
+                a0h = vaddw_high_u32(a0h, v0);
+                a1l = vaddw_u32(a1l, vget_low_u32(v1));
+                a1h = vaddw_high_u32(a1h, v1);
+                a2l = vaddw_u32(a2l, vget_low_u32(v2));
+                a2h = vaddw_high_u32(a2h, v2);
+                a3l = vaddw_u32(a3l, vget_low_u32(v3));
+                a3h = vaddw_high_u32(a3h, v3);
+            }
+            vst1q_u64(ap.add(4 * k), a0l);
+            vst1q_u64(ap.add(4 * k + 2), a0h);
+            vst1q_u64(ap.add(4 * (k + 1)), a1l);
+            vst1q_u64(ap.add(4 * (k + 1) + 2), a1h);
+            vst1q_u64(ap.add(4 * (k + 2)), a2l);
+            vst1q_u64(ap.add(4 * (k + 2) + 2), a2h);
+            vst1q_u64(ap.add(4 * (k + 3)), a3l);
+            vst1q_u64(ap.add(4 * (k + 3) + 2), a3h);
+            k += 4;
+        }
+        while k < n {
+            let (mut a0l, mut a0h) = if first {
+                (vdupq_n_u64(0), vdupq_n_u64(0))
+            } else {
+                (vld1q_u64(ap.add(4 * k)), vld1q_u64(ap.add(4 * k + 2)))
+            };
+            for j in 0..B {
+                let v0 = vld1q_u32(lps[j].add(4 * usize::from(*rps[j].add(k))));
+                a0l = vaddw_u32(a0l, vget_low_u32(v0));
+                a0h = vaddw_high_u32(a0h, v0);
+            }
+            vst1q_u64(ap.add(4 * k), a0l);
+            vst1q_u64(ap.add(4 * k + 2), a0h);
+            k += 1;
+        }
+    }
+}
+
+/// Accumulate `luts.len()` selector rows of stride `stride` starting at column
+/// `start` into `acc[..len]` in 8-row and 4-row NEON batches.
+pub(crate) fn accum_selector_limb_rows(
+    acc: &mut [[u64; 4]],
+    bytes: &[u8],
+    stride: usize,
+    start: usize,
+    luts: &[[[u32; 4]; 256]],
+) {
+    let gb_len = luts.len();
+    assert!(start + acc.len() <= stride);
+    assert!(bytes.len() >= gb_len * stride);
+    if gb_len == 0 {
+        acc.fill([0u64; 4]);
+        return;
+    }
+    let mut gb = 0usize;
+    while gb + 8 <= gb_len {
+        // SAFETY: NEON is mandatory on AArch64; bounds asserted above.
+        unsafe { accum_selector_batch_neon::<8>(acc, bytes, stride, start, gb, luts, gb == 0) };
+        gb += 8;
+    }
+    while gb + 4 <= gb_len {
+        // SAFETY: NEON is mandatory on AArch64; bounds asserted above.
+        unsafe { accum_selector_batch_neon::<4>(acc, bytes, stride, start, gb, luts, gb == 0) };
+        gb += 4;
+    }
+    if gb == 0 {
+        acc.fill([0u64; 4]);
+    }
+    while gb < gb_len {
+        let row = &bytes[gb * stride + start..][..acc.len()];
+        accum_selector_limb_tile(acc, row, &luts[gb]);
+        gb += 1;
+    }
+}
+
+/// Whether NEON byte-limb nibble-LUT contraction supports `E`.
+#[inline]
+pub(crate) fn selector_byte_supported<E: Field>() -> bool {
+    TypeId::of::<E>() == TypeId::of::<Ext2>() || TypeId::of::<E>() == TypeId::of::<Fp128>()
+}
+
+#[inline(always)]
+fn field_to_le16<E: Field>(x: E) -> [u8; 16] {
+    if TypeId::of::<E>() == TypeId::of::<Ext2>() {
+        // SAFETY: `E` is `Ext2`.
+        let v: Ext2 = unsafe { std::mem::transmute_copy(&x) };
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&v.c0.value().to_le_bytes());
+        out[8..].copy_from_slice(&v.c1.value().to_le_bytes());
+        out
+    } else {
+        // SAFETY: caller checked `selector_byte_supported::<E>()`, so `E` is `Fp128`.
+        let v: Fp128 = unsafe { std::mem::transmute_copy(&x) };
+        v.value().to_le_bytes()
+    }
+}
+
+/// Build 512-byte (`16 x [u8; 32]`) nibble LUTs for one group's boundary slice
+/// of length `c_out`, appending `c_out.div_ceil(4)` entries to `out`.
+pub(crate) fn selector_byte_luts_group<E: Field>(
+    c_out: usize,
+    boundary: &[E],
+    out: &mut Vec<[[u8; 32]; 16]>,
+) {
+    assert_eq!(boundary.len(), c_out);
+    let blocks = c_out.div_ceil(4);
+    out.reserve(blocks);
+    let zero_b = [0u8; 16];
+    let nibble_bytes = |x: E, y: E| -> [[u8; 16]; 16] {
+        let nx = -x;
+        let ny = -y;
+        let px = field_to_le16(x);
+        let mx = field_to_le16(nx);
+        let py = field_to_le16(y);
+        let my = field_to_le16(ny);
+        let px_py = field_to_le16(x + y);
+        let mx_py = field_to_le16(nx + y);
+        let px_my = field_to_le16(x + ny);
+        let mx_my = field_to_le16(nx + ny);
+        [
+            zero_b, px, mx, zero_b, py, px_py, mx_py, py, my, px_my, mx_my, my, zero_b, px, mx,
+            zero_b,
+        ]
+    };
+    for block in 0..blocks {
+        let o0 = 4 * block;
+        let b0 = if o0 < c_out { boundary[o0] } else { E::ZERO };
+        let b1 = if o0 + 1 < c_out { boundary[o0 + 1] } else { E::ZERO };
+        let b2 = if o0 + 2 < c_out { boundary[o0 + 2] } else { E::ZERO };
+        let b3 = if o0 + 3 < c_out { boundary[o0 + 3] } else { E::ZERO };
+        let lo = nibble_bytes(b0, b1);
+        let hi = nibble_bytes(b2, b3);
+        let mut tbl = [[0u8; 32]; 16];
+        for i in 0..16 {
+            for p in 0..16 {
+                tbl[p][i] = lo[i][p];
+                tbl[p][16 + i] = hi[i][p];
+            }
+        }
+        out.push(tbl);
+    }
+}
+
+/// Accumulate `<= 128` rows of 16 selector bytes for 8 byte-limbs `limb_base..limb_base+8`
+/// using NEON `vqtbl2q_u8 + vpadalq_u8`.
+#[inline]
+unsafe fn accum_16_half_neon(
+    bytes: &[u8],
+    stride: usize,
+    offset: usize,
+    luts: &[[[u8; 32]; 16]],
+    limb_base: usize,
+) -> ([[u16; 8]; 8], [[u16; 8]; 8]) {
+    debug_assert!(luts.len() <= 128);
+    // SAFETY: NEON is mandatory on AArch64; caller ensures `offset + 16 <= stride`
+    // and `bytes.len() >= luts.len() * stride`.
+    unsafe {
+        let mask_lo = vdupq_n_u8(0x0F);
+        let hi_bias = vdupq_n_u8(0x10);
+        let mut a0 = [vdupq_n_u16(0); 8];
+        let mut a1 = [vdupq_n_u16(0); 8];
+        for (gb, lut) in luts.iter().enumerate() {
+            let raw = vld1q_u8(bytes.as_ptr().add(gb * stride + offset));
+            let lo = vandq_u8(raw, mask_lo);
+            let hi = vorrq_u8(vshrq_n_u8::<4>(raw), hi_bias);
+            let idx0 = vzip1q_u8(lo, hi);
+            let idx1 = vzip2q_u8(lo, hi);
+            for p in 0..8 {
+                let tbl = vld1q_u8_x2(lut[limb_base + p].as_ptr());
+                a0[p] = vpadalq_u8(a0[p], vqtbl2q_u8(tbl, idx0));
+                a1[p] = vpadalq_u8(a1[p], vqtbl2q_u8(tbl, idx1));
+            }
+        }
+        let mut s0 = [[0u16; 8]; 8];
+        let mut s1 = [[0u16; 8]; 8];
+        for p in 0..8 {
+            vst1q_u16(s0[p].as_mut_ptr(), a0[p]);
+            vst1q_u16(s1[p].as_mut_ptr(), a1[p]);
+        }
+        (s0, s1)
+    }
+}
+
+#[inline(always)]
+fn reassemble_fp64_from_bytes(s: &[[u16; 8]; 8], i: usize) -> Fp64 {
+    let ev = u64::from(s[0][i])
+        | (u64::from(s[2][i]) << 16)
+        | (u64::from(s[4][i]) << 32)
+        | (u64::from(s[6][i]) << 48);
+    let od = u64::from(s[1][i])
+        | (u64::from(s[3][i]) << 16)
+        | (u64::from(s[5][i]) << 32)
+        | (u64::from(s[7][i]) << 48);
+    let sum = u128::from(ev) + (u128::from(od) << 8);
+    let (v, c) = (sum as u64).overflowing_add(((sum >> 64) as u64) * 59);
+    let v = if c { v.wrapping_add(59) } else { v };
+    Fp64::from_u64(v)
+}
+
+#[inline(always)]
+fn reassemble_fp128_from_bytes(lo: &[[u16; 8]; 8], hi: &[[u16; 8]; 8], i: usize) -> Fp128 {
+    const C128: u128 = 0x6A23_801F;
+    let ev_lo = u64::from(lo[0][i])
+        | (u64::from(lo[2][i]) << 16)
+        | (u64::from(lo[4][i]) << 32)
+        | (u64::from(lo[6][i]) << 48);
+    let od_lo = u64::from(lo[1][i])
+        | (u64::from(lo[3][i]) << 16)
+        | (u64::from(lo[5][i]) << 32)
+        | (u64::from(lo[7][i]) << 48);
+    let ev_hi = u64::from(hi[0][i])
+        | (u64::from(hi[2][i]) << 16)
+        | (u64::from(hi[4][i]) << 32)
+        | (u64::from(hi[6][i]) << 48);
+    let od_hi = u64::from(hi[1][i])
+        | (u64::from(hi[3][i]) << 16)
+        | (u64::from(hi[5][i]) << 32)
+        | (u64::from(hi[7][i]) << 48);
+    let (lo0, c0) = ev_lo.overflowing_add(od_lo << 8);
+    let hi_carry = (od_lo >> 56) + u64::from(c0);
+    let (hi1, c1) = ev_hi.overflowing_add(od_hi << 8);
+    let (hi0, c2) = hi1.overflowing_add(hi_carry);
+    let top = (od_hi >> 56) + u64::from(c1) + u64::from(c2);
+    let value = u128::from(lo0) | (u128::from(hi0) << 64);
+    let (sum, wrap) = value.overflowing_add(u128::from(top) * C128);
+    let (reduced, canonicalize) = sum.overflowing_add(C128);
+    let res = if wrap || canonicalize { reduced } else { sum };
+    // SAFETY: `res < p` and `Fp128` is `#[repr(transparent)]` `[u64; 2]`.
+    unsafe { std::mem::transmute_copy(&[res as u64, (res >> 64) as u64]) }
+}
+
+/// Contract `luts.len()` selector rows of stride `stride` starting at column
+/// `offset` for `out.len()` elements into `out` using NEON nibble LUTs.
+pub(crate) fn contract_byte_luts_slice<E: Field>(
+    bytes: &[u8],
+    stride: usize,
+    offset: usize,
+    luts: &[[[u8; 32]; 16]],
+    out: &mut [E],
+) {
+    let len = out.len();
+    assert!(offset + len <= stride);
+    assert!(bytes.len() >= luts.len() * stride);
+    let is_ext2 = TypeId::of::<E>() == TypeId::of::<Ext2>();
+    let run16 = |src: &[u8], s: usize, off: usize, dst: &mut [E; 16]| {
+        let mut first = true;
+        for (chunk_idx, lut_chunk) in luts.chunks(128).enumerate() {
+            let sub = &src[chunk_idx * 128 * s..];
+            // SAFETY: NEON is mandatory on AArch64; `off + 16 <= s`.
+            let ((lo0, lo1), (hi0, hi1)) = unsafe {
+                (
+                    accum_16_half_neon(sub, s, off, lut_chunk, 0),
+                    accum_16_half_neon(sub, s, off, lut_chunk, 8),
+                )
+            };
+            for i in 0..8 {
+                let (e0, e1): (E, E) = if is_ext2 {
+                    let v0 = Ext2::new(
+                        reassemble_fp64_from_bytes(&lo0, i),
+                        reassemble_fp64_from_bytes(&hi0, i),
+                    );
+                    let v1 = Ext2::new(
+                        reassemble_fp64_from_bytes(&lo1, i),
+                        reassemble_fp64_from_bytes(&hi1, i),
+                    );
+                    // SAFETY: `E` is `Ext2`.
+                    unsafe { (std::mem::transmute_copy(&v0), std::mem::transmute_copy(&v1)) }
+                } else {
+                    let v0 = reassemble_fp128_from_bytes(&lo0, &hi0, i);
+                    let v1 = reassemble_fp128_from_bytes(&lo1, &hi1, i);
+                    // SAFETY: `E` is `Fp128`.
+                    unsafe { (std::mem::transmute_copy(&v0), std::mem::transmute_copy(&v1)) }
+                };
+                if first {
+                    dst[i] = e0;
+                    dst[8 + i] = e1;
+                } else {
+                    dst[i] += e0;
+                    dst[8 + i] += e1;
+                }
+            }
+            first = false;
+        }
+        if first {
+            dst.fill(E::ZERO);
+        }
+    };
+    let mut off = 0usize;
+    while off + 16 <= len {
+        let dst: &mut [E; 16] = (&mut out[off..off + 16]).try_into().unwrap();
+        run16(bytes, stride, offset + off, dst);
+        off += 16;
+    }
+    let rem = len - off;
+    if rem > 0 {
+        let mut pad = vec![0u8; luts.len() * 16];
+        for gb in 0..luts.len() {
+            pad[gb * 16..gb * 16 + rem]
+                .copy_from_slice(&bytes[gb * stride + offset + off..gb * stride + offset + len]);
+        }
+        let mut tail = [E::ZERO; 16];
+        run16(&pad, 16, 0, &mut tail);
+        out[off..len].copy_from_slice(&tail[..rem]);
     }
 }
 

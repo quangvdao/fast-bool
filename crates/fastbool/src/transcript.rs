@@ -209,9 +209,11 @@ impl Shake256Transcript {
 
     /// A stream of challenge bytes for the request `label || count`.
     fn reader(&mut self, label: &[u8], count: u64) -> impl XofReader {
-        let mut request = label.to_vec();
-        request.extend_from_slice(&count.to_le_bytes());
-        self.absorb(b"challenge", &request);
+        self.state.update(&(b"challenge".len() as u64).to_le_bytes());
+        self.state.update(b"challenge");
+        self.state.update(&((label.len() + 8) as u64).to_le_bytes());
+        self.state.update(label);
+        self.state.update(&count.to_le_bytes());
         let mut fork = self.state.clone();
         fork.update(b"squeeze");
         fork.finalize_xof()
@@ -230,6 +232,32 @@ impl Transcript for Shake256Transcript {
         self.reader(label, out.len() as u64).read(out);
     }
 
+    fn challenge<F: PrimeField, E: ExtensionField<F>>(&mut self, label: &[u8]) -> E {
+        let mut reader = self.reader(label, 1);
+        if F::BYTES <= 32 && E::DEGREE <= 4 {
+            let mut word = [0u8; 32];
+            let mut coords = [F::ZERO; 4];
+            let mut filled = 0;
+            while filled < E::DEGREE {
+                reader.read(&mut word[..F::BYTES]);
+                if let Some(x) = F::from_canonical_le_bytes(&word[..F::BYTES]) {
+                    coords[filled] = x;
+                    filled += 1;
+                }
+            }
+            return E::from_base_coeffs(&coords[..E::DEGREE]);
+        }
+        let mut word = vec![0u8; F::BYTES];
+        let mut coords = Vec::with_capacity(E::DEGREE);
+        while coords.len() < E::DEGREE {
+            reader.read(&mut word);
+            if let Some(x) = F::from_canonical_le_bytes(&word) {
+                coords.push(x);
+            }
+        }
+        E::from_base_coeffs(&coords)
+    }
+
     /// Reads one stream for the whole request `label || count` and fills
     /// each challenge's coordinates in turn.
     fn challenge_vector<F: PrimeField, E: ExtensionField<F>>(
@@ -238,6 +266,23 @@ impl Transcript for Shake256Transcript {
         count: usize,
     ) -> Vec<E> {
         let mut reader = self.reader(label, count as u64);
+        if F::BYTES <= 32 && E::DEGREE <= 4 {
+            let mut word = [0u8; 32];
+            let mut coords = [F::ZERO; 4];
+            return (0..count)
+                .map(|_| {
+                    let mut filled = 0;
+                    while filled < E::DEGREE {
+                        reader.read(&mut word[..F::BYTES]);
+                        if let Some(x) = F::from_canonical_le_bytes(&word[..F::BYTES]) {
+                            coords[filled] = x;
+                            filled += 1;
+                        }
+                    }
+                    E::from_base_coeffs(&coords[..E::DEGREE])
+                })
+                .collect();
+        }
         let mut word = vec![0u8; F::BYTES];
         let mut coords = Vec::with_capacity(E::DEGREE);
         (0..count)
