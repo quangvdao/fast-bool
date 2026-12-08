@@ -13,11 +13,12 @@ sumcheck rounds directly from packed-bit Hamming distances instead of switching
 to field arithmetic after five rounds.
 
 At `n = 2^30` over the 64-bit prime `2^64 - 59` (excluding commitment and
-opening), FastBool proves Booleanity in 83 ms on one Apple M4 Max core with
-SME2, 7.4x faster than an optimized eq-weighted baseline (620 ms), with
-223 MiB peak memory instead of 823 MiB. It is 1.3x faster on Apple Silicon NEON
-and 1.6x faster on AMD EPYC AVX-512; its verifier takes 660 us instead of
-20 us on the M4 Max (and 0.96 ms on AMD EPYC AVX-512). See
+opening), FastBool proves Booleanity in 80 ms on one Apple M4 Max core with
+SME2, 7.8x faster than an optimized eq-weighted baseline (630 ms), with
+187 MiB peak memory instead of 823 MiB. It is 1.3x faster on Apple Silicon NEON
+and 1.7x faster on AMD EPYC AVX-512. Its single-threaded verifier takes 650 us
+instead of 20 us on the M4 Max (staying below 1 ms up to `n = 2^34`, where it
+takes 0.79 ms) and 0.96 ms on AMD EPYC AVX-512 (1.13 ms at `n = 2^34`). See
 [fast-bool.pdf](fast-bool.pdf) for the full analysis and evaluation.
 
 The Lean formalization of the projection soundness and completeness proofs
@@ -87,7 +88,7 @@ and it does not include a production polynomial commitment scheme
 | `crates/fastbool-bench` | JSONL timing and peak-RSS harness (`fastbool-bench`) |
 | `certificates/`, `params/` | Shipped topology certificates and pre-sized parameter files for `p64` and `p128` (`n = 2^20` to `2^34`) |
 | `docs/params.md` | Parameter constraints, Pareto frontiers, and regeneration guide |
-| `results/bench/`, `tools/bench/` | Recorded commit `42394d3` benchmark datasets, `numbers.tex`, and reproduction scripts |
+| `results/bench/`, `tools/bench/` | Recorded commit `8774294` benchmark datasets, `numbers.tex`, and reproduction scripts |
 | [fast-bool.pdf](fast-bool.pdf) | Latest compiled PDF of the paper |
 
 ## Backends, features, and environment variables
@@ -203,7 +204,7 @@ documentation explains this choice and includes a tested example.
    `MEMORY=0` to skip the separate peak-RSS processes.
 
 3. Regenerate `results/bench/numbers.tex` and the `.dat` files from the
-   recorded commit `42394d3` datasets:
+   recorded commit `8774294` datasets:
 
    ```sh
    tools/bench/paper_numbers.sh

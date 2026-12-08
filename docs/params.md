@@ -58,10 +58,13 @@ impl ParamsFile {
 }
 ```
 
-`SizeOptions` sets theta (the radix search minimizes den(theta) V +
-num(theta) S, default theta = 1) and whether the no-overflow check is
-enforced (default yes). The modules `cap`, `radix`, `size` and `model` expose
-the pieces: `joint_energy_cap`, `radix::optimize`, `radix::no_overflow`,
+`SizeOptions` sets `theta` (the radix search minimizes `den(theta) V + num(theta) S`,
+default `theta = 1`), `enforce_overflow` (whether the no-overflow check is
+enforced, default `true`), and `max_first_exp` (optional upper bound on the
+first-stage radix exponent `e_1`, default `Some(DEFAULT_MAX_FIRST_EXP)` =
+`Some(15)`, which bounds `V_1` for near-constant verification and keeps
+layer-1 values inside `i16`). The modules `cap`, `radix`, `size` and `model`
+expose the pieces: `joint_energy_cap`, `radix::optimize`, `radix::no_overflow`,
 `size::topology_checks` and the primes `model::p64()` and `model::p128()`.
 
 The `search`, `screen` and `report` modules and the binary need the default

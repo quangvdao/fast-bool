@@ -1,12 +1,12 @@
 #!/bin/sh
 # Writes results/bench/numbers.tex and the .dat files for the paper.
-# All single-thread, thread-sweep, and 8-thread runs come from commit 42394d3.
+# All single-thread, thread-sweep, and 8-thread runs come from commit 8774294.
 # OUT_DIR moves the output.
 set -eu
 cd "$(dirname "$0")/../.."
 r=results/bench
 out=${OUT_DIR:-$r}/numbers.tex
-c=42394d3
+c=8774294
 exec python3 tools/bench/make_numbers.py --out "$out" \
   --backends sme2=$r/run-sme2-$c.jsonl \
   --backends neon=$r/run-neon-$c.jsonl \
