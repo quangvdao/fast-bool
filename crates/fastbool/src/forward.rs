@@ -11,11 +11,24 @@ use fastbool_field::{ExtensionField, PrimeField};
 use fastbool_kernels::dispatch;
 use fastbool_kernels::planes::TernaryPlanes;
 
+/// One exact integer prefix layer.
+///
+/// The first layer stores `i16` whenever the core's row-sum bound guarantees
+/// every entry lies in `[-i16::MAX, i16::MAX]` regardless of the Boolean
+/// witness; otherwise (and for deeper layers) it stores `i64`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntLayer {
+    /// Narrow exact integers (half-word storage for bounded first layers).
+    I16(Vec<i16>),
+    /// Full-width exact integers.
+    I64(Vec<i64>),
+}
+
 /// The layers of `Pi s` before the outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prefixes<F> {
     /// Exact integer layers, for a Boolean witness.
-    Ints(Vec<Vec<i64>>),
+    Ints(Vec<IntLayer>),
     /// Field layers, for an arbitrary witness.
     Field(Vec<Vec<F>>),
 }
@@ -51,7 +64,10 @@ impl<F: PrimeField> Forward<F> {
     /// Layer `l` as field elements, for tests.
     pub fn layer(&self, l: usize) -> Vec<F> {
         match &self.prefixes {
-            Prefixes::Ints(v) => v[l].iter().map(|&x| F::from_i64(x)).collect(),
+            Prefixes::Ints(v) => match &v[l] {
+                IntLayer::I16(xs) => xs.iter().map(|&x| F::from_i64(i64::from(x))).collect(),
+                IntLayer::I64(xs) => xs.iter().map(|&x| F::from_i64(x)).collect(),
+            },
             Prefixes::Field(v) => v[l].clone(),
         }
     }
@@ -61,8 +77,9 @@ impl<F: PrimeField> Forward<F> {
 ///
 /// For a Boolean witness the layers are exact integers: the first layer is
 /// a binary times ternary product computed from bit planes of the first
-/// core, and the others are dense integer layers. For a field witness every
-/// layer is computed in `F`.
+/// core (stored in `i16` when the core's row-sum bound fits in `i16`, and in
+/// `i64` otherwise), and the others are dense integer layers. For a field
+/// witness every layer is computed in `F`.
 pub fn forward<F: PrimeField>(
     projection: &Projection,
     witness: &Witness<F>,
@@ -77,35 +94,65 @@ pub fn forward<F: PrimeField>(
     match witness {
         Witness::Bits(bits) => {
             let first = &projection.cores[0];
-            let mut layer = vec![0i64; first.groups * first.c_out * (n / first.radix)];
-            if first.radix.is_multiple_of(64) {
-                let planes =
-                    TernaryPlanes::from_selectors(&first.bytes, first.groups, first.c_out, first.radix);
-                dispatch::first_layer_planes(&planes, bits.words(), &mut layer);
-            } else {
-                dispatch::first_layer(bits.words(), n, first.radix, &first.coeffs(), &mut layer);
-            }
-            let mut prefixes = vec![layer];
-            for core in &projection.cores[1..] {
-                let input = prefixes.last().expect("first layer");
-                let mut next = vec![0i64; input.len() / core.c_in * core.c_out / core.radix];
-                dispatch::dense_layer_i64(
-                    core.groups,
-                    core.c_in,
-                    core.c_out,
-                    core.radix,
-                    &core.coeffs(),
-                    input,
-                    &mut next,
+            let first_len = first.groups * first.c_out * (n / first.radix);
+            let first_layer = if first.radix.is_multiple_of(64) {
+                let planes = TernaryPlanes::from_selectors(
+                    &first.bytes,
+                    first.groups,
+                    first.c_out,
+                    first.radix,
                 );
-                prefixes.push(next);
+                if planes.max_abs_bound() <= i16::MAX as u64 {
+                    let mut layer = vec![0i16; first_len];
+                    dispatch::first_layer_planes_i16(&planes, bits.words(), &mut layer);
+                    IntLayer::I16(layer)
+                } else {
+                    let mut layer = vec![0i64; first_len];
+                    dispatch::first_layer_planes(&planes, bits.words(), &mut layer);
+                    IntLayer::I64(layer)
+                }
+            } else {
+                let mut layer = vec![0i64; first_len];
+                dispatch::first_layer(bits.words(), n, first.radix, &first.coeffs(), &mut layer);
+                IntLayer::I64(layer)
+            };
+            let mut prefixes = Vec::with_capacity(projection.cores.len());
+            prefixes.push(first_layer);
+            for core in &projection.cores[1..] {
+                let next = match prefixes.last().expect("first layer") {
+                    IntLayer::I16(input) => {
+                        let mut next = vec![0i64; input.len() / core.c_in * core.c_out / core.radix];
+                        dispatch::dense_layer_i16_to_i64(
+                            core.groups,
+                            core.c_in,
+                            core.c_out,
+                            core.radix,
+                            &core.coeffs(),
+                            input,
+                            &mut next,
+                        );
+                        next
+                    }
+                    IntLayer::I64(input) => {
+                        let mut next = vec![0i64; input.len() / core.c_in * core.c_out / core.radix];
+                        dispatch::dense_layer_i64(
+                            core.groups,
+                            core.c_in,
+                            core.c_out,
+                            core.radix,
+                            &core.coeffs(),
+                            input,
+                            &mut next,
+                        );
+                        next
+                    }
+                };
+                prefixes.push(IntLayer::I64(next));
             }
-            let outputs = prefixes
-                .last()
-                .expect("at least one layer")
-                .iter()
-                .map(|&x| F::from_i64(x))
-                .collect();
+            let outputs = match prefixes.last().expect("at least one layer") {
+                IntLayer::I16(xs) => xs.iter().map(|&x| F::from_i64(i64::from(x))).collect(),
+                IntLayer::I64(xs) => xs.iter().map(|&x| F::from_i64(x)).collect(),
+            };
             Ok(Forward {
                 prefixes: Prefixes::Ints(prefixes),
                 outputs,
@@ -233,6 +280,18 @@ mod tests {
         let expected: Vec<Fp64> = expected.into_iter().map(Fp64::from_i64).collect();
         assert_eq!(from_bits.outputs(), expected.as_slice());
         check_norms(&p, from_bits.outputs()).unwrap();
+        // When d_0 is a multiple of 64 and bounded by i16::MAX, layer 0 uses i16.
+        let p20 = Parameters::balanced(20).unwrap();
+        let pi20 = Projection::sample(&p20, [7; 32]).unwrap();
+        let words20 = vec![0x5555_aaaa_3333_ccccu64; p20.n() / 64];
+        let fwd20 = forward::<Fp64>(&pi20, &Witness::Bits(BitVec::from_words(words20, p20.n()).unwrap())).unwrap();
+        match &fwd20.prefixes {
+            Prefixes::Ints(layers) => {
+                assert!(matches!(layers[0], IntLayer::I16(_)));
+                assert!(layers[1..].iter().all(|l| matches!(l, IntLayer::I64(_))));
+            }
+            Prefixes::Field(_) => panic!("expected exact integer prefixes"),
+        }
     }
 
     #[test]

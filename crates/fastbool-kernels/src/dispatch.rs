@@ -262,6 +262,116 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
     }
 }
 
+/// [`first_layer_planes`] writing exact `i16` outputs.
+///
+/// # Panics
+///
+/// Panics if `planes.max_abs_bound() > i16::MAX as u64`.
+pub fn first_layer_planes_i16(planes: &TernaryPlanes, source: &[u64], out: &mut [i16]) {
+    assert!(
+        planes.max_abs_bound() <= i16::MAX as u64,
+        "first_layer_planes_i16 requires max_abs_bound <= i16::MAX"
+    );
+    match backend() {
+        Backend::Reference | Backend::Portable => {
+            first_layer_chunks_i16(planes, source, out, &|s, o| {
+                crate::planes::first_layer_planes_i16_checked(planes, s, o)
+            })
+        }
+        #[cfg(target_arch = "aarch64")]
+        Backend::Sme2 if crate::sme::supports_first_layer(planes.words * 64) => {
+            let sme = crate::sme::FirstLayer::new(planes);
+            let words = planes.words;
+            assert!(words > 0 && source.len().is_multiple_of(words));
+            let blocks = source.len() / words;
+            #[cfg(all(target_os = "macos", feature = "parallel"))]
+            if par::threads() >= 6 && blocks >= 512 {
+                sme.run_hybrid_i16(planes, source, out);
+                return;
+            }
+            let chunk = par::chunk_len(blocks, 32, 32);
+            if chunk >= blocks {
+                sme.run_i16(source, out);
+            } else {
+                par::column_chunks(out, planes.rows, blocks, chunk, |range, columns| {
+                    sme.run_columns_i16(
+                        planes,
+                        &source[range.start * words..range.end * words],
+                        columns,
+                    );
+                });
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        Backend::Neon | Backend::Sme2 => {
+            let words = planes.words;
+            assert!(words > 0 && source.len().is_multiple_of(words));
+            let blocks = source.len() / words;
+            let chunk = par::chunk_len(blocks, 32, 32);
+            if chunk >= blocks {
+                crate::neon::first_layer_planes_i16(planes, source, out);
+            } else {
+                par::column_chunks(out, planes.rows, blocks, chunk, |range, columns| {
+                    crate::neon::first_layer_planes_columns_i16(
+                        planes,
+                        &source[range.start * words..range.end * words],
+                        columns,
+                    );
+                });
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 => {
+            let words = planes.words;
+            assert!(words > 0 && source.len().is_multiple_of(words));
+            let blocks = source.len() / words;
+            let chunk = par::chunk_len(blocks, 32, 32);
+            if chunk >= blocks {
+                crate::avx512::first_layer_planes_i16(planes, source, out);
+            } else {
+                par::column_chunks(out, planes.rows, blocks, chunk, |range, columns| {
+                    crate::avx512::first_layer_planes_columns_i16(
+                        planes,
+                        &source[range.start * words..range.end * words],
+                        columns,
+                    );
+                });
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 => first_layer_chunks_i16(planes, source, out, &|s, o| {
+            crate::avx2::first_layer_planes_i16(planes, s, o)
+        }),
+        // Backends this target does not build.
+        _ => first_layer_chunks_i16(planes, source, out, &|s, o| {
+            crate::planes::first_layer_planes_i16_checked(planes, s, o)
+        }),
+    }
+}
+
+fn first_layer_chunks_i16(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    out: &mut [i16],
+    kernel: &(dyn Fn(&[u64], &mut [i16]) + Sync),
+) {
+    let words = planes.words;
+    assert!(words > 0 && source.len().is_multiple_of(words));
+    let blocks = source.len() / words;
+    let chunk = par::chunk_len(blocks, 32, 32);
+    if chunk >= blocks {
+        return kernel(source, out);
+    }
+    par::column_chunks(out, planes.rows, blocks, chunk, |range, columns| {
+        let len = range.len();
+        let mut local = vec![0i16; planes.rows * len];
+        kernel(&source[range.start * words..range.end * words], &mut local);
+        for (row, values) in local.chunks_exact(len).enumerate() {
+            columns.row(row).copy_from_slice(values);
+        }
+    });
+}
+
 /// Run `kernel` on chunks of source blocks. With several threads, each
 /// chunk writes its outputs to a local buffer and then copies them into its
 /// columns of `out`.
@@ -346,6 +456,42 @@ pub fn dense_layer_i64(
         #[cfg(target_arch = "x86_64")]
         Backend::Avx2 => crate::avx2::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out),
         _ => field::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out),
+    }
+}
+
+/// See [`reference::dense_layer_i16_to_i64`] on narrow `i16` inputs.
+pub fn dense_layer_i16_to_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i16],
+    out: &mut [i64],
+) {
+    match backend() {
+        Backend::Reference => {
+            reference::dense_layer_i16_to_i64(groups, c_in, c_out, radix, coeffs, input, out)
+        }
+        #[cfg(target_arch = "aarch64")]
+        Backend::Sme2 => {
+            if !crate::sme::dense_layer_i16_to_i64(groups, c_in, c_out, radix, coeffs, input, out) {
+                crate::neon::dense_layer_i16_to_i64(groups, c_in, c_out, radix, coeffs, input, out);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        Backend::Neon => {
+            crate::neon::dense_layer_i16_to_i64(groups, c_in, c_out, radix, coeffs, input, out)
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 => {
+            crate::avx512::dense_layer_i16_to_i64(groups, c_in, c_out, radix, coeffs, input, out)
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 => {
+            crate::avx2::dense_layer_i16_to_i64(groups, c_in, c_out, radix, coeffs, input, out)
+        }
+        _ => field::dense_layer_i16_to_i64(groups, c_in, c_out, radix, coeffs, input, out),
     }
 }
 

@@ -778,4 +778,156 @@ mod tests {
         check::<Ext2>(ext);
         check::<Fp128>(|i| Fp128::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xabcdef01) * Fp128::from_u64(i + 13));
     }
+
+    #[test]
+    fn i16_first_layer_dense_and_prefix_match_i64_across_backends() {
+        use crate::dispatch;
+        use crate::field::{prefix_contract, prefix_contract_i16};
+        use crate::planes::{selectors_to_coeffs, TernaryPlanes};
+
+        // 1. first_layer_planes_i16: radices on both sides of SME threshold, odd rows,
+        // non-multiple-of-32 block counts, all-zero blocks, and hybrid-sized blocks.
+        for (blocks, radix, groups, c_out) in [
+            (9usize, 64usize, 2usize, 3usize),
+            (35, 512, 3, 7),
+            (65, 1024, 4, 17),
+            (544, 512, 2, 19),
+        ] {
+            let n = blocks * radix;
+            let mut w = words(n, (blocks + radix) as u64);
+            // Zero a full 32-block span when present to exercise the SME2 zero-skip path.
+            if blocks >= 64 {
+                let row_words = radix / 64;
+                w[32 * row_words..64 * row_words].fill(0);
+            }
+            let sel = selector_bytes(groups * c_out.div_ceil(4) * radix, radix as u64 + 3);
+            let coeffs = selectors_to_coeffs(&sel, groups, c_out, 1, radix);
+            let mut expected = vec![0i64; groups * c_out * blocks];
+            first_layer(&w, n, radix, &coeffs, &mut expected);
+            let planes = TernaryPlanes::from_selectors(&sel, groups, c_out, radix);
+            assert!(planes.max_abs_bound() <= i16::MAX as u64);
+            each_backend(|b| {
+                let mut out = vec![123i16; expected.len()];
+                dispatch::first_layer_planes_i16(&planes, &w, &mut out);
+                let widened: Vec<i64> = out.iter().map(|&x| i64::from(x)).collect();
+                assert_eq!(widened, expected, "first_layer_i16 {} ({blocks},{radix})", b.name());
+                let zeros = vec![0u64; w.len()];
+                dispatch::first_layer_planes_i16(&planes, &zeros, &mut out);
+                assert!(out.iter().all(|&x| x == 0), "zeros {}", b.name());
+            });
+        }
+
+        // Extreme i16 boundary: pos_count = 32767, neg_count = 32767 (total chunk count = 65534 > i16::MAX).
+        {
+            let radix = 65536usize;
+            let words_per_row = radix / 64;
+            let mut coeffs = vec![0i8; radix];
+            coeffs[..32767].fill(1);
+            coeffs[32767..65534].fill(-1);
+            let planes = TernaryPlanes::from_coeffs(&coeffs, radix);
+            assert_eq!(planes.max_abs_bound(), 32767);
+            // Block 0: all 1s on +1 positions -> +32767; Block 1: all 1s on -1 positions -> -32767;
+            // Block 2: all 1s -> 0; Block 3: all 0s -> 0.
+            let mut src = vec![0u64; 4 * words_per_row];
+            for i in 0..32767 {
+                src[i / 64] |= 1u64 << (i % 64);
+            }
+            for i in 32767..65534 {
+                src[words_per_row + i / 64] |= 1u64 << (i % 64);
+            }
+            src[2 * words_per_row..3 * words_per_row].fill(u64::MAX);
+            each_backend(|b| {
+                let mut out = vec![0i16; 4];
+                dispatch::first_layer_planes_i16(&planes, &src, &mut out);
+                assert_eq!(out, [32767, -32767, 0, 0], "extreme i16 {}", b.name());
+            });
+        }
+
+        // 2. dense_layer_i16_to_i64: fast path (including i16::MIN/MAX) and i32-overflow fallback.
+        for (groups, c_in, c_out, radix, next) in [
+            (2usize, 5usize, 7usize, 8usize, 6usize),
+            (4, 17, 19, 16, 35),
+            (2, 43, 43, 64, 33),
+            (1, 3, 2, 7, 5),
+        ] {
+            let input: Vec<i16> = words(groups * c_in * radix * next * 64, (c_in + radix) as u64)
+                .iter()
+                .take(groups * c_in * radix * next)
+                .enumerate()
+                .map(|(i, &x)| match i % 17 {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    _ => x as i16,
+                })
+                .collect();
+            let coeffs = ternary(groups * c_out * c_in * radix, 13 + radix as u64);
+            let mut expected = vec![0i64; groups * c_out * next];
+            dense_layer_i16_to_i64(groups, c_in, c_out, radix, &coeffs, &input, &mut expected);
+            each_backend(|b| {
+                let mut out = vec![0i64; expected.len()];
+                dispatch::dense_layer_i16_to_i64(groups, c_in, c_out, radix, &coeffs, &input, &mut out);
+                assert_eq!(out, expected, "dense_i16 {} ({groups},{c_in},{c_out},{radix},{next})", b.name());
+            });
+        }
+        // Overflow fallback: 32768 * k >= 2^31.
+        {
+            let radix = 70_000usize;
+            let input = vec![i16::MAX; radix];
+            let coeffs = vec![1i8; radix];
+            let expected = vec![i64::from(i16::MAX) * radix as i64];
+            each_backend(|b| {
+                let mut out = vec![0i64; 1];
+                dispatch::dense_layer_i16_to_i64(1, 1, 1, radix, &coeffs, &input, &mut out);
+                assert_eq!(out, expected, "dense_i16 overflow fallback {}", b.name());
+            });
+        }
+
+        // 3. prefix_contract_i16 across radices, tails, extreme values, Ext2 & Fp128.
+        for (channels, tail, radix) in [
+            (3usize, 1usize, 8usize),
+            (4, 17, 16),
+            (3, 35, 64),
+            (2, 130, 128),
+            (3, 19, 13),
+            (2, 9, 3),
+        ] {
+            let prefix_i16: Vec<i16> = words(channels * tail * radix * 64, (tail + radix) as u64)
+                .iter()
+                .take(channels * tail * radix)
+                .enumerate()
+                .map(|(i, &x)| match i % 13 {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    _ => x as i16,
+                })
+                .collect();
+            let prefix_i64: Vec<i64> = prefix_i16.iter().map(|&x| i64::from(x)).collect();
+            let w_ext2: Vec<Ext2> = (0..tail as u64).map(|i| ext(50 + i)).collect();
+            let w_fp128: Vec<Fp128> = (0..tail as u64)
+                .map(|i| -Fp128::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55aa_1234))
+                .collect();
+            let exp_ext2 = prefix_contract::<Fp64, Ext2>(&prefix_i64, channels, radix, &w_ext2);
+            let exp_fp128 = prefix_contract::<Fp128, Fp128>(&prefix_i64, channels, radix, &w_fp128);
+            each_backend(|b| {
+                let got_ext2 =
+                    prefix_contract_i16::<Fp64, Ext2>(&prefix_i16, channels, radix, &w_ext2);
+                assert_eq!(got_ext2, exp_ext2, "prefix_i16 Ext2 {} ({channels},{tail},{radix})", b.name());
+                let got_fp128 =
+                    prefix_contract_i16::<Fp128, Fp128>(&prefix_i16, channels, radix, &w_fp128);
+                assert_eq!(got_fp128, exp_fp128, "prefix_i16 Fp128 {} ({channels},{tail},{radix})", b.name());
+            });
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "max_abs_bound")]
+    fn first_layer_i16_rejects_unbounded_plane() {
+        let radix = 32768usize;
+        let coeffs = vec![1i8; radix];
+        let planes = crate::planes::TernaryPlanes::from_coeffs(&coeffs, radix);
+        assert_eq!(planes.max_abs_bound(), 32768);
+        let source = vec![u64::MAX; radix / 64];
+        let mut out = vec![0i16; 1];
+        crate::dispatch::first_layer_planes_i16(&planes, &source, &mut out);
+    }
 }

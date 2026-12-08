@@ -29,7 +29,7 @@
 //! source is folded once into a dense table of `n / 2^startup` field values.
 use crate::forward::{
     check_norms, decode_outputs, encode_outputs, forward, output_bytes, output_claim, Forward,
-    Prefixes,
+    IntLayer, Prefixes,
 };
 use crate::params::Parameters;
 use crate::projection::Projection;
@@ -332,9 +332,14 @@ fn prefix_at_point<P: Prime>(
 ) -> Vec<P::E> {
     let weights = eq_table(point);
     match prefixes {
-        Prefixes::Ints(layers) => {
-            field::prefix_contract::<P::F, P::E>(&layers[layer], channels, radix, &weights)
-        }
+        Prefixes::Ints(layers) => match &layers[layer] {
+            IntLayer::I16(xs) => {
+                field::prefix_contract_i16::<P::F, P::E>(xs, channels, radix, &weights)
+            }
+            IntLayer::I64(xs) => {
+                field::prefix_contract::<P::F, P::E>(xs, channels, radix, &weights)
+            }
+        },
         Prefixes::Field(layers) => {
             let prefix = &layers[layer];
             let tail = weights.len();

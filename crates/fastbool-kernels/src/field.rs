@@ -1517,6 +1517,161 @@ fn prefix_contract_signed_chunk<E: Field>(
         }
     }
 }
+
+/// [`prefix_contract`] reading a narrow `i16` prefix layer directly.
+///
+/// When `32_768 * tail < 2^30` (i.e., `tail < 32_768`), every `i16` input is
+/// guaranteed to satisfy the signed-limb range bound without a pre-scan.
+pub fn prefix_contract_i16<F: PrimeField, E: ExtensionField<F>>(
+    prefix: &[i16],
+    channels: usize,
+    radix: usize,
+    weights: &[E],
+) -> Vec<E> {
+    let tail = weights.len();
+    assert_eq!(prefix.len(), channels * tail * radix);
+    let min = MIN_CHUNK.div_ceil(tail * radix).max(1);
+    let chunk = par::chunk_len(channels, min, 1) * radix;
+    let fits_signed = if 32_768u128 * (tail as u128) < (1u128 << 30) {
+        true
+    } else {
+        let bound = par::map_reduce(
+            prefix.len(),
+            par::chunk_len(prefix.len(), MIN_CHUNK, 1),
+            || 0,
+            |range| {
+                prefix[range]
+                    .iter()
+                    .map(|x| u64::from(x.unsigned_abs()))
+                    .max()
+                    .unwrap_or(0)
+            },
+            u64::max,
+        );
+        (bound as u128) * (tail as u128) < (1u128 << 30)
+    };
+    if fits_signed {
+        let w_shifted: Vec<[i32; 4]> = weights
+            .iter()
+            .map(|&w| w.to_limbs().map(|l| l.wrapping_sub(1u32 << 31) as i32))
+            .collect();
+        #[cfg(target_arch = "x86_64")]
+        if crate::dispatch::backend() == crate::Backend::Avx512 {
+            return par::collect(channels * radix, chunk, |range, h| {
+                crate::avx512::prefix_contract_i16_signed_chunk(
+                    prefix,
+                    radix,
+                    &w_shifted,
+                    range.start / radix..range.end / radix,
+                    h,
+                );
+            });
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::dispatch::backend() == crate::Backend::Avx2 {
+            return par::collect(channels * radix, chunk, |range, h| {
+                crate::avx2::prefix_contract_i16_signed_chunk(
+                    prefix,
+                    radix,
+                    &w_shifted,
+                    range.start / radix..range.end / radix,
+                    h,
+                );
+            });
+        }
+        #[cfg(target_arch = "aarch64")]
+        if matches!(
+            crate::dispatch::backend(),
+            crate::Backend::Neon | crate::Backend::Sme2
+        ) {
+            return par::collect(channels * radix, chunk, |range, h| {
+                crate::neon::prefix_contract_i16_signed_chunk(
+                    prefix,
+                    radix,
+                    &w_shifted,
+                    range.start / radix..range.end / radix,
+                    h,
+                );
+            });
+        }
+        return par::collect(channels * radix, chunk, |range, h| {
+            prefix_contract_i16_signed_chunk(
+                prefix,
+                radix,
+                &w_shifted,
+                range.start / radix..range.end / radix,
+                h,
+            );
+        });
+    }
+    par::collect(channels * radix, chunk, |range, h| {
+        let mut acc = vec![E::Acc::default(); radix];
+        for ch in range.start / radix..range.end / radix {
+            acc.fill(E::Acc::default());
+            for (t, &w) in weights.iter().enumerate() {
+                let row = &prefix[(ch * tail + t) * radix..][..radix];
+                for (x, &p) in acc.iter_mut().zip(row) {
+                    E::acc_scaled(x, w, i64::from(p));
+                }
+            }
+            h.extend(acc.iter().map(|&x| E::acc_value(x)));
+        }
+    })
+}
+
+fn prefix_contract_i16_signed_chunk<E: Field>(
+    prefix: &[i16],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: Range<usize>,
+    h: &mut par::Sink<'_, E>,
+) {
+    let tail = w_shifted.len();
+    let mut s0 = vec![0i64; radix];
+    let mut s1 = vec![0i64; radix];
+    let mut s2 = vec![0i64; radix];
+    let mut s3 = vec![0i64; radix];
+    let mut sp = vec![0i64; radix];
+    for ch in ch_range {
+        s0.fill(0);
+        s1.fill(0);
+        s2.fill(0);
+        s3.fill(0);
+        sp.fill(0);
+        for (t, &ws) in w_shifted.iter().enumerate() {
+            let row = &prefix[(ch * tail + t) * radix..][..radix];
+            let (l0, l1, l2, l3) = (
+                i64::from(ws[0]),
+                i64::from(ws[1]),
+                i64::from(ws[2]),
+                i64::from(ws[3]),
+            );
+            for a in 0..radix {
+                let p = i64::from(row[a]);
+                sp[a] += p;
+                s0[a] += l0 * p;
+                s1[a] += l1 * p;
+                s2[a] += l2 * p;
+                s3[a] += l3 * p;
+            }
+        }
+        for a in 0..radix {
+            let bias = sp[a] << 31;
+            let raw = [s0[a] + bias, s1[a] + bias, s2[a] + bias, s3[a] + bias];
+            let mut pos = [0u64; 4];
+            let mut neg = [0u64; 4];
+            for i in 0..4 {
+                if raw[i] >= 0 {
+                    pos[i] = raw[i] as u64;
+                } else {
+                    neg[i] = raw[i].unsigned_abs();
+                }
+            }
+            h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
+        }
+    }
+}
+
 /// See [`crate::reference::dense_layer`] on `i64`. When every partial sum
 /// fits in `i32` (checked from the input range) the dot products run on
 /// `i32` lanes over a gathered row of `c_in * radix` inputs; otherwise this
@@ -1587,10 +1742,76 @@ pub fn dense_layer_i64(
     );
 }
 
+/// [`dense_layer_i64`] reading `i16` inputs directly. Skips the input range
+/// scan whenever `32_768 * c_in * radix < 2^31`.
+pub fn dense_layer_i16_to_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i16],
+    out: &mut [i64],
+) {
+    let k = c_in * radix;
+    let fits_i32 = if 32_768u128 * (k as u128) < (1u128 << 31) {
+        true
+    } else {
+        let bound = par::map_reduce(
+            input.len(),
+            par::chunk_len(input.len(), MIN_CHUNK, 1),
+            || 0,
+            |range| {
+                input[range]
+                    .iter()
+                    .map(|x| u64::from(x.unsigned_abs()))
+                    .max()
+                    .unwrap_or(0)
+            },
+            u64::max,
+        );
+        (bound as u128) * (k as u128) < (1u128 << 31)
+    };
+    if !fits_i32 {
+        return crate::reference::dense_layer_i16_to_i64(
+            groups, c_in, c_out, radix, coeffs, input, out,
+        );
+    }
+    assert_eq!(coeffs.len(), groups * c_out * k);
+    let remaining = input.len() / (groups * c_in);
+    assert_eq!(input.len(), groups * c_in * remaining);
+    assert!(remaining.is_multiple_of(radix), "partial input block");
+    let next = remaining / radix;
+    assert_eq!(out.len(), groups * c_out * next);
+    dense_layer_i16_tiled(
+        groups, c_in, c_out, radix, remaining, next, coeffs, input, out,
+    );
+}
+
+trait DenseSample: Copy + Sync {
+    fn copy_to_i16(src: &[Self], dst: &mut [i16]);
+}
+
+impl DenseSample for i64 {
+    #[inline(always)]
+    fn copy_to_i16(src: &[Self], dst: &mut [i16]) {
+        for (d, &x) in dst.iter_mut().zip(src) {
+            *d = x as i16;
+        }
+    }
+}
+
+impl DenseSample for i16 {
+    #[inline(always)]
+    fn copy_to_i16(src: &[Self], dst: &mut [i16]) {
+        dst.copy_from_slice(src);
+    }
+}
+
 /// 2x4 tiled `i16 x i16 -> i32` dense layer in portable Rust, parallelized over
 /// output columns with [`crate::par::column_chunks`].
 #[allow(clippy::too_many_arguments)]
-fn dense_layer_i16_tiled(
+fn dense_layer_i16_tiled<T: DenseSample>(
     groups: usize,
     c_in: usize,
     c_out: usize,
@@ -1598,7 +1819,7 @@ fn dense_layer_i16_tiled(
     remaining: usize,
     next: usize,
     coeffs: &[i8],
-    input: &[i64],
+    input: &[T],
     out: &mut [i64],
 ) {
     let k = c_in * radix;
@@ -1619,9 +1840,7 @@ fn dense_layer_i16_tiled(
                         for r in 0..4 {
                             let src = &input[base + r * radix..][..radix];
                             let dst = &mut x_tile[r * k + i * radix..][..radix];
-                            for (d, &x) in dst.iter_mut().zip(src) {
-                                *d = x as i16;
-                            }
+                            T::copy_to_i16(src, dst);
                         }
                     }
                     let x0 = &x_tile[0..k];
@@ -1686,9 +1905,7 @@ fn dense_layer_i16_tiled(
                     let dst_row = &mut x_tile[..k];
                     for i in 0..c_in {
                         let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
-                        for (d, &x) in dst_row[i * radix..][..radix].iter_mut().zip(src) {
-                            *d = x as i16;
-                        }
+                        T::copy_to_i16(src, &mut dst_row[i * radix..][..radix]);
                     }
                     let x0 = &x_tile[..k];
                     let off = rem - range.start;
@@ -1735,9 +1952,57 @@ pub(crate) fn dense_layer_i16_chunks(
     if bound > i16::MAX as u64 || (bound as u128) * (k as u128) >= 1 << 31 {
         return crate::field::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out);
     }
+    dense_layer_i16_chunks_inner(
+        groups, c_in, c_out, radix, coeffs, input.len(), out, kernel,
+    );
+}
+
+/// [`dense_layer_i16_chunks`] for `i16` inputs, skipping the range scan when
+/// `32_768 * c_in * radix < 2^31`.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dense_layer_i16_input_chunks(
+    groups: usize, c_in: usize, c_out: usize, radix: usize,
+    coeffs: &[i8], input: &[i16], out: &mut [i64],
+    kernel: impl Fn(usize, usize, usize, &[i16], Range<usize>, &mut par::Columns<'_, i64>) + Sync,
+) {
+    let k = c_in * radix;
+    if 32_768u128 * (k as u128) >= (1u128 << 31) {
+        let bound = par::map_reduce(
+            input.len(),
+            par::chunk_len(input.len(), 1 << 14, 1),
+            || 0,
+            |range| {
+                input[range]
+                    .iter()
+                    .map(|x| u64::from(x.unsigned_abs()))
+                    .max()
+                    .unwrap_or(0)
+            },
+            u64::max,
+        );
+        if (bound as u128) * (k as u128) >= (1u128 << 31) {
+            return crate::field::dense_layer_i16_to_i64(
+                groups, c_in, c_out, radix, coeffs, input, out,
+            );
+        }
+    }
+    dense_layer_i16_chunks_inner(
+        groups, c_in, c_out, radix, coeffs, input.len(), out, kernel,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn dense_layer_i16_chunks_inner(
+    groups: usize, c_in: usize, c_out: usize, radix: usize,
+    coeffs: &[i8], input_len: usize, out: &mut [i64],
+    kernel: impl Fn(usize, usize, usize, &[i16], Range<usize>, &mut par::Columns<'_, i64>) + Sync,
+) {
+    let k = c_in * radix;
     assert_eq!(coeffs.len(), groups * c_out * k);
-    let remaining = input.len() / (groups * c_in);
-    assert_eq!(input.len(), groups * c_in * remaining);
+    let remaining = input_len / (groups * c_in);
+    assert_eq!(input_len, groups * c_in * remaining);
     assert!(remaining.is_multiple_of(radix), "partial input block");
     let next = remaining / radix;
     assert_eq!(out.len(), groups * c_out * next);

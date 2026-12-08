@@ -151,6 +151,42 @@ pub fn dense_layer<T>(
     });
 }
 
+/// [`dense_layer`] reading `i16` inputs and accumulating into `i64`.
+pub fn dense_layer_i16_to_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i16],
+    out: &mut [i64],
+) {
+    assert_eq!(coeffs.len(), groups * c_out * c_in * radix);
+    assert_eq!(input.len() % (groups * c_in), 0);
+    let remaining = input.len() / (groups * c_in);
+    assert_eq!(remaining % radix, 0);
+    let next = remaining / radix;
+    assert_eq!(out.len(), groups * c_out * next);
+    for_each_chunk(out, next, |channel, out| {
+        let g = channel / c_out;
+        for (rem, value) in out.iter_mut().enumerate() {
+            let mut sum = 0i64;
+            for i in 0..c_in {
+                let row = &coeffs[(channel * c_in + i) * radix..][..radix];
+                let source = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
+                for (&c, &x) in row.iter().zip(source) {
+                    match c {
+                        1 => sum += i64::from(x),
+                        -1 => sum -= i64::from(x),
+                        _ => {}
+                    }
+                }
+            }
+            *value = sum;
+        }
+    });
+}
+
 /// XOR Gram matrix of equal-length bit blocks.
 ///
 /// Returns the `k x k` row-major matrix with entry `(u, v)` equal to the

@@ -123,6 +123,17 @@ impl FirstLayer {
         }
     }
 
+    /// See [`crate::planes::first_layer_planes_i16`], for the prepared planes.
+    pub fn run_i16(&self, source: &[u64], out: &mut [i16]) {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        self.inner.run_i16(source, out);
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            let _ = (source, out);
+            unreachable!("SME first layer selected without SME2");
+        }
+    }
+
     /// Write a column chunk of the first layer directly into `columns` without
     /// a temporary buffer or copy. Falls back to NEON if the running thread
     /// holds caller ZA state awaiting a lazy save.
@@ -148,6 +159,39 @@ impl FirstLayer {
             let base = columns.row_ptr_mut(0);
             // SAFETY: `columns` exclusively owns `next` columns per row at stride `stride`.
             unsafe { crate::neon::first_layer_planes_strided(planes, source, base, next, stride) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (planes, source, columns);
+            unreachable!("SME first layer selected without SME2");
+        }
+    }
+
+    /// Write a column chunk of the first layer directly into `i16` `columns`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn run_columns_i16(
+        &self,
+        planes: &TernaryPlanes,
+        source: &[u64],
+        columns: &mut crate::par::Columns<'_, i16>,
+    ) {
+        #[cfg(target_os = "macos")]
+        if usable() {
+            self.inner.run_columns_i16(source, columns);
+        } else {
+            let next = source.len() / planes.words;
+            assert_eq!(source.len(), next * planes.words);
+            assert_eq!(columns.rows(), planes.rows);
+            assert_eq!(columns.len(), next);
+            if planes.rows == 0 || next == 0 {
+                return;
+            }
+            let stride = columns.row_stride();
+            let base = columns.row_ptr_mut(0);
+            // SAFETY: `columns` exclusively owns `next` columns per row at stride `stride`.
+            unsafe {
+                crate::neon::first_layer_planes_strided_i16(planes, source, base, next, stride)
+            };
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -230,12 +274,91 @@ impl FirstLayer {
             }
         }
     }
+
+    /// [`Self::run_hybrid`] writing exact `i16` outputs.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", feature = "parallel"))]
+    pub(crate) fn run_hybrid_i16(&self, planes: &TernaryPlanes, source: &[u64], out: &mut [i16]) {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct OutPtr(*mut i16);
+        // SAFETY: dynamic `fetch_add` assigns strictly disjoint column ranges.
+        unsafe impl Sync for OutPtr {}
+        let words = planes.words;
+        assert!(words > 0 && source.len().is_multiple_of(words));
+        let blocks = source.len() / words;
+        assert_eq!(out.len(), planes.rows * blocks);
+        let out_ptr = OutPtr(out.as_mut_ptr());
+        let out_ref = &out_ptr;
+        let total_g32 = blocks / 32;
+        let cursor = AtomicUsize::new(0);
+        let threads = crate::par::threads();
+        let sme_workers = 4usize.min(threads);
+        let inner = &self.inner;
+        (0..threads).into_par_iter().for_each(|tid| {
+            if tid < sme_workers && usable() {
+                loop {
+                    let g0 = cursor.fetch_add(8, Ordering::Relaxed);
+                    if g0 >= total_g32 {
+                        break;
+                    }
+                    let cnt = (total_g32 - g0).min(8);
+                    let col0 = g0 * 32;
+                    let ncols = cnt * 32;
+                    // SAFETY: columns `col0..col0+ncols` of all rows are exclusively owned.
+                    unsafe {
+                        inner.run_strided_i16(
+                            &source[col0 * words..(col0 + ncols) * words],
+                            out_ref.0.add(col0),
+                            ncols,
+                            blocks,
+                        );
+                    }
+                }
+            } else {
+                loop {
+                    let g0 = cursor.fetch_add(1, Ordering::Relaxed);
+                    if g0 >= total_g32 {
+                        break;
+                    }
+                    let col0 = g0 * 32;
+                    // SAFETY: columns `col0..col0+32` of all rows are exclusively owned.
+                    unsafe {
+                        crate::neon::first_layer_planes_strided_i16(
+                            planes,
+                            &source[col0 * words..(col0 + 32) * words],
+                            out_ref.0.add(col0),
+                            32,
+                            blocks,
+                        );
+                    }
+                }
+            }
+        });
+        let done = total_g32 * 32;
+        if done < blocks {
+            // SAFETY: tail columns `done..blocks` are exclusively owned after parallel join.
+            unsafe {
+                self.inner.run_strided_i16(
+                    &source[done * words..],
+                    out.as_mut_ptr().add(done),
+                    blocks - done,
+                    blocks,
+                );
+            }
+        }
+    }
 }
 
 /// See [`crate::planes::first_layer_planes`]. Needs
 /// [`supports_first_layer`].
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     FirstLayer::new(planes).run(source, out);
+}
+
+/// See [`crate::planes::first_layer_planes_i16`]. Needs
+/// [`supports_first_layer`].
+pub fn first_layer_planes_i16(planes: &TernaryPlanes, source: &[u64], out: &mut [i16]) {
+    FirstLayer::new(planes).run_i16(source, out);
 }
 
 /// Rows of at most this many words, `2^32 - 64` bits, keep every XNOR count
@@ -381,6 +504,51 @@ pub fn dense_layer_i64(
     }
 }
 
+/// [`dense_layer_i64`] reading `i16` inputs directly. Skips the input range
+/// scan whenever `32_768 * c_in * radix < 2^31`.
+pub fn dense_layer_i16_to_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i16],
+    out: &mut [i64],
+) -> bool {
+    let k = c_in * radix;
+    if !supports_i16i32() || groups == 0 || k == 0 || c_out == 0 || !usable() {
+        return false;
+    }
+    if 32_768u128 * (k as u128) >= (1u128 << 31) {
+        let bound = crate::par::map_reduce(
+            input.len(),
+            crate::par::chunk_len(input.len(), 1 << 14, 1),
+            || 0,
+            |range| {
+                input[range]
+                    .iter()
+                    .map(|x| u64::from(x.unsigned_abs()))
+                    .max()
+                    .unwrap_or(0)
+            },
+            u64::max,
+        );
+        if (bound as u128) * (k as u128) >= (1u128 << 31) {
+            return false;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        arm::dense_layer_i16(groups, c_in, c_out, radix, coeffs, input, out);
+        true
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let _ = (groups, c_in, c_out, radix, coeffs, input, out);
+        false
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod arm {
     use super::*;
@@ -422,7 +590,7 @@ mod arm {
     #[repr(C)]
     struct BlockSpec {
         src: *const u32, // +0: 32 * k u32s
-        dst: *mut i64,   // +8: dst + col (row 0 pointer)
+        dst: *mut u8,    // +8: dst + col (row 0 pointer; i64 or i16)
     }
 
     #[repr(C)]
@@ -434,20 +602,22 @@ mod arm {
         bias: *const i64,        // +32: FirstLayer::bias
         k: usize,                // +40: 2 * words64 (multiple of 16)
         rows: usize,             // +48: planes.rows
-        dst_stride: usize,       // +56: next * 8 bytes
+        dst_stride: usize,       // +56: row stride in bytes (next * 8 or next * 2)
+        dst_is_i16: usize,       // +64: 0 => i64 output, nonzero => i16 output
     }
 
     /// Run all non-zero 32-source blocks inside a single `smstart`..`smstop`:
     /// lockstep 2-tile transpose (`za0h` + `za1h` -> full 128 B cache-line writes),
     /// interleaved single-vector loads with `BMOPA`/`BMOPS` (two-tile and odd
-    /// one-tile groups), and direct 256-byte streaming-mode `st1d` writes.
+    /// one-tile groups), and direct streaming-mode `st1d` (256 B, `i64`) or
+    /// `uzp1` + `st1h` (64 B, `i16`) writes.
     #[inline(never)]
     unsafe fn first_layer_blocks(args: &FirstLayerBlocksArgs) {
         if args.n_specs == 0 {
             return;
         }
         // SAFETY: caller ensures every `specs[i].src` holds `32 * k` u32s,
-        // `specs[i].dst` has `rows` rows of 32 writable i64s at `dst_stride`,
+        // `specs[i].dst` has `rows` rows of 32 writable elements at `dst_stride`,
         // `xs` holds `32 * k` u32s, `pq` matches `FirstLayer::new`, `bias` has
         // `rows` i64s, and `k` is a positive multiple of 16.
         unsafe {
@@ -456,6 +626,7 @@ mod arm {
                 "smstart",
                 "ptrue p0.s",
                 "ptrue p1.d",
+                "ptrue p2.h",
 
                 "ldr x16, [{args}, #0]",       // spec_ptr
                 "ldr x17, [{args}, #8]",       // spec_rem
@@ -590,6 +761,8 @@ mod arm {
 
                 // Epilogue: unpack first <=16 rows (za0, za1) and next <=16 (za2, za3)
                 "50:",
+                "ldr x4, [{args}, #64]",
+                "cbnz x4, 60f",
                 "mov w12, #0",
                 "51:",
                 "cmp w12, w8",
@@ -650,6 +823,48 @@ mod arm {
                 "add w12, w12, #1",
                 "b 52b",
 
+                // Narrow i16 epilogue: 32-bit add + asr #1 + uzp1.h -> single 64 B st1h
+                "60:",
+                "mov w12, #0",
+                "61:",
+                "cmp w12, w8",
+                "b.hs 55f",
+                "ld1rw {{z6.s}}, p0/z, [x11]",
+                "add x11, x11, #8",
+                "mova z0.s, p0/m, za0h.s[w12, 0]",
+                "mova z1.s, p0/m, za1h.s[w12, 0]",
+                "add z0.s, z0.s, z6.s",
+                "add z1.s, z1.s, z6.s",
+                "asr z0.s, p0/m, z0.s, #1",
+                "asr z1.s, p0/m, z1.s, #1",
+                "uzp1 z0.h, z0.h, z1.h",
+                "st1h {{z0.h}}, p2, [x10]",
+                "add x10, x10, x13",
+                "add w12, w12, #1",
+                "cmp w12, #16",
+                "b.lt 61b",
+
+                "cmp w8, #16",
+                "b.ls 55f",
+                "sub w5, w8, #16",
+                "mov w12, #0",
+                "62:",
+                "cmp w12, w5",
+                "b.hs 55f",
+                "ld1rw {{z6.s}}, p0/z, [x11]",
+                "add x11, x11, #8",
+                "mova z0.s, p0/m, za2h.s[w12, 0]",
+                "mova z1.s, p0/m, za3h.s[w12, 0]",
+                "add z0.s, z0.s, z6.s",
+                "add z1.s, z1.s, z6.s",
+                "asr z0.s, p0/m, z0.s, #1",
+                "asr z1.s, p0/m, z1.s, #1",
+                "uzp1 z0.h, z0.h, z1.h",
+                "st1h {{z0.h}}, p2, [x10]",
+                "add x10, x10, x13",
+                "add w12, w12, #1",
+                "b 62b",
+
                 "55:",
                 "sub x9, x9, x8",
                 "b 20b",
@@ -664,7 +879,7 @@ mod arm {
                 out("x5") _, out("x6") _, out("x7") _, out("x8") _,
                 out("x9") _, out("x10") _, out("x11") _, out("x12") _,
                 out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _,
-                out("p0") _, out("p1") _,
+                out("p0") _, out("p1") _, out("p2") _,
                 out("v0") _, out("v1") _, out("v2") _, out("v3") _,
                 out("v4") _, out("v5") _, out("v6") _, out("v7") _,
                 out("v8") _, out("v9") _, out("v10") _, out("v11") _,
@@ -988,6 +1203,7 @@ mod arm {
     pub(super) struct FirstLayer {
         rows: usize,
         words64: usize,
+        max_abs_bound: u64,
         /// Per pair of row tiles and word: P0, P1, Q0, Q1; then, when the
         /// number of row tiles is odd, per word: P, Q of the last tile.
         pq: Vec<u32>,
@@ -1003,6 +1219,7 @@ mod arm {
             let pair_tiles = (tiles / 2) * 2;
             let mut pq = vec![0u32; 2 * tiles * k * LANES];
             let mut bias = vec![0i64; rows];
+            let mut max_abs_bound = 0u64;
             for r in 0..rows {
                 let t = r / LANES;
                 let lane = r % LANES;
@@ -1038,11 +1255,14 @@ mod arm {
                         pq[b_hi + LANES + lane] = (neg >> 32) as u32;
                     }
                 }
-                bias[r] = pos_count - planes.negative_counts[r] as i64;
+                let neg_count = planes.negative_counts[r];
+                max_abs_bound = max_abs_bound.max(pos_count as u64).max(neg_count);
+                bias[r] = pos_count - neg_count as i64;
             }
             Self {
                 rows,
                 words64,
+                max_abs_bound,
                 pq,
                 bias,
             }
@@ -1054,6 +1274,14 @@ mod arm {
             assert_eq!(dst.len(), self.rows * next);
             // SAFETY: `dst` owns `self.rows * next` contiguous `i64`s with row stride `next`.
             unsafe { self.run_strided(source, dst.as_mut_ptr(), next, next) };
+        }
+
+        pub(super) fn run_i16(&self, source: &[u64], dst: &mut [i16]) {
+            let next = source.len() / self.words64;
+            assert_eq!(source.len(), next * self.words64);
+            assert_eq!(dst.len(), self.rows * next);
+            // SAFETY: `dst` owns `self.rows * next` contiguous `i16`s with row stride `next`.
+            unsafe { self.run_strided_i16(source, dst.as_mut_ptr(), next, next) };
         }
 
         pub(super) fn run_columns(
@@ -1075,6 +1303,25 @@ mod arm {
             unsafe { self.run_strided(source, dst_base, next, dst_stride) };
         }
 
+        pub(super) fn run_columns_i16(
+            &self,
+            source: &[u64],
+            columns: &mut crate::par::Columns<'_, i16>,
+        ) {
+            let next = source.len() / self.words64;
+            assert_eq!(source.len(), next * self.words64);
+            assert_eq!(columns.rows(), self.rows);
+            assert_eq!(columns.len(), next);
+            if self.rows == 0 || next == 0 {
+                return;
+            }
+            let dst_stride = columns.row_stride();
+            let dst_base = columns.row_ptr_mut(0);
+            // SAFETY: `columns` exclusively owns `next` columns per row across all `self.rows`
+            // rows with stride `dst_stride`.
+            unsafe { self.run_strided_i16(source, dst_base, next, dst_stride) };
+        }
+
         /// Compute `next` columns of the first layer, writing directly into
         /// `dst_base[row * dst_stride_elems + col]` (`row < self.rows`, `col < next`).
         pub(super) unsafe fn run_strided(
@@ -1084,12 +1331,42 @@ mod arm {
             next: usize,
             dst_stride_elems: usize,
         ) {
+            // SAFETY: caller upholds `dst_base` access contract; `dst_is_i16 = false` matches `i64`.
+            unsafe { self.run_strided_typed(source, dst_base, next, dst_stride_elems, false) };
+        }
+
+        /// [`Self::run_strided`] writing exact `i16` outputs.
+        pub(super) unsafe fn run_strided_i16(
+            &self,
+            source: &[u64],
+            dst_base: *mut i16,
+            next: usize,
+            dst_stride_elems: usize,
+        ) {
+            assert!(
+                self.max_abs_bound <= i16::MAX as u64,
+                "SME2 i16 first layer requires max_abs_bound <= i16::MAX"
+            );
+            // SAFETY: caller upholds `dst_base` access contract; `dst_is_i16 = true` matches `i16`.
+            unsafe { self.run_strided_typed(source, dst_base, next, dst_stride_elems, true) };
+        }
+
+        unsafe fn run_strided_typed<T: Copy + Default>(
+            &self,
+            source: &[u64],
+            dst_base: *mut T,
+            next: usize,
+            dst_stride_elems: usize,
+            dst_is_i16: bool,
+        ) {
             let (rows, words64) = (self.rows, self.words64);
             let k = 2 * words64;
             if rows == 0 || next == 0 {
                 return;
             }
             assert!(usable(), "SME2 first layer entered with pending ZA lazy save");
+            let elem_bytes = std::mem::size_of::<T>();
+            debug_assert_eq!(elem_bytes, if dst_is_i16 { 2 } else { 8 });
             // SAFETY: a u64 slice reinterpreted as twice as many u32 words in
             // little-endian order, matching `new`.
             let src32: &[u32] = unsafe {
@@ -1108,14 +1385,14 @@ mod arm {
                                 dst_base.add(row * dst_stride_elems + first),
                                 2 * LANES,
                             )
-                            .fill(0);
+                            .fill(T::default());
                         }
                     }
                 } else {
                     specs.push(BlockSpec {
                         src: src32[first * k..].as_ptr(),
                         // SAFETY: `first < next <= dst_stride_elems`.
-                        dst: unsafe { dst_base.add(first) },
+                        dst: unsafe { dst_base.add(first).cast::<u8>() },
                     });
                 }
             }
@@ -1129,7 +1406,8 @@ mod arm {
                     bias: self.bias.as_ptr(),
                     k,
                     rows,
-                    dst_stride: dst_stride_elems * 8,
+                    dst_stride: dst_stride_elems * elem_bytes,
+                    dst_is_i16: usize::from(dst_is_i16),
                 };
                 // SAFETY: all specs point to full 32-source blocks inside `src32`
                 // and disjoint 32-column slices of `dst_base`.
@@ -1147,16 +1425,16 @@ mod arm {
                                 dst_base.add(row * dst_stride_elems + done),
                                 count,
                             )
-                            .fill(0);
+                            .fill(T::default());
                         }
                     }
                 } else {
                     let mut padded = vec![0u32; 2 * LANES * k];
                     padded[..count * k].copy_from_slice(&src32[done * k..]);
-                    let mut tail_dst = vec![0i64; rows * 2 * LANES];
+                    let mut tail_dst = vec![T::default(); rows * 2 * LANES];
                     let spec = BlockSpec {
                         src: padded.as_ptr(),
-                        dst: tail_dst.as_mut_ptr(),
+                        dst: tail_dst.as_mut_ptr().cast::<u8>(),
                     };
                     let args = FirstLayerBlocksArgs {
                         specs: &spec,
@@ -1166,9 +1444,10 @@ mod arm {
                         bias: self.bias.as_ptr(),
                         k,
                         rows,
-                        dst_stride: 2 * LANES * 8,
+                        dst_stride: 2 * LANES * elem_bytes,
+                        dst_is_i16: usize::from(dst_is_i16),
                     };
-                    // SAFETY: `padded` holds 32*k u32s and `tail_dst` holds rows*32 i64s.
+                    // SAFETY: `padded` holds 32*k u32s and `tail_dst` holds rows*32 elements.
                     unsafe { first_layer_blocks(&args) };
                     for row in 0..rows {
                         // SAFETY: caller grants exclusive access to `[row * dst_stride_elems + done .. + count]`.
@@ -1938,13 +2217,42 @@ mod arm {
         }
     }
 
-    pub(super) fn dense_layer_i16(
+    pub(super) trait IntSample: Copy + Sync {
+        fn to_i16(self) -> i16;
+        fn to_i64(self) -> i64;
+    }
+
+    impl IntSample for i64 {
+        #[inline(always)]
+        fn to_i16(self) -> i16 {
+            self as i16
+        }
+
+        #[inline(always)]
+        fn to_i64(self) -> i64 {
+            self
+        }
+    }
+
+    impl IntSample for i16 {
+        #[inline(always)]
+        fn to_i16(self) -> i16 {
+            self
+        }
+
+        #[inline(always)]
+        fn to_i64(self) -> i64 {
+            i64::from(self)
+        }
+    }
+
+    pub(super) fn dense_layer_i16<T: IntSample>(
         groups: usize,
         c_in: usize,
         c_out: usize,
         radix: usize,
         coeffs: &[i8],
-        input: &[i64],
+        input: &[T],
         out: &mut [i64],
     ) {
         let k = c_in * radix;
@@ -1997,7 +2305,7 @@ mod arm {
                                 let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
                                 let cw = &c[i * radix..][..radix];
                                 for (&coeff, &x) in cw.iter().zip(src) {
-                                    sum += i64::from(coeff) * x;
+                                    sum += i64::from(coeff) * x.to_i64();
                                 }
                             }
                             *dst = sum;
@@ -2033,8 +2341,8 @@ mod arm {
                                     let mut r = 0;
                                     while r < radix {
                                         let base = (kp0 + r / 2) * 4 * LANES + dst_lane;
-                                        b_np[base] = src[r] as i16;
-                                        b_np[base + 1] = src[r + 1] as i16;
+                                        b_np[base] = src[r].to_i16();
+                                        b_np[base + 1] = src[r + 1].to_i16();
                                         r += 2;
                                     }
                                 }
@@ -2048,7 +2356,7 @@ mod arm {
                                         let k_idx = k_start + r;
                                         let kp = k_idx / 2;
                                         let sub = k_idx % 2;
-                                        b_np[kp * 4 * LANES + dst_lane + sub] = v as i16;
+                                        b_np[kp * 4 * LANES + dst_lane + sub] = v.to_i16();
                                     }
                                 }
                             }
@@ -2086,7 +2394,7 @@ mod arm {
                                 let k_idx = k_start + r;
                                 let kp = k_idx / 2;
                                 let sub = k_idx % 2;
-                                tail_b[kp * 4 * LANES + dst_lane + sub] = v as i16;
+                                tail_b[kp * 4 * LANES + dst_lane + sub] = v.to_i16();
                             }
                         }
                     }

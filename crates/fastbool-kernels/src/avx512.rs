@@ -525,6 +525,35 @@ unsafe fn pack_source_strip8(sources: [*const u64; 8], vec_steps: usize, dst: &m
     }
 }
 
+trait FirstLayerAccum: Copy {
+    fn init_neg(neg: u64) -> Self;
+    fn add_count(&mut self, count: u64);
+}
+
+impl FirstLayerAccum for i64 {
+    #[inline(always)]
+    fn init_neg(neg: u64) -> Self {
+        -(neg as i64)
+    }
+
+    #[inline(always)]
+    fn add_count(&mut self, count: u64) {
+        *self += count as i64;
+    }
+}
+
+impl FirstLayerAccum for i16 {
+    #[inline(always)]
+    fn init_neg(neg: u64) -> Self {
+        -(neg as i32) as i16
+    }
+
+    #[inline(always)]
+    fn add_count(&mut self, count: u64) {
+        *self = (i32::from(*self) + count as i32) as i16;
+    }
+}
+
 /// See [`crate::planes::first_layer_planes`], accelerated with 2x8 AVX-512
 /// `vpternlogq` + `vpopcntq` tiles over L1-packed source strips.
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
@@ -534,6 +563,22 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
     let blocks = source.len() / words;
     assert_eq!(out.len(), planes.rows * blocks);
     // SAFETY: `out` owns `planes.rows * blocks` contiguous `i64`s with stride `blocks`.
+    unsafe { first_layer_planes_strided(planes, source, out.as_mut_ptr(), blocks, blocks) };
+}
+
+/// See [`crate::planes::first_layer_planes_i16`], accelerated with 2x8 AVX-512
+/// `vpternlogq` + `vpopcntq` tiles over L1-packed source strips.
+pub fn first_layer_planes_i16(planes: &TernaryPlanes, source: &[u64], out: &mut [i16]) {
+    planes.check();
+    assert!(
+        planes.max_abs_bound() <= i16::MAX as u64,
+        "AVX-512 first_layer_planes_i16 requires max_abs_bound <= i16::MAX"
+    );
+    let words = planes.words;
+    assert!(words > 0 && source.len().is_multiple_of(words));
+    let blocks = source.len() / words;
+    assert_eq!(out.len(), planes.rows * blocks);
+    // SAFETY: `out` owns `planes.rows * blocks` contiguous `i16`s with stride `blocks`.
     unsafe { first_layer_planes_strided(planes, source, out.as_mut_ptr(), blocks, blocks) };
 }
 
@@ -559,10 +604,32 @@ pub(crate) fn first_layer_planes_columns(
     unsafe { first_layer_planes_strided(planes, source, base, blocks, stride) };
 }
 
-unsafe fn first_layer_planes_strided(
+/// Write a column chunk of the first layer directly into `i16` `columns`.
+pub(crate) fn first_layer_planes_columns_i16(
     planes: &TernaryPlanes,
     source: &[u64],
-    dst_base: *mut i64,
+    columns: &mut par::Columns<'_, i16>,
+) {
+    planes.check();
+    debug_assert!(planes.max_abs_bound() <= i16::MAX as u64);
+    let words = planes.words;
+    assert!(words > 0 && source.len().is_multiple_of(words));
+    let blocks = source.len() / words;
+    assert_eq!(columns.rows(), planes.rows);
+    assert_eq!(columns.len(), blocks);
+    if planes.rows == 0 || blocks == 0 {
+        return;
+    }
+    let stride = columns.row_stride();
+    let base = columns.row_ptr_mut(0);
+    // SAFETY: `columns` exclusively owns `blocks` columns of every row at stride `stride`.
+    unsafe { first_layer_planes_strided(planes, source, base, blocks, stride) };
+}
+
+unsafe fn first_layer_planes_strided<T: FirstLayerAccum>(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    dst_base: *mut T,
     blocks: usize,
     dst_stride: usize,
 ) {
@@ -572,7 +639,7 @@ unsafe fn first_layer_planes_strided(
         return;
     }
     for row in 0..rows {
-        let init = -(planes.negative_counts[row] as i64);
+        let init = T::init_neg(planes.negative_counts[row]);
         // SAFETY: caller grants exclusive access to `[row * dst_stride .. + blocks]`.
         unsafe {
             std::slice::from_raw_parts_mut(dst_base.add(row * dst_stride), blocks).fill(init);
@@ -612,7 +679,7 @@ unsafe fn first_layer_planes_strided(
                     unsafe {
                         let dst = dst_base.add((row + r) * dst_stride + b);
                         for s in 0..8 {
-                            *dst.add(s) += c[r][s] as i64;
+                            (*dst.add(s)).add_count(c[r][s]);
                         }
                     }
                 }
@@ -629,7 +696,7 @@ unsafe fn first_layer_planes_strided(
                 unsafe {
                     let dst = dst_base.add(row * dst_stride + b);
                     for s in 0..8 {
-                        *dst.add(s) += c[0][s] as i64;
+                        (*dst.add(s)).add_count(c[0][s]);
                     }
                 }
                 row += 1;
@@ -648,7 +715,7 @@ unsafe fn first_layer_planes_strided(
                 let c = unsafe { first_layer_grid::<4, 1>(sources, inactive, negative, len) };
                 for r in 0..4 {
                     // SAFETY: caller grants exclusive access to `[(row + r) * dst_stride + b]`.
-                    unsafe { *dst_base.add((row + r) * dst_stride + b) += c[r][0] as i64 };
+                    unsafe { (*dst_base.add((row + r) * dst_stride + b)).add_count(c[r][0]) };
                 }
                 row += 4;
             }
@@ -658,7 +725,7 @@ unsafe fn first_layer_planes_strided(
                 // SAFETY: same as above.
                 let c = unsafe { first_layer_grid::<1, 1>(sources, inactive, negative, len) };
                 // SAFETY: caller grants exclusive access to `[row * dst_stride + b]`.
-                unsafe { *dst_base.add(row * dst_stride + b) += c[0][0] as i64 };
+                unsafe { (*dst_base.add(row * dst_stride + b)).add_count(c[0][0]) };
                 row += 1;
             }
             b += 1;
@@ -755,6 +822,45 @@ pub fn xor_gram(blocks: &[&[u64]]) -> Vec<u64> {
     gram
 }
 
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn narrow_i64_to_i16_avx512(src: &[i64], dst: &mut [i16]) {
+    let n = src.len();
+    let mut a = 0;
+    while a + 8 <= n {
+        // SAFETY: `a + 8 <= n` keeps both slices in bounds.
+        unsafe {
+            let v = _mm512_loadu_si512(src.as_ptr().add(a).cast());
+            let narrow = _mm512_cvtepi64_epi16(v);
+            _mm_storeu_si128(dst.as_mut_ptr().add(a).cast(), narrow);
+        }
+        a += 8;
+    }
+    while a < n {
+        dst[a] = src[a] as i16;
+        a += 1;
+    }
+}
+
+trait Avx512DenseSample: Copy + Sync {
+    unsafe fn copy_to_i16(src: &[Self], dst: &mut [i16]);
+}
+
+impl Avx512DenseSample for i64 {
+    #[inline]
+    unsafe fn copy_to_i16(src: &[Self], dst: &mut [i16]) {
+        // SAFETY: caller verified AVX-512F.
+        unsafe { narrow_i64_to_i16_avx512(src, dst) };
+    }
+}
+
+impl Avx512DenseSample for i16 {
+    #[inline]
+    unsafe fn copy_to_i16(src: &[Self], dst: &mut [i16]) {
+        dst.copy_from_slice(src);
+    }
+}
+
 /// See [`crate::field::dense_layer_i64`], accelerated with AVX-512 VNNI
 /// `vpdpwssd` on 4x4 tiles when inputs fit in `i16` and partial sums fit in `i32`.
 pub fn dense_layer_i64(
@@ -766,18 +872,57 @@ pub fn dense_layer_i64(
     input: &[i64],
     out: &mut [i64],
 ) {
-    crate::field::dense_layer_i16_chunks(groups, c_in, c_out, radix, coeffs, input, out,
+    crate::field::dense_layer_i16_chunks(
+        groups,
+        c_in,
+        c_out,
+        radix,
+        coeffs,
+        input,
+        out,
         |remaining, k, k_pad, c_mat, range, columns| {
             // SAFETY: Dispatch verified AVX-512F, BW, VL and VNNI.
-            unsafe { dense_layer_i16_chunk(groups, c_in, c_out, radix, remaining, k, k_pad,
-                c_mat, input, range, columns) }
+            unsafe {
+                dense_layer_i16_chunk(
+                    groups, c_in, c_out, radix, remaining, k, k_pad, c_mat, input, range, columns,
+                )
+            }
+        },
+    );
+}
+
+/// [`dense_layer_i64`] reading `i16` inputs directly.
+pub fn dense_layer_i16_to_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i16],
+    out: &mut [i64],
+) {
+    crate::field::dense_layer_i16_input_chunks(
+        groups,
+        c_in,
+        c_out,
+        radix,
+        coeffs,
+        input,
+        out,
+        |remaining, k, k_pad, c_mat, range, columns| {
+            // SAFETY: Dispatch verified AVX-512F, BW, VL and VNNI.
+            unsafe {
+                dense_layer_i16_chunk(
+                    groups, c_in, c_out, radix, remaining, k, k_pad, c_mat, input, range, columns,
+                )
+            }
         },
     );
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn dense_layer_i16_chunk(
+unsafe fn dense_layer_i16_chunk<T: Avx512DenseSample>(
     groups: usize,
     c_in: usize,
     c_out: usize,
@@ -786,7 +931,7 @@ unsafe fn dense_layer_i16_chunk(
     k: usize,
     k_pad: usize,
     c_mat: &[i16],
-    input: &[i64],
+    input: &[T],
     range: std::ops::Range<usize>,
     columns: &mut par::Columns<'_, i64>,
 ) {
@@ -795,20 +940,8 @@ unsafe fn dense_layer_i16_chunk(
         for i in 0..c_in {
             let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
             let d = &mut dst[i * radix..][..radix];
-            let mut a = 0;
-            while a + 8 <= radix {
-                // SAFETY: `a + 8 <= radix` keeps both slices in bounds.
-                unsafe {
-                    let v = _mm512_loadu_si512(src.as_ptr().add(a).cast());
-                    let narrow = _mm512_cvtepi64_epi16(v);
-                    _mm_storeu_si128(d.as_mut_ptr().add(a).cast(), narrow);
-                }
-                a += 8;
-            }
-            while a < radix {
-                d[a] = src[a] as i16;
-                a += 1;
-            }
+            // SAFETY: AVX-512F is enabled on this function.
+            unsafe { T::copy_to_i16(src, d) };
         }
     };
     for g in 0..groups {
@@ -820,20 +953,8 @@ unsafe fn dense_layer_i16_chunk(
                 for r in 0..4 {
                     let src = &input[base + r * radix..][..radix];
                     let d = &mut x_tile[r * k_pad + i * radix..][..radix];
-                    let mut a = 0;
-                    while a + 8 <= radix {
-                        // SAFETY: `a + 8 <= radix` keeps both slices in bounds.
-                        unsafe {
-                            let v = _mm512_loadu_si512(src.as_ptr().add(a).cast());
-                            let narrow = _mm512_cvtepi64_epi16(v);
-                            _mm_storeu_si128(d.as_mut_ptr().add(a).cast(), narrow);
-                        }
-                        a += 8;
-                    }
-                    while a < radix {
-                        d[a] = src[a] as i16;
-                        a += 1;
-                    }
+                    // SAFETY: AVX-512F is enabled on this function.
+                    unsafe { T::copy_to_i16(src, d) };
                 }
             }
             let xp = [
@@ -1729,10 +1850,69 @@ unsafe fn materialize_words_lut<E: Field>(
     }
 }
 
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn load8_i64_avx512(ptr: *const i64) -> __m512i {
+    // SAFETY: caller guarantees 8 readable `i64`s at `ptr`.
+    unsafe { _mm512_loadu_si512(ptr.cast()) }
+}
+
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn load8_i16_avx512(ptr: *const i16) -> __m512i {
+    // SAFETY: caller guarantees 8 readable `i16`s (16 bytes) at `ptr`.
+    unsafe { _mm512_cvtepi16_epi64(_mm_loadu_si128(ptr.cast())) }
+}
+
+trait Avx512PrefixElem: Copy {
+    unsafe fn load8(ptr: *const Self) -> __m512i;
+    fn to_i64(self) -> i64;
+}
+
+impl Avx512PrefixElem for i64 {
+    #[inline]
+    unsafe fn load8(ptr: *const Self) -> __m512i {
+        // SAFETY: caller ensures AVX-512F and 8 readable elements at `ptr`.
+        unsafe { load8_i64_avx512(ptr) }
+    }
+
+    #[inline(always)]
+    fn to_i64(self) -> i64 {
+        self
+    }
+}
+
+impl Avx512PrefixElem for i16 {
+    #[inline]
+    unsafe fn load8(ptr: *const Self) -> __m512i {
+        // SAFETY: caller ensures AVX-512F and 8 readable elements at `ptr`.
+        unsafe { load8_i16_avx512(ptr) }
+    }
+
+    #[inline(always)]
+    fn to_i64(self) -> i64 {
+        i64::from(self)
+    }
+}
+
 /// AVX-512 `vpmuldq` (`i32 x i32 -> i64`) path for [`crate::field::prefix_contract`]
 /// when `radix` is a multiple of 8 and inputs satisfy the signed-limb range bound.
 pub fn prefix_contract_signed_chunk<E: Field>(
     prefix: &[i64],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: std::ops::Range<usize>,
+    h: &mut par::Sink<'_, E>,
+) {
+    // SAFETY: caller only invokes this under `Backend::Avx512`, which verified AVX-512F.
+    unsafe {
+        prefix_contract_signed_inner(prefix, radix, w_shifted, ch_range, h);
+    }
+}
+
+/// AVX-512 `vpmovsxwq` + `vpmuldq` path for [`crate::field::prefix_contract_i16`].
+pub fn prefix_contract_i16_signed_chunk<E: Field>(
+    prefix: &[i16],
     radix: usize,
     w_shifted: &[[i32; 4]],
     ch_range: std::ops::Range<usize>,
@@ -1784,8 +1964,8 @@ unsafe fn emit_signed_vec8<E: Field>(
 }
 
 #[target_feature(enable = "avx512f")]
-unsafe fn prefix_contract_signed_inner<E: Field>(
-    prefix: &[i64],
+unsafe fn prefix_contract_signed_inner<T: Avx512PrefixElem, E: Field>(
+    prefix: &[T],
     radix: usize,
     w_shifted: &[[i32; 4]],
     ch_range: std::ops::Range<usize>,
@@ -1803,7 +1983,7 @@ unsafe fn prefix_contract_signed_inner<E: Field>(
             let base = unsafe { prefix.as_ptr().add(ch * tail * 8) };
             for (t, &ws) in w_shifted.iter().enumerate() {
                 // SAFETY: `t < tail`, so `t * 8 + 8 <= tail * 8`.
-                let p = unsafe { _mm512_loadu_si512(base.add(t * 8).cast()) };
+                let p = unsafe { T::load8(base.add(t * 8)) };
                 let l0 = _mm512_set1_epi64(i64::from(ws[0]));
                 let l1 = _mm512_set1_epi64(i64::from(ws[1]));
                 let l2 = _mm512_set1_epi64(i64::from(ws[2]));
@@ -1834,12 +2014,7 @@ unsafe fn prefix_contract_signed_inner<E: Field>(
             let base = unsafe { prefix.as_ptr().add(ch * tail * 16) };
             for (t, &ws) in w_shifted.iter().enumerate() {
                 // SAFETY: `t < tail`, so `t * 16 + 16 <= tail * 16`.
-                let (pa, pb) = unsafe {
-                    (
-                        _mm512_loadu_si512(base.add(t * 16).cast()),
-                        _mm512_loadu_si512(base.add(t * 16 + 8).cast()),
-                    )
-                };
+                let (pa, pb) = unsafe { (T::load8(base.add(t * 16)), T::load8(base.add(t * 16 + 8))) };
                 let l0 = _mm512_set1_epi64(i64::from(ws[0]));
                 let l1 = _mm512_set1_epi64(i64::from(ws[1]));
                 let l2 = _mm512_set1_epi64(i64::from(ws[2]));
@@ -1897,10 +2072,7 @@ unsafe fn prefix_contract_signed_inner<E: Field>(
                     // SAFETY: `t < tail` and `a_off + 16 <= radix`.
                     let (pa, pb) = unsafe {
                         let rp = base.add(t * radix + a_off);
-                        (
-                            _mm512_loadu_si512(rp.cast()),
-                            _mm512_loadu_si512(rp.add(8).cast()),
-                        )
+                        (T::load8(rp), T::load8(rp.add(8)))
                     };
                     let l0 = _mm512_set1_epi64(i64::from(ws[0]));
                     let l1 = _mm512_set1_epi64(i64::from(ws[1]));
@@ -1936,7 +2108,7 @@ unsafe fn prefix_contract_signed_inner<E: Field>(
                 for (dt, &ws) in w_shifted[t0..t1].iter().enumerate() {
                     let t = t0 + dt;
                     // SAFETY: `t < tail` and `a_off + 8 <= radix`.
-                    let pa = unsafe { _mm512_loadu_si512(base.add(t * radix + a_off).cast()) };
+                    let pa = unsafe { T::load8(base.add(t * radix + a_off)) };
                     let l0 = _mm512_set1_epi64(i64::from(ws[0]));
                     let l1 = _mm512_set1_epi64(i64::from(ws[1]));
                     let l2 = _mm512_set1_epi64(i64::from(ws[2]));
@@ -1957,7 +2129,7 @@ unsafe fn prefix_contract_signed_inner<E: Field>(
                 for (dt, &ws) in w_shifted[t0..t1].iter().enumerate() {
                     let row = &prefix[(ch * tail + t0 + dt) * radix + 8 * vecs..][..rem];
                     for r in 0..rem {
-                        let p = row[r];
+                        let p = row[r].to_i64();
                         rem_sp[r] += p;
                         rem_s0[r] += i64::from(ws[0]) * p;
                         rem_s1[r] += i64::from(ws[1]) * p;

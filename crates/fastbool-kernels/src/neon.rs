@@ -138,14 +138,32 @@ unsafe fn grid_plain<const R: usize, const S: usize>(
     counts
 }
 
+trait FirstLayerOut: Copy {
+    fn from_count(count: u64, neg_count: u64) -> Self;
+}
+
+impl FirstLayerOut for i64 {
+    #[inline(always)]
+    fn from_count(count: u64, neg_count: u64) -> Self {
+        count as i64 - neg_count as i64
+    }
+}
+
+impl FirstLayerOut for i16 {
+    #[inline(always)]
+    fn from_count(count: u64, neg_count: u64) -> Self {
+        (count as i64 - neg_count as i64) as i16
+    }
+}
+
 /// One tile of the first layer: rows `row..row + R`, blocks `b..b + S`,
 /// writing into `dst_base[(row + r) * dst_stride + b + s]`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn tile_strided<const R: usize, const S: usize>(
+unsafe fn tile_strided<T: FirstLayerOut, const R: usize, const S: usize>(
     planes: &TernaryPlanes,
     source: &[u64],
-    dst_base: *mut i64,
+    dst_base: *mut T,
     dst_stride: usize,
     row: usize,
     b: usize,
@@ -168,11 +186,12 @@ unsafe fn tile_strided<const R: usize, const S: usize>(
         }
     };
     for r in 0..R {
-        let bias = planes.negative_counts[row + r] as i64;
+        let neg_count = planes.negative_counts[row + r];
         for s in 0..S {
             // SAFETY: caller grants exclusive access to `[(row + r) * dst_stride + b + s]`.
             unsafe {
-                *dst_base.add((row + r) * dst_stride + b + s) = counts[r][s] as i64 - bias;
+                *dst_base.add((row + r) * dst_stride + b + s) =
+                    T::from_count(counts[r][s], neg_count);
             }
         }
     }
@@ -190,6 +209,43 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
     unsafe { first_layer_planes_strided(planes, source, out.as_mut_ptr(), blocks, blocks) };
 }
 
+/// See [`crate::planes::first_layer_planes_i16`].
+pub fn first_layer_planes_i16(planes: &TernaryPlanes, source: &[u64], out: &mut [i16]) {
+    planes.check();
+    assert!(
+        planes.max_abs_bound() <= i16::MAX as u64,
+        "NEON first_layer_planes_i16 requires max_abs_bound <= i16::MAX"
+    );
+    let words = planes.words;
+    assert!(words > 0 && source.len().is_multiple_of(words));
+    let blocks = source.len() / words;
+    assert_eq!(out.len(), planes.rows * blocks);
+    // SAFETY: `out` owns `planes.rows * blocks` contiguous `i16`s at stride `blocks`.
+    unsafe { first_layer_planes_strided_i16(planes, source, out.as_mut_ptr(), blocks, blocks) };
+}
+
+/// Write a column chunk of the first layer directly into `i16` `columns`.
+pub(crate) fn first_layer_planes_columns_i16(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    columns: &mut crate::par::Columns<'_, i16>,
+) {
+    planes.check();
+    debug_assert!(planes.max_abs_bound() <= i16::MAX as u64);
+    let words = planes.words;
+    assert!(words > 0 && source.len().is_multiple_of(words));
+    let blocks = source.len() / words;
+    assert_eq!(columns.rows(), planes.rows);
+    assert_eq!(columns.len(), blocks);
+    if planes.rows == 0 || blocks == 0 {
+        return;
+    }
+    let stride = columns.row_stride();
+    let base = columns.row_ptr_mut(0);
+    // SAFETY: `columns` exclusively owns `blocks` columns of every row at stride `stride`.
+    unsafe { first_layer_planes_strided_i16(planes, source, base, blocks, stride) };
+}
+
 /// Strided NEON first layer writing `blocks` columns of `planes.rows` rows
 /// directly into `dst_base[row * dst_stride + col]`.
 ///
@@ -203,6 +259,36 @@ pub(crate) unsafe fn first_layer_planes_strided(
     blocks: usize,
     dst_stride: usize,
 ) {
+    // SAFETY: caller upholds `dst_base` access contract.
+    unsafe { first_layer_planes_strided_impl(planes, source, dst_base, blocks, dst_stride) };
+}
+
+/// Strided NEON first layer writing exact `i16` outputs directly into
+/// `dst_base[row * dst_stride + col]`.
+///
+/// # Safety
+/// Caller must grant exclusive write access to `dst_base[row * dst_stride + col]`
+/// for all `row < planes.rows` and `col < blocks`, and ensure
+/// `planes.max_abs_bound() <= i16::MAX as u64`.
+pub(crate) unsafe fn first_layer_planes_strided_i16(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    dst_base: *mut i16,
+    blocks: usize,
+    dst_stride: usize,
+) {
+    debug_assert!(planes.max_abs_bound() <= i16::MAX as u64);
+    // SAFETY: caller upholds `dst_base` access contract.
+    unsafe { first_layer_planes_strided_impl(planes, source, dst_base, blocks, dst_stride) };
+}
+
+unsafe fn first_layer_planes_strided_impl<T: FirstLayerOut>(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    dst_base: *mut T,
+    blocks: usize,
+    dst_stride: usize,
+) {
     planes.check();
     let words = planes.words;
     assert!(words > 0 && source.len() == blocks * words);
@@ -213,12 +299,14 @@ pub(crate) unsafe fn first_layer_planes_strided(
         if b + 8 <= blocks {
             for rp in 0..row_pairs {
                 // SAFETY: caller guarantees exclusive access to all rows and `b..b+8`.
-                unsafe { tile_strided::<2, 8>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3) };
+                unsafe {
+                    tile_strided::<T, 2, 8>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3)
+                };
             }
             if planes.rows % 2 == 1 {
                 // SAFETY: same as above.
                 unsafe {
-                    tile_strided::<1, 8>(
+                    tile_strided::<T, 1, 8>(
                         planes,
                         source,
                         dst_base,
@@ -237,9 +325,9 @@ pub(crate) unsafe fn first_layer_planes_strided(
             // SAFETY: caller guarantees exclusive access to all rows and `b..b+(1|2)`.
             unsafe {
                 if pair {
-                    tile_strided::<2, 2>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3);
+                    tile_strided::<T, 2, 2>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3);
                 } else {
-                    tile_strided::<2, 1>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3);
+                    tile_strided::<T, 2, 1>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3);
                 }
             }
         }
@@ -247,9 +335,9 @@ pub(crate) unsafe fn first_layer_planes_strided(
             let row = planes.rows - 1;
             // SAFETY: same as above.
             unsafe {
-                tile_strided::<1, 1>(planes, source, dst_base, dst_stride, row, b, sha3);
+                tile_strided::<T, 1, 1>(planes, source, dst_base, dst_stride, row, b, sha3);
                 if pair {
-                    tile_strided::<1, 1>(planes, source, dst_base, dst_stride, row, b + 1, sha3);
+                    tile_strided::<T, 1, 1>(planes, source, dst_base, dst_stride, row, b + 1, sha3);
                 }
             }
         }
@@ -992,6 +1080,26 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
     (!bad.into_inner()).then_some(words)
 }
 
+trait NeonDenseSample: Copy + Sync {
+    fn copy_to_i16(src: &[Self], dst: &mut [i16]);
+}
+
+impl NeonDenseSample for i64 {
+    #[inline(always)]
+    fn copy_to_i16(src: &[Self], dst: &mut [i16]) {
+        for (d, &x) in dst.iter_mut().zip(src) {
+            *d = x as i16;
+        }
+    }
+}
+
+impl NeonDenseSample for i16 {
+    #[inline(always)]
+    fn copy_to_i16(src: &[Self], dst: &mut [i16]) {
+        dst.copy_from_slice(src);
+    }
+}
+
 /// See [`crate::field::dense_layer_i64`], accelerated with NEON `vmlal_s16`
 /// on 4x4 tiles when inputs fit in `i16` and partial sums fit in `i32`.
 pub fn dense_layer_i64(
@@ -1020,6 +1128,54 @@ pub fn dense_layer_i64(
     if bound > i16::MAX as u64 || (bound as u128) * (k as u128) >= 1 << 31 {
         return crate::field::dense_layer_i64(groups, c_in, c_out, radix, coeffs, input, out);
     }
+    dense_layer_neon_impl(groups, c_in, c_out, radix, coeffs, input, out);
+}
+
+/// [`dense_layer_i64`] reading `i16` inputs directly. Skips the input range
+/// scan whenever `32_768 * c_in * radix < 2^31`.
+pub fn dense_layer_i16_to_i64(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[i16],
+    out: &mut [i64],
+) {
+    let k = c_in * radix;
+    if 32_768u128 * (k as u128) >= (1u128 << 31) {
+        let bound = crate::par::map_reduce(
+            input.len(),
+            crate::par::chunk_len(input.len(), 1 << 14, 1),
+            || 0,
+            |range| {
+                input[range]
+                    .iter()
+                    .map(|x| u64::from(x.unsigned_abs()))
+                    .max()
+                    .unwrap_or(0)
+            },
+            u64::max,
+        );
+        if (bound as u128) * (k as u128) >= (1u128 << 31) {
+            return crate::field::dense_layer_i16_to_i64(
+                groups, c_in, c_out, radix, coeffs, input, out,
+            );
+        }
+    }
+    dense_layer_neon_impl(groups, c_in, c_out, radix, coeffs, input, out);
+}
+
+fn dense_layer_neon_impl<T: NeonDenseSample>(
+    groups: usize,
+    c_in: usize,
+    c_out: usize,
+    radix: usize,
+    coeffs: &[i8],
+    input: &[T],
+    out: &mut [i64],
+) {
+    let k = c_in * radix;
     assert_eq!(coeffs.len(), groups * c_out * k);
     let remaining = input.len() / (groups * c_in);
     assert_eq!(input.len(), groups * c_in * remaining);
@@ -1053,9 +1209,7 @@ pub fn dense_layer_i64(
                         for r in 0..4 {
                             let src = &input[base + r * radix..][..radix];
                             let dst = &mut x_tile[r * k_pad + i * radix..][..radix];
-                            for (d, &x) in dst.iter_mut().zip(src) {
-                                *d = x as i16;
-                            }
+                            T::copy_to_i16(src, dst);
                         }
                     }
                     let xp = [
@@ -1145,9 +1299,7 @@ pub fn dense_layer_i64(
                     let dst_row = &mut x_tile[..k];
                     for i in 0..c_in {
                         let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
-                        for (d, &x) in dst_row[i * radix..][..radix].iter_mut().zip(src) {
-                            *d = x as i16;
-                        }
+                        T::copy_to_i16(src, &mut dst_row[i * radix..][..radix]);
                     }
                     let x0 = &x_tile[..k_pad];
                     let off = rem - range.start;
@@ -1751,6 +1903,165 @@ pub(crate) fn prefix_contract_signed_chunk<E: Field>(
                         let row = &prefix[(ch * tail + t0 + t) * radix + 8 * vecs8..][..rem];
                         for r in 0..rem {
                             let p = row[r];
+                            rem_sp[r] += p;
+                            rem_s0[r] += i64::from(ws[0]) * p;
+                            rem_s1[r] += i64::from(ws[1]) * p;
+                            rem_s2[r] += i64::from(ws[2]) * p;
+                            rem_s3[r] += i64::from(ws[3]) * p;
+                        }
+                    }
+                }
+                t0 = t1;
+            }
+            for v in 0..vecs8 {
+                for k in 0..4 {
+                    emit_signed_vec2(s0[v][k], s1[v][k], s2[v][k], s3[v][k], sp[v][k], h);
+                }
+            }
+            for r in 0..rem {
+                emit_signed_scalar(rem_s0[r], rem_s1[r], rem_s2[r], rem_s3[r], rem_sp[r], h);
+            }
+        }
+    }
+}
+
+/// Accumulate 8 `i16` prefix lanes across `t_range` using a single `vld1q_s16`
+/// load + `vmovl_s16`/`vmovl_high_s16` + NEON `smlal`/`smlal2`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prefix_accum8_i16(
+    base: *const i16,
+    radix: usize,
+    a_off: usize,
+    w_shifted: &[[i32; 4]],
+    t_range: std::ops::Range<usize>,
+    s0: &mut [int64x2_t; 4],
+    s1: &mut [int64x2_t; 4],
+    s2: &mut [int64x2_t; 4],
+    s3: &mut [int64x2_t; 4],
+    sp: &mut [int64x2_t; 4],
+) {
+    let (mut a00, mut a01, mut a02, mut a03) = (s0[0], s0[1], s0[2], s0[3]);
+    let (mut a10, mut a11, mut a12, mut a13) = (s1[0], s1[1], s1[2], s1[3]);
+    let (mut a20, mut a21, mut a22, mut a23) = (s2[0], s2[1], s2[2], s2[3]);
+    let (mut a30, mut a31, mut a32, mut a33) = (s3[0], s3[1], s3[2], s3[3]);
+    let (mut ap0, mut ap1, mut ap2, mut ap3) = (sp[0], sp[1], sp[2], sp[3]);
+    let wp = w_shifted.as_ptr();
+    for t in t_range {
+        // SAFETY: caller guarantees `base + t * radix + a_off + 8` and `wp + t` are in bounds.
+        unsafe {
+            let row = base.add(t * radix + a_off);
+            let wv = vld1q_s32((*wp.add(t)).as_ptr());
+            let p16 = vld1q_s16(row);
+            let q01 = vmovl_s16(vget_low_s16(p16));
+            let q23 = vmovl_high_s16(p16);
+            let q0 = vget_low_s32(q01);
+            let q2 = vget_low_s32(q23);
+            ap0 = vaddw_s32(ap0, q0);
+            ap1 = vaddw_high_s32(ap1, q01);
+            ap2 = vaddw_s32(ap2, q2);
+            ap3 = vaddw_high_s32(ap3, q23);
+
+            a00 = vmlal_laneq_s32::<0>(a00, q0, wv);
+            a01 = vmlal_high_laneq_s32::<0>(a01, q01, wv);
+            a02 = vmlal_laneq_s32::<0>(a02, q2, wv);
+            a03 = vmlal_high_laneq_s32::<0>(a03, q23, wv);
+
+            a10 = vmlal_laneq_s32::<1>(a10, q0, wv);
+            a11 = vmlal_high_laneq_s32::<1>(a11, q01, wv);
+            a12 = vmlal_laneq_s32::<1>(a12, q2, wv);
+            a13 = vmlal_high_laneq_s32::<1>(a13, q23, wv);
+
+            a20 = vmlal_laneq_s32::<2>(a20, q0, wv);
+            a21 = vmlal_high_laneq_s32::<2>(a21, q01, wv);
+            a22 = vmlal_laneq_s32::<2>(a22, q2, wv);
+            a23 = vmlal_high_laneq_s32::<2>(a23, q23, wv);
+
+            a30 = vmlal_laneq_s32::<3>(a30, q0, wv);
+            a31 = vmlal_high_laneq_s32::<3>(a31, q01, wv);
+            a32 = vmlal_laneq_s32::<3>(a32, q2, wv);
+            a33 = vmlal_high_laneq_s32::<3>(a33, q23, wv);
+        }
+    }
+    *s0 = [a00, a01, a02, a03];
+    *s1 = [a10, a11, a12, a13];
+    *s2 = [a20, a21, a22, a23];
+    *s3 = [a30, a31, a32, a33];
+    *sp = [ap0, ap1, ap2, ap3];
+}
+
+/// NEON `smlal`/`smlal2` path for [`crate::field::prefix_contract_i16`].
+pub(crate) fn prefix_contract_i16_signed_chunk<E: Field>(
+    prefix: &[i16],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: std::ops::Range<usize>,
+    h: &mut crate::par::Sink<'_, E>,
+) {
+    let tail = w_shifted.len();
+    // SAFETY: NEON is mandatory on AArch64; `prefix.len() == channels * tail * radix`.
+    unsafe {
+        if radix == 8 {
+            let zero = vdupq_n_s64(0);
+            for ch in ch_range {
+                let mut s0 = [zero; 4];
+                let mut s1 = [zero; 4];
+                let mut s2 = [zero; 4];
+                let mut s3 = [zero; 4];
+                let mut sp = [zero; 4];
+                let base = prefix.as_ptr().add(ch * tail * 8);
+                prefix_accum8_i16(
+                    base, 8, 0, w_shifted, 0..tail, &mut s0, &mut s1, &mut s2, &mut s3, &mut sp,
+                );
+                for k in 0..4 {
+                    emit_signed_vec2(s0[k], s1[k], s2[k], s3[k], sp[k], h);
+                }
+            }
+            return;
+        }
+        const T_BLOCK: usize = 128;
+        let vecs8 = radix / 8;
+        let rem = radix % 8;
+        let zero = vdupq_n_s64(0);
+        let mut s0 = vec![[zero; 4]; vecs8];
+        let mut s1 = vec![[zero; 4]; vecs8];
+        let mut s2 = vec![[zero; 4]; vecs8];
+        let mut s3 = vec![[zero; 4]; vecs8];
+        let mut sp = vec![[zero; 4]; vecs8];
+        for ch in ch_range {
+            s0.fill([zero; 4]);
+            s1.fill([zero; 4]);
+            s2.fill([zero; 4]);
+            s3.fill([zero; 4]);
+            sp.fill([zero; 4]);
+            let mut rem_s0 = [0i64; 8];
+            let mut rem_s1 = [0i64; 8];
+            let mut rem_s2 = [0i64; 8];
+            let mut rem_s3 = [0i64; 8];
+            let mut rem_sp = [0i64; 8];
+            let base = prefix.as_ptr().add(ch * tail * radix);
+            let mut t0 = 0usize;
+            while t0 < tail {
+                let t1 = (t0 + T_BLOCK).min(tail);
+                for v in 0..vecs8 {
+                    prefix_accum8_i16(
+                        base,
+                        radix,
+                        8 * v,
+                        w_shifted,
+                        t0..t1,
+                        &mut s0[v],
+                        &mut s1[v],
+                        &mut s2[v],
+                        &mut s3[v],
+                        &mut sp[v],
+                    );
+                }
+                if rem > 0 {
+                    for (t, &ws) in w_shifted[t0..t1].iter().enumerate() {
+                        let row = &prefix[(ch * tail + t0 + t) * radix + 8 * vecs8..][..rem];
+                        for r in 0..rem {
+                            let p = i64::from(row[r]);
                             rem_sp[r] += p;
                             rem_s0[r] += i64::from(ws[0]) * p;
                             rem_s1[r] += i64::from(ws[1]) * p;

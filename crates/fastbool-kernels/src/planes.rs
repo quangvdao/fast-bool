@@ -150,6 +150,55 @@ impl TernaryPlanes {
             .map(|(&i, &n)| !i & !n)
             .collect()
     }
+
+    /// Tight worst-case bound `max_row max(pos_count(row), neg_count(row))` on
+    /// `|dot(row, s)|` over all Boolean vectors `s in {0, 1}^{radix}`.
+    pub fn max_abs_bound(&self) -> u64 {
+        self.check();
+        let mut bound = 0u64;
+        for row in 0..self.rows {
+            let base = row * self.words;
+            let pos: u64 = self.inactive[base..base + self.words]
+                .iter()
+                .zip(&self.negative[base..base + self.words])
+                .map(|(&i, &n)| u64::from((!i & !n).count_ones()))
+                .sum();
+            let neg = self.negative_counts[row];
+            bound = bound.max(pos).max(neg);
+        }
+        bound
+    }
+}
+
+trait FirstLayerOut: Copy {
+    fn init_neg(neg: u64) -> Self;
+    fn add_count(&mut self, count: u64);
+}
+
+impl FirstLayerOut for i64 {
+    #[inline(always)]
+    fn init_neg(neg: u64) -> Self {
+        -(neg as i64)
+    }
+
+    #[inline(always)]
+    fn add_count(&mut self, count: u64) {
+        *self += count as i64;
+    }
+}
+
+impl FirstLayerOut for i16 {
+    #[inline(always)]
+    fn init_neg(neg: u64) -> Self {
+        -(neg as i32) as i16
+    }
+
+    #[inline(always)]
+    fn add_count(&mut self, count: u64) {
+        // Every partial sum lies in [-neg_count, +pos_count] ⊆ [-i16::MAX, i16::MAX],
+        // while a single chunk increment can exceed i16::MAX (up to 65,534); accumulate in i32.
+        *self = (i32::from(*self) + count as i32) as i16;
+    }
 }
 
 /// Bytes of plane words that one pass of [`first_layer_planes`] keeps hot:
@@ -230,6 +279,39 @@ fn tile_strips_2x8(
 /// dotted with source block `b` (`blocks = source.len() / words`).
 #[cfg(not(target_arch = "x86_64"))]
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
+    first_layer_planes_impl(planes, source, out);
+}
+
+/// [`first_layer_planes`] writing exact `i16` outputs.
+///
+/// # Panics
+///
+/// Panics if `planes.max_abs_bound() > i16::MAX as u64`.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn first_layer_planes_i16(planes: &TernaryPlanes, source: &[u64], out: &mut [i16]) {
+    assert!(
+        planes.max_abs_bound() <= i16::MAX as u64,
+        "first_layer_planes_i16 requires max_abs_bound <= i16::MAX"
+    );
+    first_layer_planes_impl(planes, source, out);
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn first_layer_planes_i16_checked(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    out: &mut [i16],
+) {
+    debug_assert!(planes.max_abs_bound() <= i16::MAX as u64);
+    first_layer_planes_impl(planes, source, out);
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn first_layer_planes_impl<T: FirstLayerOut>(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    out: &mut [T],
+) {
     planes.check();
     let words = planes.words;
     assert!(words > 0 && source.len().is_multiple_of(words));
@@ -237,7 +319,7 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
     let rows = planes.rows;
     assert_eq!(out.len(), rows * blocks);
     for (row, out) in out.chunks_mut(blocks.max(1)).enumerate() {
-        out.fill(-(planes.negative_counts[row] as i64));
+        out.fill(T::init_neg(planes.negative_counts[row]));
     }
     let pairs = words / 2;
     let row_pairs = rows / 2;
@@ -289,7 +371,7 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
                 for r in 0..2 {
                     let row = 2 * rp + r;
                     for j in 0..8 {
-                        out[row * blocks + b + j] += c[r][j] as i64;
+                        out[row * blocks + b + j].add_count(c[r][j]);
                     }
                 }
             }
@@ -309,7 +391,7 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
                 let n = planes.negative[row * words + k];
                 c += u64::from(((x & !a) ^ n).count_ones());
             }
-            out[row * blocks + b] += c as i64;
+            out[row * blocks + b].add_count(c);
         }
     }
     for b in done_b..blocks {
@@ -321,7 +403,7 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
                 let n = planes.negative[row * words + k];
                 c += u64::from(((x & !a) ^ n).count_ones());
             }
-            out[row * blocks + b] += c as i64;
+            out[row * blocks + b].add_count(c);
         }
     }
     if words % 2 == 1 {
@@ -331,7 +413,7 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
             let n = planes.negative[row * words + tw];
             for b in 0..blocks {
                 let x = source[b * words + tw];
-                out[row * blocks + b] += i64::from(((x & !a) ^ n).count_ones());
+                out[row * blocks + b].add_count(u64::from(((x & !a) ^ n).count_ones()));
             }
         }
     }
@@ -340,28 +422,55 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
 /// Evaluate each signed projection by counting bits in native words.
 #[cfg(target_arch = "x86_64")]
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
-    first_layer_words(planes, source, out, |x, inactive, negative| {
-        #[cfg(not(target_feature = "popcnt"))]
-        {
-            crate::bits::count_xor_words::<true>(x, negative, inactive) as i64
-        }
-        #[cfg(target_feature = "popcnt")]
-        {
-            x.iter()
-                .zip(inactive)
-                .zip(negative)
-                .map(|((&x, &a), &n)| i64::from(((x & !a) ^ n).count_ones()))
-                .sum()
-        }
-    });
+    first_layer_words_impl(planes, source, out, count_native_words);
+}
+
+/// [`first_layer_planes`] writing exact `i16` outputs.
+///
+/// # Panics
+///
+/// Panics if `planes.max_abs_bound() > i16::MAX as u64`.
+#[cfg(target_arch = "x86_64")]
+pub fn first_layer_planes_i16(planes: &TernaryPlanes, source: &[u64], out: &mut [i16]) {
+    assert!(
+        planes.max_abs_bound() <= i16::MAX as u64,
+        "first_layer_planes_i16 requires max_abs_bound <= i16::MAX"
+    );
+    first_layer_words_impl(planes, source, out, count_native_words);
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn first_layer_words(
+pub(crate) fn first_layer_planes_i16_checked(
     planes: &TernaryPlanes,
     source: &[u64],
-    out: &mut [i64],
-    count: impl Fn(&[u64], &[u64], &[u64]) -> i64,
+    out: &mut [i16],
+) {
+    debug_assert!(planes.max_abs_bound() <= i16::MAX as u64);
+    first_layer_words_impl(planes, source, out, count_native_words);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn count_native_words(x: &[u64], inactive: &[u64], negative: &[u64]) -> u64 {
+    #[cfg(not(target_feature = "popcnt"))]
+    {
+        crate::bits::count_xor_words::<true>(x, negative, inactive)
+    }
+    #[cfg(target_feature = "popcnt")]
+    {
+        x.iter()
+            .zip(inactive)
+            .zip(negative)
+            .map(|((&x, &a), &n)| u64::from(((x & !a) ^ n).count_ones()))
+            .sum()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn first_layer_words_impl<T: FirstLayerOut>(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    out: &mut [T],
+    count: impl Fn(&[u64], &[u64], &[u64]) -> u64,
 ) {
     planes.check();
     let words = planes.words;
@@ -372,7 +481,7 @@ pub(crate) fn first_layer_words(
         return;
     }
     for (dst, &negative) in out.chunks_exact_mut(blocks).zip(&planes.negative_counts) {
-        dst.fill(-(negative as i64));
+        dst.fill(T::init_neg(negative));
     }
     // Eight source slices and both planes of one row fit in 40 KiB at
     // the largest word chunk. Each plane load serves eight projections.
@@ -388,7 +497,7 @@ pub(crate) fn first_layer_words(
                 let dst = &mut out[row * blocks + first..][..width];
                 for (j, sum) in dst.iter_mut().enumerate() {
                     let offset = (first + j) * words;
-                    *sum += count(&source[offset + start..offset + end], inactive, negative);
+                    sum.add_count(count(&source[offset + start..offset + end], inactive, negative));
                 }
             }
         }

@@ -89,6 +89,11 @@ impl fmt::Display for Infeasible {
 
 impl std::error::Error for Infeasible {}
 
+/// Default upper bound on the first-stage radix exponent `e_1`: keeps the
+/// first-layer public matrix size `V_1 = g c_1 2^e_1` bounded (for sub-millisecond
+/// verification) and keeps layer-1 intermediate values strictly inside `i16`.
+pub const DEFAULT_MAX_FIRST_EXP: u32 = 15;
+
 /// Options of [`size_with`].
 #[derive(Clone, Debug)]
 pub struct SizeOptions {
@@ -96,11 +101,18 @@ pub struct SizeOptions {
     pub theta: Fraction,
     /// Enforce the per-stage no-overflow inequality (default `true`).
     pub enforce_overflow: bool,
+    /// Optional upper bound on the first-stage radix exponent `e_1` (default
+    /// `Some(DEFAULT_MAX_FIRST_EXP)`).
+    pub max_first_exp: Option<u32>,
 }
 
 impl Default for SizeOptions {
     fn default() -> Self {
-        Self { theta: radix::theta_one(), enforce_overflow: true }
+        Self {
+            theta: radix::theta_one(),
+            enforce_overflow: true,
+            max_first_exp: Some(DEFAULT_MAX_FIRST_EXP),
+        }
     }
 }
 
@@ -247,18 +259,21 @@ pub fn size_with(q: &BigUint, log_n: u32, cert: &Certificate, opts: &SizeOptions
     if let Some(first) = t.failed.first() {
         return Err(first.clone());
     }
-    let bounds = if opts.enforce_overflow {
+    let mut bounds_vec = if opts.enforce_overflow {
         match &t.overflow_bounds {
-            Some(b) => Some(b.as_slice()),
+            Some(b) => b.clone(),
             None => {
                 let stage = first_overflow_stage(q, &t.cap.cap, &top.widths);
                 return Err(Infeasible::NoOverflow { stage });
             }
         }
     } else {
-        None
+        vec![log_n; top.widths.len()]
     };
-    let Some((_, _, exps)) = radix::optimize(log_n, top.groups, &top.widths, &opts.theta, bounds) else {
+    if let Some(cap0) = opts.max_first_exp {
+        bounds_vec[0] = bounds_vec[0].min(cap0);
+    }
+    let Some((_, _, exps)) = radix::optimize(log_n, top.groups, &top.widths, &opts.theta, Some(&bounds_vec)) else {
         // Bounds that cannot reach log_n: the first stage's bound is the
         // tightest place to report.
         return Err(Infeasible::NoOverflow { stage: 0 });

@@ -589,7 +589,7 @@ pub fn run(opts: &SearchOptions, log: &dyn Fn(&str)) -> std::io::Result<SearchOu
             q: q.clone(),
             log_n: key.log_n,
             selected: Selected {
-                why: "engine balanced family 4x(43^4,40); radices minimize V+S under the no-overflow bound".into(),
+                why: "engine balanced family 4x(43^4,40); radices minimize V+S under the no-overflow bound and e_1 <= 15".into(),
                 parameters: params.clone(),
                 certificate: sel_cert.clone(),
             },
