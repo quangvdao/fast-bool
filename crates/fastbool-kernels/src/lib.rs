@@ -631,4 +631,9 @@ mod tests {
         check_field::<Ext2>();
         check_field::<Fp128>();
     }
+
+    #[test]
+    fn sme_dense_layer_handles_zero_groups() {
+        assert!(!crate::sme::dense_layer_i64(0, 1, 1, 1, &[], &[], &mut []));
+    }
 }

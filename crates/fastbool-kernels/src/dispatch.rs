@@ -14,11 +14,13 @@
 //! # Threads
 //!
 //! The first layer and the XOR Gram split their work into chunks with
-//! [`crate::par`], and under [`Backend::Sme2`] every chunk runs on SME2. On
-//! an M4 Max, this was faster at every thread count from 2 to 16 than
-//! sending some chunks to NEON: a NEON chunk takes 7 to 14 times as long,
-//! and macOS does not let a thread choose its core cluster, so a fixed
-//! number of SME2 threads may share one cluster's SME2 unit.
+//! [`crate::par`]. Under [`Backend::Sme2`], the XOR Gram runs every chunk on
+//! SME2, while the first layer runs on SME2 up to five threads and switches to
+//! dynamic SME2 + NEON work-stealing at `threads >= 6` (with at least 512
+//! source blocks) so idle performance cores assist while the SME2 units stay
+//! saturated. Under both [`Backend::Sme2`] and [`Backend::Avx512`], parallel
+//! first-layer chunks write directly into `out` at row stride without a local
+//! copy buffer.
 use crate::planes::TernaryPlanes;
 use crate::{bits, field, par, reference};
 use fastbool_field::{ExtensionField, Field, PrimeField};
@@ -193,8 +195,9 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
 
 /// See [`reference::first_layer`]; the caller supplies the rows as planes.
 ///
-/// With several threads, each chunk of source blocks writes its outputs
-/// to a local buffer, which it then copies into its columns of `out`.
+/// With several threads, [`Backend::Sme2`] and [`Backend::Avx512`] write
+/// strided directly into `out`; the other backends write each chunk to a local
+/// buffer and copy it into its columns of `out`.
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     match backend() {
         Backend::Reference | Backend::Portable => {
@@ -218,7 +221,11 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
                 sme.run(source, out);
             } else {
                 par::column_chunks(out, planes.rows, blocks, chunk, |range, columns| {
-                    sme.run_columns(&source[range.start * words..range.end * words], columns);
+                    sme.run_columns(
+                        planes,
+                        &source[range.start * words..range.end * words],
+                        columns,
+                    );
                 });
             }
         }

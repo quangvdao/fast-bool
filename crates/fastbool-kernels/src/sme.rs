@@ -124,14 +124,34 @@ impl FirstLayer {
     }
 
     /// Write a column chunk of the first layer directly into `columns` without
-    /// a temporary buffer or copy.
+    /// a temporary buffer or copy. Falls back to NEON if the running thread
+    /// holds caller ZA state awaiting a lazy save.
     #[cfg(target_arch = "aarch64")]
-    pub(crate) fn run_columns(&self, source: &[u64], columns: &mut crate::par::Columns<'_, i64>) {
+    pub(crate) fn run_columns(
+        &self,
+        planes: &TernaryPlanes,
+        source: &[u64],
+        columns: &mut crate::par::Columns<'_, i64>,
+    ) {
         #[cfg(target_os = "macos")]
-        self.inner.run_columns(source, columns);
+        if usable() {
+            self.inner.run_columns(source, columns);
+        } else {
+            let next = source.len() / planes.words;
+            assert_eq!(source.len(), next * planes.words);
+            assert_eq!(columns.rows(), planes.rows);
+            assert_eq!(columns.len(), next);
+            if planes.rows == 0 || next == 0 {
+                return;
+            }
+            let stride = columns.row_stride();
+            let base = columns.row_ptr_mut(0);
+            // SAFETY: `columns` exclusively owns `next` columns per row at stride `stride`.
+            unsafe { crate::neon::first_layer_planes_strided(planes, source, base, next, stride) };
+        }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (source, columns);
+            let _ = (planes, source, columns);
             unreachable!("SME first layer selected without SME2");
         }
     }
@@ -158,7 +178,7 @@ impl FirstLayer {
         let sme_workers = 4usize.min(threads);
         let inner = &self.inner;
         (0..threads).into_par_iter().for_each(|tid| {
-            if tid < sme_workers {
+            if tid < sme_workers && usable() {
                 loop {
                     let g0 = cursor.fetch_add(8, Ordering::Relaxed);
                     if g0 >= total_g32 {
@@ -330,7 +350,7 @@ pub fn dense_layer_i64(
     out: &mut [i64],
 ) -> bool {
     let k = c_in * radix;
-    if !supports_i16i32() || k == 0 || c_out == 0 || !usable() {
+    if !supports_i16i32() || groups == 0 || k == 0 || c_out == 0 || !usable() {
         return false;
     }
     let bound = crate::par::map_reduce(
@@ -1069,6 +1089,7 @@ mod arm {
             if rows == 0 || next == 0 {
                 return;
             }
+            assert!(usable(), "SME2 first layer entered with pending ZA lazy save");
             // SAFETY: a u64 slice reinterpreted as twice as many u32 words in
             // little-endian order, matching `new`.
             let src32: &[u32] = unsafe {
@@ -1686,7 +1707,7 @@ mod arm {
         let count = weights.len();
         let groups8 = count.div_ceil(64) * 8;
         let is_ext2 = std::any::TypeId::of::<E>() == std::any::TypeId::of::<Ext2>();
-        let blocks8 = n_words / 8;
+        let blocks8 = if usable() { n_words / 8 } else { 0 };
         if blocks8 > 0 {
             let out_ptr = dst.as_mut_ptr().cast::<u64>();
             // SAFETY: supports_materialize checked the field type and streaming vector length.
@@ -1964,6 +1985,27 @@ mod arm {
             next.div_ceil(threads).next_multiple_of(32).max(32)
         };
         crate::par::column_chunks(out, groups * c_out, next, chunk, |range, columns| {
+            if !usable() {
+                for g in 0..groups {
+                    for o in 0..c_out {
+                        let c = &coeffs[(g * c_out + o) * k..][..k];
+                        let row = columns.row(g * c_out + o);
+                        for (off, dst) in row.iter_mut().enumerate() {
+                            let rem = range.start + off;
+                            let mut sum = 0i64;
+                            for i in 0..c_in {
+                                let src = &input[(g * c_in + i) * remaining + rem * radix..][..radix];
+                                let cw = &c[i * radix..][..radix];
+                                for (&coeff, &x) in cw.iter().zip(src) {
+                                    sum += i64::from(coeff) * x;
+                                }
+                            }
+                            *dst = sum;
+                        }
+                    }
+                }
+                return;
+            }
             let len = range.len();
             let n_pairs = len / (2 * LANES);
             let mut b_tiles = vec![0i16; n_pairs.max(1) * k_pairs * 4 * LANES];
