@@ -9,15 +9,16 @@
 //! - [`Parameters::sized`] sizes a certificate for `F` and `n` at runtime;
 //! - [`Parameters::balanced`] builds the balanced 160-output family from a
 //!   precomputed table, which `fastbool-params` reproduces exactly for
-//!   `log_n` in `20..=32`.
+//!   `log_n` in `20..=34`.
 //!
 //! [`Parameters::validate`] rechecks, with exact integers, every inequality
 //! that involves `n`, the cap or the modulus, including the per-stage
-//! no-overflow bound. The certificate's lower-tail bound is checked where the
-//! certificate is loaded (`fastbool_params::Certificate::check`), so the
-//! fields are private: every `Parameters` comes from one of the three
-//! constructors above, and a host cannot pair a certified topology with an
-//! uncertified `rho_grid_exponent`:
+//! no-overflow bound. The certificate's lower-tail bound is recomputed and
+//! verified where the certificate is loaded
+//! (`fastbool_params::Certificate::recompute_matches`), so the fields are
+//! private: every `Parameters` comes from one of the three constructors
+//! above, and a host cannot pair a certified topology with an uncertified
+//! `rho_grid_exponent`:
 //!
 //! ```compile_fail
 //! let mut p = fastbool::Parameters::balanced(20).unwrap();
@@ -35,12 +36,12 @@ pub const BALANCED_GROUPS: usize = 4;
 /// Core output widths of the balanced family.
 pub const BALANCED_WIDTHS: [usize; 5] = [43, 43, 43, 43, 40];
 /// Smallest and largest `log_n` with a balanced row.
-pub const BALANCED_LOG_N: std::ops::RangeInclusive<usize> = 8..=32;
+pub const BALANCED_LOG_N: std::ops::RangeInclusive<usize> = 8..=34;
 
-/// `(log_n, cap per group, radix exponents)` for `log_n` in `20..=32`.
+/// `(log_n, cap per group, radix exponents)` for `log_n` in `20..=34`.
 /// `fastbool-params` regenerates this table exactly, and a test checks that.
 /// Smaller inputs reuse the `2^20` cap.
-const BALANCED: [(usize, u128, [usize; 5]); 13] = [
+const BALANCED: [(usize, u128, [usize; 5]); 15] = [
     (20, 111_789_273_740_375, [10, 3, 3, 2, 2]),
     (21, 223_578_547_480_749, [11, 3, 3, 2, 2]),
     (22, 447_157_094_961_498, [11, 3, 3, 2, 3]),
@@ -54,6 +55,8 @@ const BALANCED: [(usize, u128, [usize; 5]); 13] = [
     (30, 114_472_216_310_143_449, [15, 5, 4, 3, 3]),
     (31, 228_944_432_620_286_897, [16, 5, 4, 3, 3]),
     (32, 457_888_865_240_573_794, [16, 6, 4, 3, 3]),
+    (33, 915_777_730_481_147_587, [17, 6, 4, 3, 3]),
+    (34, 1_831_555_460_962_295_174, [17, 6, 4, 3, 4]),
 ];
 
 /// Constants of the soundness certificate that the inequalities use.
@@ -103,7 +106,7 @@ fn to_u32(x: usize) -> Result<u32, Error> {
 }
 
 impl Parameters {
-    /// The balanced family at `n = 2^log_n` for `log_n` in `8..=32`.
+    /// The balanced family at `n = 2^log_n` for `log_n` in `8..=34`.
     ///
     /// Below `2^20` the cap of `2^20` is reused: the failure bound does not
     /// depend on `n` and the other inequalities only get easier. The radices
@@ -157,9 +160,10 @@ impl Parameters {
     }
 
     /// Size a certificate for the field `F` and `n = 2^log_n` at runtime
-    /// (radices minimize `V + S` under the no-overflow bound).
+    /// (radices minimize `V + S` under the no-overflow bound). Recomputes and
+    /// verifies the certificate's lower-tail CDF.
     pub fn sized<F: PrimeField>(log_n: usize, cert: &fastbool_params::Certificate) -> Result<Self, Error> {
-        cert.check().map_err(param_error)?;
+        cert.recompute_matches().map_err(param_error)?;
         let q = BigUint::from(F::MODULUS);
         let p = fastbool_params::size(&q, to_u32(log_n)?, cert).map_err(|e| param_error(format!("infeasible: {}", e.name())))?;
         let parameters = Self::from_sized(&p)?;
@@ -168,14 +172,19 @@ impl Parameters {
     }
 
     /// Load the selected parameters of a `fastbool-params` JSON file for the
-    /// field `F`. The file's prime must be `F`'s modulus; its certificate and
-    /// every inequality are rechecked exactly.
+    /// field `F`. The file's prime must be `F`'s modulus; its certificate's
+    /// lower-tail CDF is recomputed and every sizing inequality is rechecked
+    /// exactly.
     pub fn from_json<F: PrimeField>(bytes: &[u8]) -> Result<Self, Error> {
         let (file, hash) = fastbool_params::ParamsFile::load(bytes).map_err(param_error)?;
         if file.q != BigUint::from(F::MODULUS) {
             return Err(param_error(format!("params file is for {}, not this field", file.prime)));
         }
         file.check().map_err(param_error)?;
+        file.selected
+            .certificate
+            .recompute_matches()
+            .map_err(param_error)?;
         let mut parameters = Self::from_sized(&file.selected.parameters)?;
         parameters.validate::<F>()?;
         parameters.source = Some(hash);
@@ -320,6 +329,9 @@ impl Parameters {
         };
 
         // 1. Clear the denominator 2^(m L) of the moment.
+        if self.certificate.honest_abort_bits < fastbool_params::model::HONEST_BITS {
+            return fail("honest abort bits below minimum");
+        }
         let mut moment_numerator = BigUint::from(1u32);
         for &c in &self.widths {
             for j in 0..m {
@@ -464,10 +476,48 @@ mod tests {
     fn runtime_sizing_reproduces_the_balanced_table() {
         let file = fastbool_params::ParamsFile::load(P64_N27).unwrap().0;
         let cert = &file.selected.certificate;
-        for log_n in 20..=32 {
+        for log_n in 20..=34 {
             assert_eq!(Parameters::sized::<Fp64>(log_n, cert).unwrap(), Parameters::balanced(log_n).unwrap());
         }
         assert!(Parameters::sized::<Fp128>(34, cert).is_ok());
+    }
+
+    #[test]
+    fn forged_certificate_is_rejected_by_from_json_and_sized() {
+        // Forge a certificate with an inflated rho_grid_exponent and zero
+        // claimed failure mass, which passes algebraic check() but not recompute_matches().
+        let mut file = fastbool_params::ParamsFile::load(P64_N27).unwrap().0;
+        let bogus_exp = 10_000u32;
+        let bogus_rho = fastbool_params::model::Scalar::PAPER.rho(5, bogus_exp);
+        let mut forged_cert = file.selected.certificate.clone();
+        forged_cert.rho_grid_exponent = bogus_exp;
+        forged_cert.rho = bogus_rho.clone();
+        forged_cert.failure_numerator = BigUint::from(0u32);
+        forged_cert.next_failure_numerator = forged_cert.failure_denominator.clone();
+        assert!(Parameters::sized::<Fp64>(27, &forged_cert).is_err());
+
+        file.selected.certificate = forged_cert;
+        file.selected.parameters.rho_grid_exponent = bogus_exp;
+        file.selected.parameters.rho = bogus_rho.clone();
+        file.selected.parameters.source_threshold =
+            fastbool_params::fraction::Fraction::integer(&file.selected.parameters.cap + 1u32)
+                .div(&bogus_rho);
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert!(Parameters::from_json::<Fp64>(&bytes).is_err());
+
+        // Lowering projection_bits below 136 (even with matching hash) must fail.
+        let mut low_bits = fastbool_params::ParamsFile::load(P64_N27).unwrap().0;
+        low_bits.selected.certificate.projection_bits = 0;
+        let inputs = fastbool_params::certify::certificate_inputs(
+            &low_bits.selected.certificate.topology,
+            &fastbool_params::model::Scalar::PAPER,
+            0,
+        );
+        let hash = fastbool_params::model::short_hash(&inputs);
+        low_bits.selected.certificate.hash = hash.clone();
+        low_bits.selected.parameters.projection_bits = 0;
+        low_bits.selected.parameters.certificate_hash = hash;
+        assert!(Parameters::from_json::<Fp64>(&serde_json::to_vec(&low_bits).unwrap()).is_err());
     }
 
     #[test]
@@ -478,6 +528,6 @@ mod tests {
         let mut p = Parameters::balanced(20).unwrap();
         p.radices[1] = 16;
         assert!(p.check_shape().is_err());
-        assert!(Parameters::balanced(33).is_err());
+        assert!(Parameters::balanced(35).is_err());
     }
 }

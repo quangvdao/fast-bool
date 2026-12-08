@@ -117,7 +117,11 @@ pub struct Scalar {
 }
 
 impl Scalar {
-    /// The paper's certified constants: `K = 681/1250`, `t = 25123/10000`.
+    /// The clipped-energy scalar constants (`K = 681/1250`, `t = 25123/10000`)
+    /// from the earlier certificate used to generate the shipped `params/` files.
+    /// The published paper (Section 3) and Lean development certify the same
+    /// schedules and caps using [`Scalar::LEAN`] (`K = 21/40`, `t = 3`) with a
+    /// collapse term and the per-stage no-overflow bound.
     pub const PAPER: Scalar = Scalar {
         name: "paper",
         k: (681, 1250),

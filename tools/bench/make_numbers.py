@@ -13,7 +13,7 @@ The published baseline is `baseline`; `base-pattern-rounds` records its
 number of pattern rounds at n = 2^PHASE_N. Rows for `baseline3` (three
 rounds) at n = 2^PHASE_N only appear in a comment, as the depth check. Peak-memory rows (`"memory": true`) give
 `fb-peak-mib-P-N` and `base-peak-mib-P-N`: the prover process's maximum
-resident set size in MiB, including the byte-per-bit source.
+resident set size in MiB, starting from the packed bit source.
 
 When several row files are given (as arguments, or comma-separated in one
 of the options below), a later file replaces the rows of earlier files for

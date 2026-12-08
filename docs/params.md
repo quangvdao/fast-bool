@@ -73,13 +73,14 @@ The `search`, `screen` and `report` modules and the binary need the default
 `fastbool::params::Parameters` has three constructors:
 
 - `Parameters::from_json::<F>(bytes)` loads `params/<prime>/n<k>.json`,
-  rejects a file whose prime is not `F::MODULUS`, rechecks the certificate
-  and every sizing inequality exactly, and keeps the file's SHA-256.
-  `encode()` appends that hash, so the transcript binds the file.
-- `Parameters::sized::<F>(log_n, &certificate)` sizes a certificate at
-  runtime.
+  rejects a file whose prime is not `F::MODULUS`, recomputes and verifies the
+  certificate's lower-tail CDF, rechecks every sizing inequality exactly, and
+  keeps the file's SHA-256. `encode()` appends that hash, so the transcript
+  binds the file.
+- `Parameters::sized::<F>(log_n, &certificate)` recomputes and verifies the
+  certificate's lower-tail CDF and sizes it at runtime.
 - `Parameters::balanced(log_n)` is a precomputed table of the balanced
-  family. The crate reproduces it exactly for log_n = 20 to 32, and a test
+  family. The crate reproduces it exactly for log_n = 20 to 34, and a test
   checks that.
 
 `Parameters::validate::<F>()` rechecks every inequality that involves n, the
@@ -112,11 +113,14 @@ ceil(320/g)] (up to 8z for g >= 32). This keeps 28,181 topologies.
 The certificate builds the full distribution of the projected energy for one
 topology on the geometric grid a = 1/1024, r = 33/32, with 192-bit masses
 rounded up, and finds the smallest grid point rho = a^L r^e at which the
-failure probability is at most 2^-136. It uses the paper's scalar estimate
-Pr[E' <= zQ] <= K^c e^(tz) with K = 681/1250 and t = 25123/10000. The
-certificate stores rho, the failure fraction and the next grid point's
-failure fraction (which exceeds 2^-136), so a reader can check that rho is the
-smallest grid point. The hash covers the topology, the scalar and the grid.
+failure probability is at most 2^-136. It uses the earlier clipped-energy
+scalar estimate Pr[E' <= zQ] <= K^c e^(tz) with K = 681/1250 and
+t = 25123/10000 (`Scalar::PAPER`; the published paper's Section 3 and Lean
+repository certify the same schedules and caps using K = 21/40, t = 3 with
+a collapse term and the no-overflow bound). The certificate stores rho, the
+failure fraction and the next grid point's failure fraction (which exceeds
+2^-136), so a reader can check that rho is the smallest grid point. The hash
+covers the topology, the scalar and the grid.
 
 The exp table that bounds e^(t a r^j) uses a degree-128 Taylor bound, which
 covers only grid points with t a r^j < 130. Very wide layers need more grid
@@ -139,13 +143,13 @@ It grows like n. The source threshold is Q0 = (C + 1)/rho.
 | `canonical_defect_no_wrap` | n Q0 < (q - Q0)^2 | q, n, topology |
 | `no_overflow` at stage i | c_{i-1} d_i (tau_i - 1) <= (q-1)/2, with tau_i = 2^(L-i) (2 isqrt(C) + 1) and c_0 = 1 | q, n, widths, radices |
 
-The first four come from the paper's proof (Section 3). The no-overflow check
-is the hypothesis of `ctr_mul_eq_mul_ctr` in the Lean development
-(`MultiStage/Lemmas/NoOverflow.lean` in
-<https://github.com/quangvdao/projection-certificates>). Our thresholds are at
-least those of `FastBool/Params.lean`, so the check implies the fan-in
-condition of the FastBool proof.
-The paper's clipped-energy proof does not need it, so the search reports every
+The first four come from the earlier clipped-energy certificate (`Scalar::PAPER`).
+The no-overflow check is the hypothesis of `ctr_mul_eq_mul_ctr` in the Lean
+development (`MultiStage/Lemmas/NoOverflow.lean` in
+<https://github.com/quangvdao/projection-certificates>) and Section 3 of the
+paper. Our thresholds are at least those of `FastBool/Params.lean`, so the
+check implies the fan-in condition of the FastBool proof.
+The clipped-energy proof does not need it, so the search reports every
 frontier twice: with the check enforced (`overflow`, the default) and without
 it (`free`). It is the only check that depends on the radices, so the radix
 search gets a per-stage upper bound on e_i.

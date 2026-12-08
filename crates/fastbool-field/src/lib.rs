@@ -104,6 +104,16 @@ pub trait Field:
     fn acc_square(acc: &mut Self::Acc, a: Self) {
         Self::acc_product(acc, a, a);
     }
+    /// `(a + b) + (c + d)` with a single final reduction.
+    #[inline(always)]
+    fn sum4(a: Self, b: Self, c: Self, d: Self) -> Self {
+        (a + b) + (c + d)
+    }
+    /// `(a + b) - (c + d)` with a single final reduction.
+    #[inline(always)]
+    fn sum2_sub2(a: Self, b: Self, c: Self, d: Self) -> Self {
+        (a - c) + (b - d)
+    }
     /// `acc += k * a` without reduction, for `|k| < 2^32`.
     fn acc_scaled(acc: &mut Self::Acc, a: Self, k: i64);
     /// `acc += other`.

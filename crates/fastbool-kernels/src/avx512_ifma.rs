@@ -122,6 +122,30 @@ unsafe fn add_fp64(a: __m512i, b: __m512i) -> __m512i {
     _mm512_mask_add_epi64(s, carry | ge_p, s, c59)
 }
 
+/// Unreduced `Fp64` sum in `[0, 2^64)`, valid whenever at least one operand is `< p`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+#[inline]
+unsafe fn add_fp64_unreduced(a: __m512i, b: __m512i) -> __m512i {
+    let c59 = _mm512_set1_epi64(59);
+    let s = _mm512_add_epi64(a, b);
+    let carry = _mm512_cmplt_epu64_mask(s, a);
+    _mm512_mask_add_epi64(s, carry, s, c59)
+}
+
+/// Sum four canonical `Fp64` lanes into one canonical `Fp64` lane with a single
+/// final canonicalization instead of three.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+#[inline]
+unsafe fn sum4_fp64(a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> __m512i {
+    let c59 = _mm512_set1_epi64(59);
+    let p64 = _mm512_set1_epi64(P64_I64);
+    let s0 = add_fp64_unreduced(a, b);
+    let s1 = add_fp64_unreduced(s0, c);
+    let s2 = add_fp64_unreduced(s1, d);
+    let ge_p = _mm512_cmpge_epu64_mask(s2, p64);
+    _mm512_mask_add_epi64(s2, ge_p, s2, c59)
+}
+
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
 #[inline]
 unsafe fn sub_fp64(a: __m512i, b: __m512i) -> __m512i {
@@ -134,7 +158,8 @@ unsafe fn sub_fp64(a: __m512i, b: __m512i) -> __m512i {
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
 #[inline]
 unsafe fn reduce_fp64_limbs(p0: __m512i, p1: __m512i, p2: __m512i) -> __m512i {
-    // Valid when p0 < 2^60, p1 < 2^60, p2 < 2^30 (holds for 1..4 products + base).
+    // Valid when p0 < 2^60, p1 < 2^57, p2 < 2^30 (holds for 1..4 products + base),
+    // so q1 < 2^58, hi64 = q1 >> 12 < 2^46, and hi64 * 59 < 2^52 fits madd52lo.
     let mask52 = _mm512_set1_epi64(MASK52_I64);
     let c_shl40 = _mm512_set1_epi64((59u64 << 40) as i64);
     let c59 = _mm512_set1_epi64(59);
@@ -145,6 +170,11 @@ unsafe fn reduce_fp64_limbs(p0: __m512i, p1: __m512i, p2: __m512i) -> __m512i {
     let q1 = _mm512_add_epi64(q1, _mm512_srli_epi64(q0, 52));
     let lo64 = _mm512_or_si512(_mm512_and_si512(q0, mask52), _mm512_slli_epi64(q1, 52));
     let hi64 = _mm512_srli_epi64(q1, 12);
+    debug_assert_eq!(
+        _mm512_cmpge_epu64_mask(hi64, _mm512_set1_epi64(1i64 << 46)),
+        0,
+        "reduce_fp64_limbs overflow: hi64 >= 2^46"
+    );
     // hi64 < 2^46 -> hi64 * 59 < 2^52 -> madd52lo is exact.
     let fold = _mm512_madd52lo_epu64(zero, hi64, c59);
     let sum = _mm512_add_epi64(lo64, fold);
@@ -194,10 +224,25 @@ unsafe fn square8_ext2(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
     let ab = mul_fp64(a, b);
     let ab2 = add_fp64(ab, ab);
     let ab3 = add_fp64(ab2, ab);
-    let apb = add_fp64(a, b);
-    let ap2b = add_fp64(apb, b);
+    let apb = add_fp64_unreduced(a, b);
+    let ap2b = add_fp64_unreduced(apb, b);
     let prod = mul_fp64(apb, ap2b);
     (sub_fp64(prod, ab3), ab2)
+}
+
+/// 8 `Ext2` squares returning `(s0, s1, s0 + s1)` directly for Karatsuba
+/// [`Ext2ProdAcc::add_product_with_sum`]: `s0 + s1 = prod - ab` executes in
+/// parallel with `s0 = prod - 3*ab` without waiting for `s0`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+#[inline]
+unsafe fn square8_ext2_with_sum(a: __m512i, b: __m512i) -> (__m512i, __m512i, __m512i) {
+    let ab = mul_fp64(a, b);
+    let ab2 = add_fp64(ab, ab);
+    let ab3 = add_fp64(ab2, ab);
+    let apb = add_fp64_unreduced(a, b);
+    let ap2b = add_fp64_unreduced(apb, b);
+    let prod = mul_fp64(apb, ap2b);
+    (sub_fp64(prod, ab3), ab2, sub_fp64(prod, ab))
 }
 
 /// 8 canonical `Ext2` products.
@@ -234,8 +279,6 @@ struct Ext2FoldConsts {
     r0_h: __m512i,
     r1_l: __m512i,
     r1_h: __m512i,
-    r12_l: __m512i,
-    r12_h: __m512i,
 }
 
 impl Ext2FoldConsts {
@@ -245,18 +288,16 @@ impl Ext2FoldConsts {
         let mask52 = 0x000F_FFFF_FFFF_FFFFu64;
         let r0 = r.c0.value();
         let r1 = r.c1.value();
-        let r12 = (r.c1 + r.c1).value();
         Self {
             r0_l: _mm512_set1_epi64((r0 & mask52) as i64),
             r0_h: _mm512_set1_epi64((r0 >> 52) as i64),
             r1_l: _mm512_set1_epi64((r1 & mask52) as i64),
             r1_h: _mm512_set1_epi64((r1 >> 52) as i64),
-            r12_l: _mm512_set1_epi64((r12 & mask52) as i64),
-            r12_h: _mm512_set1_epi64((r12 >> 52) as i64),
         }
     }
 }
 
+/// 8-lane `Ext2` fold `x + r * (y - x)` with pre-split challenge limbs `rc`.
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
 #[inline]
 unsafe fn fold8_ext2(
@@ -284,7 +325,10 @@ unsafe fn fold8_ext2(
         d0_l,
         d0_h,
     );
-    let (p0, p1, p2) = mul_fp64_acc(p0, p1, p2, rc.r12_l, rc.r12_h, d1_l, d1_h);
+    let (a0, a1, a2) = mul_fp64_acc(zero, zero, zero, rc.r1_l, rc.r1_h, d1_l, d1_h);
+    let p0 = _mm512_add_epi64(p0, _mm512_slli_epi64(a0, 1));
+    let p1 = _mm512_add_epi64(p1, _mm512_slli_epi64(a1, 1));
+    let p2 = _mm512_add_epi64(p2, _mm512_slli_epi64(a2, 1));
     let out0 = reduce_fp64_limbs(p0, p1, p2);
 
     let (q0, q1, q2) = mul_fp64_acc(
@@ -376,9 +420,22 @@ impl Ext2ProdAcc {
     #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
     #[inline]
     unsafe fn add_product(&mut self, w0: __m512i, w1: __m512i, s0: __m512i, s1: __m512i) {
+        let ss = add_fp64_unreduced(s0, s1);
+        self.add_product_with_sum(w0, w1, s0, s1, ss);
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512ifma")]
+    #[inline]
+    unsafe fn add_product_with_sum(
+        &mut self,
+        w0: __m512i,
+        w1: __m512i,
+        s0: __m512i,
+        s1: __m512i,
+        ss: __m512i,
+    ) {
         let mask52 = _mm512_set1_epi64(MASK52_I64);
-        let ws = add_fp64(w0, w1);
-        let ss = add_fp64(s0, s1);
+        let ws = add_fp64_unreduced(w0, w1);
         self.c00.add_prod(
             _mm512_and_si512(w0, mask52),
             _mm512_srli_epi64(w0, 52),
@@ -1487,8 +1544,8 @@ unsafe fn eq_q2_block_ext2(lo: &[Ext2], hi: &[Ext2], low: &[Ext2]) -> Ext2 {
                 load8_pairs(wp.add(2 * i)),
             )
         };
-        let (s0, s1) = square8_ext2(sub_fp64(y0, x0), sub_fp64(y1, x1));
-        acc.add_product(w0, w1, s0, s1);
+        let (s0, s1, ss) = square8_ext2_with_sum(sub_fp64(y0, x0), sub_fp64(y1, x1));
+        acc.add_product_with_sum(w0, w1, s0, s1, ss);
         i += 8;
         step += 1;
         if step == 128 {
@@ -1618,8 +1675,8 @@ unsafe fn fold_eq_q2_block_ext2(
                 let (w0, w1) = load8_pairs(wp.add(2 * i));
                 ((l0, l1), (r0, r1), (w0, w1))
             };
-            let (s0, s1) = square8_ext2(sub_fp64(r0, l0), sub_fp64(r1, l1));
-            acc.add_product(w0, w1, s0, s1);
+            let (s0, s1, ss) = square8_ext2_with_sum(sub_fp64(r0, l0), sub_fp64(r1, l1));
+            acc.add_product_with_sum(w0, w1, s0, s1, ss);
             i += 8;
         }
         acc.flush_into(&mut tot);
@@ -1740,8 +1797,8 @@ unsafe fn eq_defect_block_ext2(lo: &[Ext2], hi: &[Ext2], low: &[Ext2]) -> (Ext2,
         };
         let (sx0, sx1) = square8_ext2(x0, x1);
         a0.add_product(w0, w1, sub_fp64(sx0, x0), sub_fp64(sx1, x1));
-        let (sd0, sd1) = square8_ext2(sub_fp64(y0, x0), sub_fp64(y1, x1));
-        a2.add_product(w0, w1, sd0, sd1);
+        let (sd0, sd1, sds) = square8_ext2_with_sum(sub_fp64(y0, x0), sub_fp64(y1, x1));
+        a2.add_product_with_sum(w0, w1, sd0, sd1, sds);
         i += 8;
         step += 1;
         if step == 128 {
@@ -1887,8 +1944,8 @@ unsafe fn fold_eq_defect_block_ext2(
         };
         let (sl0, sl1) = square8_ext2(l0, l1);
         a0.add_product(w0, w1, sub_fp64(sl0, l0), sub_fp64(sl1, l1));
-        let (sd0, sd1) = square8_ext2(sub_fp64(r0, l0), sub_fp64(r1, l1));
-        a2.add_product(w0, w1, sd0, sd1);
+        let (sd0, sd1, sds) = square8_ext2_with_sum(sub_fp64(r0, l0), sub_fp64(r1, l1));
+        a2.add_product_with_sum(w0, w1, sd0, sd1, sds);
         i += 8;
         step += 1;
         if step == 128 {
@@ -2059,8 +2116,8 @@ unsafe fn pair_q2_split16_ext2(
             let od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
             let d0 = _mm512_permutex2var_epi64(da, ev, db);
             let d1 = _mm512_permutex2var_epi64(da, od, db);
-            let (s0, s1) = square8_ext2(d0, d1);
-            acc.add_product(w0, w1, s0, s1);
+            let (s0, s1, ss) = square8_ext2_with_sum(d0, d1);
+            acc.add_product_with_sum(w0, w1, s0, s1, ss);
             i += 8;
         }
         acc.flush_into(&mut tot);
@@ -2245,8 +2302,8 @@ unsafe fn pair_fold_q2_split16_ext2(
                 let (qa, qb) = gather8_raw(lhp, a_lh);
                 let (ua, ub) = gather8_raw(rlp, a_rl);
                 let (za, zb) = gather8_raw(rhp, a_rh);
-                let v0a = add_fp64(add_fp64(pa, qa), add_fp64(ua, za));
-                let v0b = add_fp64(add_fp64(pb, qb), add_fp64(ub, zb));
+                let v0a = sum4_fp64(pa, qa, ua, za);
+                let v0b = sum4_fp64(pb, qb, ub, zb);
                 _mm512_storeu_si512(d0p.add(2 * i).cast(), v0a);
                 _mm512_storeu_si512(d0p.add(2 * i + 8).cast(), v0b);
 
@@ -2266,8 +2323,8 @@ unsafe fn pair_fold_q2_split16_ext2(
                 let (qa, qb) = gather8_raw(lhp, b_lh);
                 let (ua, ub) = gather8_raw(rlp, b_rl);
                 let (za, zb) = gather8_raw(rhp, b_rh);
-                let v1a = add_fp64(add_fp64(pa, qa), add_fp64(ua, za));
-                let v1b = add_fp64(add_fp64(pb, qb), add_fp64(ub, zb));
+                let v1a = sum4_fp64(pa, qa, ua, za);
+                let v1b = sum4_fp64(pb, qb, ub, zb);
                 _mm512_storeu_si512(d1p.add(2 * i).cast(), v1a);
                 _mm512_storeu_si512(d1p.add(2 * i + 8).cast(), v1b);
 
@@ -2276,11 +2333,11 @@ unsafe fn pair_fold_q2_split16_ext2(
             };
             let ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
             let od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-            let (s0, s1) = square8_ext2(
+            let (s0, s1, ss) = square8_ext2_with_sum(
                 _mm512_permutex2var_epi64(da, ev, db),
                 _mm512_permutex2var_epi64(da, od, db),
             );
-            acc.add_product(w0, w1, s0, s1);
+            acc.add_product_with_sum(w0, w1, s0, s1, ss);
             i += 8;
         }
         acc.flush_into(&mut tot);
@@ -2461,8 +2518,8 @@ unsafe fn pair_q2_u8_ext2(ls: &[u8], hs: &[u8], low: &[Ext2], table: &[Ext2; 256
             let od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
             let d0 = _mm512_permutex2var_epi64(da, ev, db);
             let d1 = _mm512_permutex2var_epi64(da, od, db);
-            let (s0, s1) = square8_ext2(d0, d1);
-            acc.add_product(w0, w1, s0, s1);
+            let (s0, s1, ss) = square8_ext2_with_sum(d0, d1);
+            acc.add_product_with_sum(w0, w1, s0, s1, ss);
             i += 8;
         }
         acc.flush_into(&mut tot);
@@ -2626,11 +2683,11 @@ unsafe fn pair_fold_q2_u8_ext2(
             };
             let ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
             let od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-            let (s0, s1) = square8_ext2(
+            let (s0, s1, ss) = square8_ext2_with_sum(
                 _mm512_permutex2var_epi64(da, ev, db),
                 _mm512_permutex2var_epi64(da, od, db),
             );
-            acc.add_product(w0, w1, s0, s1);
+            acc.add_product_with_sum(w0, w1, s0, s1, ss);
             i += 8;
         }
         acc.flush_into(&mut tot);

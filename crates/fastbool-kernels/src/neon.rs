@@ -137,16 +137,18 @@ unsafe fn grid_plain<const R: usize, const S: usize>(
     counts
 }
 
-/// One tile of the first layer: rows `row..row + R`, blocks `b..b + S`.
+/// One tile of the first layer: rows `row..row + R`, blocks `b..b + S`,
+/// writing into `dst_base[(row + r) * dst_stride + b + s]`.
 #[inline(always)]
-fn tile<const R: usize, const S: usize>(
+#[allow(clippy::too_many_arguments)]
+unsafe fn tile_strided<const R: usize, const S: usize>(
     planes: &TernaryPlanes,
     source: &[u64],
-    blocks: usize,
+    dst_base: *mut i64,
+    dst_stride: usize,
     row: usize,
     b: usize,
     sha3: bool,
-    out: &mut [i64],
 ) {
     let words = planes.words;
     assert!(row + R <= planes.rows && (b + S) * words <= source.len());
@@ -167,47 +169,87 @@ fn tile<const R: usize, const S: usize>(
     for r in 0..R {
         let bias = planes.negative_counts[row + r] as i64;
         for s in 0..S {
-            out[(row + r) * blocks + b + s] = counts[r][s] as i64 - bias;
+            // SAFETY: caller grants exclusive access to `[(row + r) * dst_stride + b + s]`.
+            unsafe {
+                *dst_base.add((row + r) * dst_stride + b + s) = counts[r][s] as i64 - bias;
+            }
         }
     }
 }
 
-/// See [`crate::planes::first_layer_planes`]. Tiles of two rows by two
-/// source blocks share each mask load across both blocks; the block pair
-/// stays in L1 while every row pair streams past it.
+/// See [`crate::planes::first_layer_planes`]. Tiles of two rows by eight
+/// source blocks share each mask load across eight blocks.
 pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64]) {
     planes.check();
     let words = planes.words;
     assert!(words > 0 && source.len().is_multiple_of(words));
     let blocks = source.len() / words;
     assert_eq!(out.len(), planes.rows * blocks);
+    // SAFETY: `out` owns `planes.rows * blocks` contiguous `i64`s at stride `blocks`.
+    unsafe { first_layer_planes_strided(planes, source, out.as_mut_ptr(), blocks, blocks) };
+}
+
+/// Strided NEON first layer writing `blocks` columns of `planes.rows` rows
+/// directly into `dst_base[row * dst_stride + col]`.
+///
+/// # Safety
+/// Caller must grant exclusive write access to `dst_base[row * dst_stride + col]`
+/// for all `row < planes.rows` and `col < blocks`.
+pub(crate) unsafe fn first_layer_planes_strided(
+    planes: &TernaryPlanes,
+    source: &[u64],
+    dst_base: *mut i64,
+    blocks: usize,
+    dst_stride: usize,
+) {
+    planes.check();
+    let words = planes.words;
+    assert!(words > 0 && source.len() == blocks * words);
     let sha3 = sha3_available();
     let row_pairs = planes.rows / 2;
     let mut b = 0;
     while b < blocks {
         if b + 8 <= blocks {
             for rp in 0..row_pairs {
-                tile::<2, 8>(planes, source, blocks, 2 * rp, b, sha3, out);
+                // SAFETY: caller guarantees exclusive access to all rows and `b..b+8`.
+                unsafe { tile_strided::<2, 8>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3) };
             }
             if planes.rows % 2 == 1 {
-                tile::<1, 8>(planes, source, blocks, planes.rows - 1, b, sha3, out);
+                // SAFETY: same as above.
+                unsafe {
+                    tile_strided::<1, 8>(
+                        planes,
+                        source,
+                        dst_base,
+                        dst_stride,
+                        planes.rows - 1,
+                        b,
+                        sha3,
+                    );
+                }
             }
             b += 8;
             continue;
         }
         let pair = b + 2 <= blocks;
         for rp in 0..row_pairs {
-            if pair {
-                tile::<2, 2>(planes, source, blocks, 2 * rp, b, sha3, out);
-            } else {
-                tile::<2, 1>(planes, source, blocks, 2 * rp, b, sha3, out);
+            // SAFETY: caller guarantees exclusive access to all rows and `b..b+(1|2)`.
+            unsafe {
+                if pair {
+                    tile_strided::<2, 2>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3);
+                } else {
+                    tile_strided::<2, 1>(planes, source, dst_base, dst_stride, 2 * rp, b, sha3);
+                }
             }
         }
         if planes.rows % 2 == 1 {
             let row = planes.rows - 1;
-            tile::<1, 1>(planes, source, blocks, row, b, sha3, out);
-            if pair {
-                tile::<1, 1>(planes, source, blocks, row, b + 1, sha3, out);
+            // SAFETY: same as above.
+            unsafe {
+                tile_strided::<1, 1>(planes, source, dst_base, dst_stride, row, b, sha3);
+                if pair {
+                    tile_strided::<1, 1>(planes, source, dst_base, dst_stride, row, b + 1, sha3);
+                }
             }
         }
         b += if pair { 2 } else { 1 };
@@ -387,27 +429,13 @@ pub fn byte_columns(rows: &[u64; 8]) -> [u8; 64] {
     }
 }
 
-/// See [`crate::reference::materialize`]; needs `n / weights.len()` to be a
-/// multiple of 64.
-///
-/// Like [`crate::field::materialize`] it sums one subset-table entry per
-/// group of eight weights, but stores each table entry as four 32-bit
-/// limbs and adds them with widening vector adds into 64-bit lanes, then
-/// rebuilds each output once with [`Field::from_limb_sums`]. A tile first
-/// transposes 64 words of every group's rows, then sums group by group.
-pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
-    const TILE_WORDS: usize = 64;
-    let count = weights.len();
-    assert!(count > 0 && n.is_multiple_of(count));
-    let tail = n / count;
-    assert!(tail.is_multiple_of(64), "materialize needs whole-word blocks");
-    assert!(words.len() * 64 >= n);
-    let tail_words = tail / 64;
-    let groups = count.div_ceil(8);
+/// Build 8-bit subset-sum limb tables for [`materialize`].
+fn materialize_tables<E: Field>(weights: &[E]) -> (Vec<[[u32; 4]; 256]>, bool) {
+    let groups = weights.len().div_ceil(8);
     let ext2 = std::any::TypeId::of::<E>() == std::any::TypeId::of::<fastbool_field::Ext2>();
     let fp128 = std::any::TypeId::of::<E>() == std::any::TypeId::of::<fastbool_field::Fp128>();
     let vector_reduce = (ext2 || fp128) && groups <= (1 << 26);
-    let tables: Vec<[[u32; 4]; 256]> = weights
+    let tables = weights
         .chunks(8)
         .map(|w| {
             let mut sums = [E::ZERO; 256];
@@ -424,102 +452,393 @@ pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
             })
         })
         .collect();
-    let chunk = crate::par::chunk_len(tail, 64 * TILE_WORDS, 64 * TILE_WORDS);
-    crate::par::collect(tail, chunk, |range, xs| {
-        let mut masks = vec![[0u8; 64]; groups * TILE_WORDS];
-        let mut nonzero = vec![false; groups * TILE_WORDS];
-        let mut live = Vec::with_capacity(groups);
-        let words_range = range.start / 64..range.end / 64;
-        for first in words_range.clone().step_by(TILE_WORDS) {
-            let tile_words = TILE_WORDS.min(words_range.end - first);
-            for g in 0..groups {
-                let row_count = (count - 8 * g).min(8);
-                for lw in 0..tile_words {
-                    let mut rows = [0u64; 8];
-                    for (k, row) in rows.iter_mut().enumerate().take(row_count) {
-                        *row = words[(8 * g + k) * tail_words + first + lw];
-                    }
-                    let any = rows != [0; 8];
-                    nonzero[g * TILE_WORDS + lw] = any;
-                    if any {
-                        masks[g * TILE_WORDS + lw] = byte_columns(&rows);
-                    }
+    (tables, vector_reduce)
+}
+
+/// Fill `dst` (`n_words * 64` uninitialized elements) for source words
+/// `start_word..start_word + n_words` using precomputed NEON subset-sum tables.
+#[allow(clippy::too_many_arguments)]
+fn materialize_words_slice<E: Field>(
+    words: &[u64],
+    tail_words: usize,
+    count: usize,
+    tables: &[[[u32; 4]; 256]],
+    vector_reduce: bool,
+    start_word: usize,
+    n_words: usize,
+    dst: &mut [std::mem::MaybeUninit<E>],
+    masks: &mut [[u8; 64]],
+    nonzero: &mut [bool],
+    live: &mut Vec<usize>,
+) {
+    const TILE_WORDS: usize = 64;
+    let groups = tables.len();
+    let ext2 = std::any::TypeId::of::<E>() == std::any::TypeId::of::<fastbool_field::Ext2>();
+    assert_eq!(dst.len(), n_words * 64);
+    let mut out_idx = 0usize;
+    let words_range = start_word..start_word + n_words;
+    for first in words_range.clone().step_by(TILE_WORDS) {
+        let tile_words = TILE_WORDS.min(words_range.end - first);
+        for g in 0..groups {
+            let row_count = (count - 8 * g).min(8);
+            for lw in 0..tile_words {
+                let mut rows = [0u64; 8];
+                for (k, row) in rows.iter_mut().enumerate().take(row_count) {
+                    *row = words[(8 * g + k) * tail_words + first + lw];
+                }
+                let any = rows != [0; 8];
+                nonzero[g * TILE_WORDS + lw] = any;
+                if any {
+                    masks[g * TILE_WORDS + lw] = byte_columns(&rows);
                 }
             }
-            for lw in 0..tile_words {
-                live.clear();
-                live.extend((0..groups).filter(|&g| nonzero[g * TILE_WORDS + lw]));
-                for byte in 0..8 {
-                    // SAFETY: NEON is part of the AArch64 baseline. Every table
-                    // index is a byte, so `4 * index + 4 <= 1024` limbs stay
-                    // inside the group's table.
-                    unsafe {
-                        let mut lo = [vdupq_n_u64(0); 8];
-                        let mut hi = [vdupq_n_u64(0); 8];
-                        for &g in &live {
-                            let table = tables[g].as_ptr().cast::<u32>();
-                            let m = &masks[g * TILE_WORDS + lw][8 * byte..8 * byte + 8];
-                            for j in 0..8 {
-                                let x = vld1q_u32(table.add(4 * usize::from(m[j])));
-                                lo[j] = vaddw_u32(lo[j], vget_low_u32(x));
-                                hi[j] = vaddw_high_u32(hi[j], x);
-                            }
-                        }
-                        if vector_reduce {
-                            for j in 0..8 {
-                                // Each lane sums the low and high 32-bit halves of a
-                                // 64-bit limb. Its carry is at most the group count.
-                                let low = vaddq_u64(lo[j], vshlq_n_u64::<32>(hi[j]));
-                                let carry =
-                                    vsubq_u64(vshrq_n_u64::<32>(hi[j]), vcltq_u64(low, lo[j]));
-                                if ext2 {
-                                    let fold = vmull_n_u32(vmovn_u64(carry), 59);
-                                    let sum = vaddq_u64(low, fold);
-                                    let reduced = vaddq_u64(sum, vdupq_n_u64(59));
-                                    let adjust =
-                                        vorrq_u64(vcltq_u64(sum, low), vcltq_u64(reduced, sum));
-                                    let result = vbslq_u64(adjust, reduced, sum);
-                                    // Ext2 is repr(C) with two transparent canonical Fp64 limbs.
-                                    xs.push(std::mem::transmute_copy(&result));
-                                } else {
-                                    let low_word = vgetq_lane_u64::<0>(low);
-                                    let (high_word, wrap) = vgetq_lane_u64::<1>(low)
-                                        .overflowing_add(vgetq_lane_u64::<0>(carry));
-                                    let excess = vgetq_lane_u64::<1>(carry) + u64::from(wrap);
-                                    let value =
-                                        u128::from(low_word) | (u128::from(high_word) << 64);
-                                    // excess <= 2^26+1, so this product fits in one word.
-                                    let c = 0x6a23_801f_u128;
-                                    let (sum, wrap) = value.overflowing_add(u128::from(excess) * c);
-                                    let (reduced, canonicalize) = sum.overflowing_add(c);
-                                    let result = if wrap || canonicalize { reduced } else { sum };
-                                    // Fp128 stores its canonical low and high words in this order.
-                                    xs.push(std::mem::transmute_copy(&[
-                                        result as u64,
-                                        (result >> 64) as u64,
-                                    ]));
-                                }
-                            }
-                            continue;
-                        }
+        }
+        for lw in 0..tile_words {
+            live.clear();
+            live.extend((0..groups).filter(|&g| nonzero[g * TILE_WORDS + lw]));
+            for byte in 0..8 {
+                // SAFETY: NEON is part of the AArch64 baseline. Every table
+                // index is a byte, so `4 * index + 4 <= 1024` limbs stay
+                // inside the group's table.
+                unsafe {
+                    let mut lo = [vdupq_n_u64(0); 8];
+                    let mut hi = [vdupq_n_u64(0); 8];
+                    for &g in live.iter() {
+                        let table = tables[g].as_ptr().cast::<u32>();
+                        let m = &masks[g * TILE_WORDS + lw][8 * byte..8 * byte + 8];
                         for j in 0..8 {
-                            xs.push(E::from_limb_sums([
-                                vgetq_lane_u64::<0>(lo[j]),
-                                vgetq_lane_u64::<1>(lo[j]),
-                                vgetq_lane_u64::<0>(hi[j]),
-                                vgetq_lane_u64::<1>(hi[j]),
-                            ]));
+                            let x = vld1q_u32(table.add(4 * usize::from(m[j])));
+                            lo[j] = vaddw_u32(lo[j], vget_low_u32(x));
+                            hi[j] = vaddw_high_u32(hi[j], x);
                         }
+                    }
+                    if vector_reduce {
+                        for j in 0..8 {
+                            let low = vaddq_u64(lo[j], vshlq_n_u64::<32>(hi[j]));
+                            let carry = vsubq_u64(vshrq_n_u64::<32>(hi[j]), vcltq_u64(low, lo[j]));
+                            if ext2 {
+                                let fold = vmull_n_u32(vmovn_u64(carry), 59);
+                                let sum = vaddq_u64(low, fold);
+                                let reduced = vaddq_u64(sum, vdupq_n_u64(59));
+                                let adjust = vorrq_u64(vcltq_u64(sum, low), vcltq_u64(reduced, sum));
+                                let result = vbslq_u64(adjust, reduced, sum);
+                                dst[out_idx].write(std::mem::transmute_copy(&result));
+                            } else {
+                                let low_word = vgetq_lane_u64::<0>(low);
+                                let (high_word, wrap) = vgetq_lane_u64::<1>(low)
+                                    .overflowing_add(vgetq_lane_u64::<0>(carry));
+                                let excess = vgetq_lane_u64::<1>(carry) + u64::from(wrap);
+                                let value = u128::from(low_word) | (u128::from(high_word) << 64);
+                                let c = 0x6a23_801f_u128;
+                                let (sum, wrap) = value.overflowing_add(u128::from(excess) * c);
+                                let (reduced, canonicalize) = sum.overflowing_add(c);
+                                let result = if wrap || canonicalize { reduced } else { sum };
+                                dst[out_idx].write(std::mem::transmute_copy(&[
+                                    result as u64,
+                                    (result >> 64) as u64,
+                                ]));
+                            }
+                            out_idx += 1;
+                        }
+                        continue;
+                    }
+                    for j in 0..8 {
+                        dst[out_idx].write(E::from_limb_sums([
+                            vgetq_lane_u64::<0>(lo[j]),
+                            vgetq_lane_u64::<1>(lo[j]),
+                            vgetq_lane_u64::<0>(hi[j]),
+                            vgetq_lane_u64::<1>(hi[j]),
+                        ]));
+                        out_idx += 1;
                     }
                 }
             }
         }
-    })
+    }
+    debug_assert_eq!(out_idx, dst.len());
+}
+
+/// See [`crate::reference::materialize`]; needs `n / weights.len()` to be a
+/// multiple of 64.
+pub fn materialize<E: Field>(words: &[u64], n: usize, weights: &[E]) -> Vec<E> {
+    const TILE_WORDS: usize = 64;
+    let count = weights.len();
+    assert!(count > 0 && n.is_multiple_of(count));
+    let tail = n / count;
+    assert!(tail.is_multiple_of(64), "materialize needs whole-word blocks");
+    assert!(words.len() * 64 >= n);
+    let tail_words = tail / 64;
+    let (tables, vector_reduce) = materialize_tables(weights);
+    let groups = tables.len();
+    let mut xs = Vec::<E>::with_capacity(tail);
+    let chunk = crate::par::chunk_len(tail, 64 * TILE_WORDS, 64 * TILE_WORDS);
+    crate::par::chunks_mut(
+        &mut xs.spare_capacity_mut()[..tail],
+        chunk,
+        || (),
+        |start_elem, dst| {
+            let mut masks = vec![[0u8; 64]; groups * TILE_WORDS];
+            let mut nonzero = vec![false; groups * TILE_WORDS];
+            let mut live = Vec::with_capacity(groups);
+            materialize_words_slice(
+                words,
+                tail_words,
+                count,
+                &tables,
+                vector_reduce,
+                start_elem / 64,
+                dst.len() / 64,
+                dst,
+                &mut masks,
+                &mut nonzero,
+                &mut live,
+            );
+        },
+        |(), ()| (),
+    );
+    // SAFETY: `materialize_words_slice` initialized every slot in `0..tail`.
+    unsafe { xs.set_len(tail) };
+    xs
+}
+
+/// [`crate::bits::gather_patterns`] with NEON: each step loads 16 bytes
+/// from each of the 8 slices and writes 16 patterns.
+pub fn gather_patterns(bytes: &[u8]) -> Option<Vec<u8>> {
+    assert!(
+        bytes.len().is_multiple_of(8),
+        "input length must be a multiple of 8"
+    );
+    let tail = bytes.len() / 8;
+    if !tail.is_multiple_of(16) {
+        return crate::bits::gather_patterns(bytes);
+    }
+    let mut out = vec![0u8; tail];
+    let bad = crate::par::chunks_mut(
+        &mut out,
+        crate::par::chunk_len(tail, 1 << 14, 16),
+        || 0,
+        |start, out| {
+            let src = bytes.as_ptr();
+            let dst = out.as_mut_ptr();
+            // SAFETY: NEON is part of the AArch64 baseline. Each load reads
+            // bytes `u * tail + t .. u * tail + t + 16` with `u < 8` and
+            // `t + 16 <= tail`, inside `bytes`. Each store writes 16 bytes into `out`.
+            unsafe {
+                let mut bad = vdupq_n_u8(0);
+                for i in (0..out.len()).step_by(16) {
+                    let t = start + i;
+                    let mut lo = vld1q_u8(src.add(t));
+                    bad = vorrq_u8(bad, lo);
+                    for u in 1..8 {
+                        let x = vld1q_u8(src.add(u * tail + t));
+                        bad = vorrq_u8(bad, x);
+                        lo = vorrq_u8(lo, vshlq_u8(x, vdupq_n_s8(u as i8)));
+                    }
+                    vst1q_u8(dst.add(i), lo);
+                }
+                vmaxvq_u8(bad)
+            }
+        },
+        u8::max,
+    );
+    (bad <= 1).then_some(out)
+}
+
+/// Software-prefetched 16-bit pattern histogram accumulation on AArch64.
+pub(crate) fn histogram_add_u16<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [E::Wide]) {
+    assert_eq!(patterns.len(), weights.len());
+    assert!(bins.len() >= 32768);
+    const DIST: usize = 24;
+    let n = patterns.len();
+    let pp = patterns.as_ptr();
+    let wp = weights.as_ptr();
+    let bp = bins.as_mut_ptr();
+    let head = n.saturating_sub(DIST);
+    for i in 0..head {
+        // SAFETY: `i + DIST < n`, `idx < 32768 <= bins.len()`, and `prfm` is advisory.
+        unsafe {
+            let pf_p = *pp.add(i + DIST);
+            let pf_idx = usize::from(pf_p.min(!pf_p));
+            let pf_ptr = bp.add(pf_idx);
+            std::arch::asm!(
+                "prfm pstl1keep, [{p}]",
+                p = in(reg) pf_ptr,
+                options(nostack, preserves_flags),
+            );
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            E::wide_add(&mut *bp.add(idx), *wp.add(i));
+        }
+    }
+    for i in head..n {
+        // SAFETY: `i < n` and `idx < 32768 <= bins.len()`.
+        unsafe {
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            E::wide_add(&mut *bp.add(idx), *wp.add(i));
+        }
+    }
+}
+
+/// Direct 16-bit pattern histogram accumulation on AArch64 (`512 KiB` working set).
+///
+/// Accumulates unreduced representatives in `[0, 2^64)` (`Ext2`, no `prfm`) or
+/// `[0, 2^128)` (`Fp128`, with `prfm pstl1keep`) and canonicalizes the 32,768
+/// bins once at the end.
+pub(crate) fn histogram_add_u16_direct<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [E]) {
+    assert_eq!(patterns.len(), weights.len());
+    assert!(bins.len() >= 32768);
+    if std::any::TypeId::of::<E>() == std::any::TypeId::of::<fastbool_field::Ext2>() {
+        // SAFETY: `TypeId` confirmed `E == Ext2` (`repr(C)`, two `u64`s, align 8).
+        unsafe {
+            let ws = std::slice::from_raw_parts(
+                weights.as_ptr().cast::<fastbool_field::Ext2>(),
+                weights.len(),
+            );
+            let bs = std::slice::from_raw_parts_mut(bins.as_mut_ptr().cast::<[u64; 2]>(), 32768);
+            histogram_add_u16_unreduced_ext2(patterns, ws, bs);
+        }
+        return;
+    }
+    if std::any::TypeId::of::<E>() == std::any::TypeId::of::<fastbool_field::Fp128>() {
+        // SAFETY: `TypeId` confirmed `E == Fp128` (`repr(transparent)` over `[u64; 2]`, align 8).
+        unsafe {
+            let ws = std::slice::from_raw_parts(
+                weights.as_ptr().cast::<fastbool_field::Fp128>(),
+                weights.len(),
+            );
+            let bs = std::slice::from_raw_parts_mut(bins.as_mut_ptr().cast::<[u64; 2]>(), 32768);
+            histogram_add_u16_unreduced_fp128(patterns, ws, bs);
+        }
+        return;
+    }
+    const DIST: usize = 24;
+    let n = patterns.len();
+    let pp = patterns.as_ptr();
+    let wp = weights.as_ptr();
+    let bp = bins.as_mut_ptr();
+    let head = n.saturating_sub(DIST);
+    for i in 0..head {
+        // SAFETY: `i + DIST < n`, `idx < 32768 <= bins.len()`, and `prfm` is advisory.
+        unsafe {
+            let pf_p = *pp.add(i + DIST);
+            let pf_idx = usize::from(pf_p.min(!pf_p));
+            let pf_ptr = bp.add(pf_idx);
+            std::arch::asm!(
+                "prfm pstl1keep, [{p}]",
+                p = in(reg) pf_ptr,
+                options(nostack, preserves_flags),
+            );
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            *bp.add(idx) += *wp.add(i);
+        }
+    }
+    for i in head..n {
+        // SAFETY: `i < n` and `idx < 32768 <= bins.len()`.
+        unsafe {
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            *bp.add(idx) += *wp.add(i);
+        }
+    }
+}
+
+fn histogram_add_u16_unreduced_ext2(
+    patterns: &[u16],
+    weights: &[fastbool_field::Ext2],
+    bins: &mut [[u64; 2]],
+) {
+    const C: u64 = 59;
+    const MOD: u64 = <fastbool_field::Fp64 as fastbool_field::PrimeField>::MODULUS as u64;
+    let n = patterns.len();
+    let pp = patterns.as_ptr();
+    let wp = weights.as_ptr();
+    let bp = bins.as_mut_ptr();
+    for i in 0..n {
+        // SAFETY: `i < n` and `idx < 32768 <= bins.len()`.
+        unsafe {
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            let bin = &mut *bp.add(idx);
+            let w = *wp.add(i);
+            let (s0, c0) = bin[0].overflowing_add(w.c0.value());
+            bin[0] = s0.wrapping_add(if c0 { C } else { 0 });
+            let (s1, c1) = bin[1].overflowing_add(w.c1.value());
+            bin[1] = s1.wrapping_add(if c1 { C } else { 0 });
+        }
+    }
+    for bin in bins.iter_mut() {
+        if bin[0] >= MOD {
+            bin[0] -= MOD;
+        }
+        if bin[1] >= MOD {
+            bin[1] -= MOD;
+        }
+    }
+}
+
+fn histogram_add_u16_unreduced_fp128(
+    patterns: &[u16],
+    weights: &[fastbool_field::Fp128],
+    bins: &mut [[u64; 2]],
+) {
+    const DIST: usize = 24;
+    const C: u128 = 0x6A23_801F;
+    const MOD: u128 = <fastbool_field::Fp128 as fastbool_field::PrimeField>::MODULUS;
+    let n = patterns.len();
+    let pp = patterns.as_ptr();
+    let wp = weights.as_ptr();
+    let bp = bins.as_mut_ptr();
+    let head = n.saturating_sub(DIST);
+    for i in 0..head {
+        // SAFETY: `i + DIST < n`, `idx < 32768 <= bins.len()`, and `prfm` is advisory.
+        unsafe {
+            let pf_p = *pp.add(i + DIST);
+            let pf_idx = usize::from(pf_p.min(!pf_p));
+            let pf_ptr = bp.add(pf_idx);
+            std::arch::asm!(
+                "prfm pstl1keep, [{p}]",
+                p = in(reg) pf_ptr,
+                options(nostack, preserves_flags),
+            );
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            let bin = &mut *bp.add(idx);
+            let cur = u128::from(bin[0]) | (u128::from(bin[1]) << 64);
+            let (s, carry) = cur.overflowing_add((*wp.add(i)).value());
+            let next = s.wrapping_add(if carry { C } else { 0 });
+            bin[0] = next as u64;
+            bin[1] = (next >> 64) as u64;
+        }
+    }
+    for i in head..n {
+        // SAFETY: `i < n` and `idx < 32768 <= bins.len()`.
+        unsafe {
+            let p = *pp.add(i);
+            let idx = usize::from(p.min(!p));
+            let bin = &mut *bp.add(idx);
+            let cur = u128::from(bin[0]) | (u128::from(bin[1]) << 64);
+            let (s, carry) = cur.overflowing_add((*wp.add(i)).value());
+            let next = s.wrapping_add(if carry { C } else { 0 });
+            bin[0] = next as u64;
+            bin[1] = (next >> 64) as u64;
+        }
+    }
+    for bin in bins.iter_mut() {
+        let cur = u128::from(bin[0]) | (u128::from(bin[1]) << 64);
+        if cur >= MOD {
+            let red = cur - MOD;
+            bin[0] = red as u64;
+            bin[1] = (red >> 64) as u64;
+        }
+    }
 }
 
 /// [`crate::bits::gather_patterns16`] with NEON: each step loads 16 bytes
 /// from each of the 16 slices and writes 16 patterns.
 pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
+    assert!(bytes.len().is_multiple_of(16), "input length must be a multiple of 16");
     let tail = bytes.len() / 16;
     if !tail.is_multiple_of(16) {
         return crate::bits::gather_patterns16(bytes);
@@ -561,23 +880,28 @@ pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
     (bad <= 1).then_some(out)
 }
 
-/// [`crate::bits::pack_bytes`] with NEON: packs 128 bytes into two 64-bit
-/// words per step with `vshlq_u8` and three stages of `vpaddq_u8`.
+/// [`crate::bits::pack_bytes`] with NEON: packs 256 bytes into four 64-bit
+/// words per step with `vshlq_u8`, three stages of `vpaddq_u8`, and direct
+/// `vst1q_u64` stores.
 pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let len = bytes.len().div_ceil(64);
     let bad = AtomicBool::new(false);
-    let words = crate::par::collect(len, crate::par::chunk_len(len, 1 << 12, 2), |range, out| {
+    let words = crate::par::collect(len, crate::par::chunk_len(len, 1 << 12, 4), |range, out| {
         let src = &bytes[range.start * 64..bytes.len().min(range.end * 64)];
         let pairs = src.len() / 128;
+        let dst = out.spare_ptr_mut(pairs * 2);
         // SAFETY: NEON is part of the AArch64 baseline. The loop reads
-        // `128 * pairs <= src.len()` bytes from `src`.
+        // `128 * pairs <= src.len()` bytes from `src` and writes `2 * pairs`
+        // `u64` words starting at `dst`.
         let mut bad_max = unsafe {
             let shifts = vld1q_s8([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7].as_ptr());
             let mut bad0 = vdupq_n_u8(0);
             let mut bad1 = vdupq_n_u8(0);
             let mut sp = src.as_ptr();
-            for _ in 0..pairs {
+            let mut dp = dst;
+            let mut p = 0usize;
+            while p + 2 <= pairs {
                 let v0 = vld1q_u8(sp);
                 let v1 = vld1q_u8(sp.add(16));
                 let v2 = vld1q_u8(sp.add(32));
@@ -586,34 +910,71 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
                 let v5 = vld1q_u8(sp.add(80));
                 let v6 = vld1q_u8(sp.add(96));
                 let v7 = vld1q_u8(sp.add(112));
-                sp = sp.add(128);
+                let u0 = vld1q_u8(sp.add(128));
+                let u1 = vld1q_u8(sp.add(144));
+                let u2 = vld1q_u8(sp.add(160));
+                let u3 = vld1q_u8(sp.add(176));
+                let u4 = vld1q_u8(sp.add(192));
+                let u5 = vld1q_u8(sp.add(208));
+                let u6 = vld1q_u8(sp.add(224));
+                let u7 = vld1q_u8(sp.add(240));
+                sp = sp.add(256);
 
+                let b0 = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+                let b1 = vorrq_u8(vorrq_u8(v4, v5), vorrq_u8(v6, v7));
+                let b2 = vorrq_u8(vorrq_u8(u0, u1), vorrq_u8(u2, u3));
+                let b3 = vorrq_u8(vorrq_u8(u4, u5), vorrq_u8(u6, u7));
+                bad0 = vorrq_u8(bad0, vorrq_u8(b0, b2));
+                bad1 = vorrq_u8(bad1, vorrq_u8(b1, b3));
+
+                let p01 = vpaddq_u8(vshlq_u8(v0, shifts), vshlq_u8(v1, shifts));
+                let p23 = vpaddq_u8(vshlq_u8(v2, shifts), vshlq_u8(v3, shifts));
+                let p45 = vpaddq_u8(vshlq_u8(v4, shifts), vshlq_u8(v5, shifts));
+                let p67 = vpaddq_u8(vshlq_u8(v6, shifts), vshlq_u8(v7, shifts));
+                let packed0 = vreinterpretq_u64_u8(vpaddq_u8(
+                    vpaddq_u8(p01, p23),
+                    vpaddq_u8(p45, p67),
+                ));
+
+                let q01 = vpaddq_u8(vshlq_u8(u0, shifts), vshlq_u8(u1, shifts));
+                let q23 = vpaddq_u8(vshlq_u8(u2, shifts), vshlq_u8(u3, shifts));
+                let q45 = vpaddq_u8(vshlq_u8(u4, shifts), vshlq_u8(u5, shifts));
+                let q67 = vpaddq_u8(vshlq_u8(u6, shifts), vshlq_u8(u7, shifts));
+                let packed1 = vreinterpretq_u64_u8(vpaddq_u8(
+                    vpaddq_u8(q01, q23),
+                    vpaddq_u8(q45, q67),
+                ));
+
+                vst1q_u64(dp, packed0);
+                vst1q_u64(dp.add(2), packed1);
+                dp = dp.add(4);
+                p += 2;
+            }
+            if p < pairs {
+                let v0 = vld1q_u8(sp);
+                let v1 = vld1q_u8(sp.add(16));
+                let v2 = vld1q_u8(sp.add(32));
+                let v3 = vld1q_u8(sp.add(48));
+                let v4 = vld1q_u8(sp.add(64));
+                let v5 = vld1q_u8(sp.add(80));
+                let v6 = vld1q_u8(sp.add(96));
+                let v7 = vld1q_u8(sp.add(112));
                 bad0 = vorrq_u8(bad0, vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
                 bad1 = vorrq_u8(bad1, vorrq_u8(vorrq_u8(v4, v5), vorrq_u8(v6, v7)));
-
-                let s0 = vshlq_u8(v0, shifts);
-                let s1 = vshlq_u8(v1, shifts);
-                let s2 = vshlq_u8(v2, shifts);
-                let s3 = vshlq_u8(v3, shifts);
-                let s4 = vshlq_u8(v4, shifts);
-                let s5 = vshlq_u8(v5, shifts);
-                let s6 = vshlq_u8(v6, shifts);
-                let s7 = vshlq_u8(v7, shifts);
-
-                let p01 = vpaddq_u8(s0, s1);
-                let p23 = vpaddq_u8(s2, s3);
-                let p45 = vpaddq_u8(s4, s5);
-                let p67 = vpaddq_u8(s6, s7);
-
-                let q03 = vpaddq_u8(p01, p23);
-                let q47 = vpaddq_u8(p45, p67);
-
-                let packed = vreinterpretq_u64_u8(vpaddq_u8(q03, q47));
-                out.push(vgetq_lane_u64::<0>(packed));
-                out.push(vgetq_lane_u64::<1>(packed));
+                let p01 = vpaddq_u8(vshlq_u8(v0, shifts), vshlq_u8(v1, shifts));
+                let p23 = vpaddq_u8(vshlq_u8(v2, shifts), vshlq_u8(v3, shifts));
+                let p45 = vpaddq_u8(vshlq_u8(v4, shifts), vshlq_u8(v5, shifts));
+                let p67 = vpaddq_u8(vshlq_u8(v6, shifts), vshlq_u8(v7, shifts));
+                let packed = vreinterpretq_u64_u8(vpaddq_u8(
+                    vpaddq_u8(p01, p23),
+                    vpaddq_u8(p45, p67),
+                ));
+                vst1q_u64(dp, packed);
             }
             vmaxvq_u8(vorrq_u8(bad0, bad1))
         };
+        // SAFETY: initialized all `pairs * 2` u64 slots at `dst`.
+        unsafe { out.advance(pairs * 2) };
         let rest = &src[pairs * 128..];
         for chunk in rest.chunks(64) {
             let mut word = 0u64;
@@ -686,12 +1047,12 @@ pub fn dense_layer_i64(
                 let c_group = &c_mat[g * c_out * k_pad..];
                 let mut rem = range.start;
                 while rem + 4 <= range.end {
-                    for r in 0..4 {
-                        let dst_row = &mut x_tile[r * k_pad..][..k];
-                        for i in 0..c_in {
-                            let src =
-                                &input[(g * c_in + i) * remaining + (rem + r) * radix..][..radix];
-                            for (d, &x) in dst_row[i * radix..][..radix].iter_mut().zip(src) {
+                    for i in 0..c_in {
+                        let base = (g * c_in + i) * remaining + rem * radix;
+                        for r in 0..4 {
+                            let src = &input[base + r * radix..][..radix];
+                            let dst = &mut x_tile[r * k_pad + i * radix..][..radix];
+                            for (d, &x) in dst.iter_mut().zip(src) {
                                 *d = x as i16;
                             }
                         }
@@ -803,4 +1164,258 @@ pub fn dense_layer_i64(
             }
         },
     );
+}
+
+/// Accumulate `lut[row[k]]` 4x`u32` limbs into `acc[k]` 4x`u64` using NEON widening adds.
+pub(crate) fn accum_selector_limb_tile(
+    acc: &mut [[u64; 4]],
+    row: &[u8],
+    lut: &[[u32; 4]; 256],
+) {
+    assert_eq!(acc.len(), row.len());
+    let n = acc.len();
+    let ap = acc.as_mut_ptr().cast::<u64>();
+    let rp = row.as_ptr();
+    let lp = lut.as_ptr().cast::<u32>();
+    let mut k = 0usize;
+    // SAFETY: NEON is mandatory on AArch64; `k < n == acc.len() == row.len()`
+    // and every `row` byte indexes into the 256-entry `lut`.
+    unsafe {
+        while k + 2 <= n {
+            let b0 = usize::from(*rp.add(k));
+            let b1 = usize::from(*rp.add(k + 1));
+            let v0 = vld1q_u32(lp.add(4 * b0));
+            let v1 = vld1q_u32(lp.add(4 * b1));
+            let a0_lo = vld1q_u64(ap.add(4 * k));
+            let a0_hi = vld1q_u64(ap.add(4 * k + 2));
+            let a1_lo = vld1q_u64(ap.add(4 * (k + 1)));
+            let a1_hi = vld1q_u64(ap.add(4 * (k + 1) + 2));
+            vst1q_u64(ap.add(4 * k), vaddw_u32(a0_lo, vget_low_u32(v0)));
+            vst1q_u64(ap.add(4 * k + 2), vaddw_high_u32(a0_hi, v0));
+            vst1q_u64(ap.add(4 * (k + 1)), vaddw_u32(a1_lo, vget_low_u32(v1)));
+            vst1q_u64(ap.add(4 * (k + 1) + 2), vaddw_high_u32(a1_hi, v1));
+            k += 2;
+        }
+        if k < n {
+            let b0 = usize::from(*rp.add(k));
+            let v0 = vld1q_u32(lp.add(4 * b0));
+            let a0_lo = vld1q_u64(ap.add(4 * k));
+            let a0_hi = vld1q_u64(ap.add(4 * k + 2));
+            vst1q_u64(ap.add(4 * k), vaddw_u32(a0_lo, vget_low_u32(v0)));
+            vst1q_u64(ap.add(4 * k + 2), vaddw_high_u32(a0_hi, v0));
+        }
+    }
+}
+
+#[inline]
+fn emit_signed_scalar<E: Field>(
+    s0: i64,
+    s1: i64,
+    s2: i64,
+    s3: i64,
+    sp: i64,
+    h: &mut crate::par::Sink<'_, E>,
+) {
+    let bias = sp << 31;
+    let raw = [s0 + bias, s1 + bias, s2 + bias, s3 + bias];
+    let mut pos = [0u64; 4];
+    let mut neg = [0u64; 4];
+    for i in 0..4 {
+        if raw[i] >= 0 {
+            pos[i] = raw[i] as u64;
+        } else {
+            neg[i] = raw[i].unsigned_abs();
+        }
+    }
+    h.push(E::from_limb_sums(pos) - E::from_limb_sums(neg));
+}
+
+#[inline]
+unsafe fn emit_signed_vec2<E: Field>(
+    s0: int64x2_t,
+    s1: int64x2_t,
+    s2: int64x2_t,
+    s3: int64x2_t,
+    sp: int64x2_t,
+    h: &mut crate::par::Sink<'_, E>,
+) {
+    emit_signed_scalar(
+        vgetq_lane_s64::<0>(s0),
+        vgetq_lane_s64::<0>(s1),
+        vgetq_lane_s64::<0>(s2),
+        vgetq_lane_s64::<0>(s3),
+        vgetq_lane_s64::<0>(sp),
+        h,
+    );
+    emit_signed_scalar(
+        vgetq_lane_s64::<1>(s0),
+        vgetq_lane_s64::<1>(s1),
+        vgetq_lane_s64::<1>(s2),
+        vgetq_lane_s64::<1>(s3),
+        vgetq_lane_s64::<1>(sp),
+        h,
+    );
+}
+
+/// Accumulate 8 `i64` prefix lanes (fitting in `i32`) across `t_range` using
+/// NEON `smlal`/`smlal2` with zero register spills (20 accumulator vectors).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prefix_accum8(
+    base: *const i64,
+    radix: usize,
+    a_off: usize,
+    w_shifted: &[[i32; 4]],
+    t_range: std::ops::Range<usize>,
+    s0: &mut [int64x2_t; 4],
+    s1: &mut [int64x2_t; 4],
+    s2: &mut [int64x2_t; 4],
+    s3: &mut [int64x2_t; 4],
+    sp: &mut [int64x2_t; 4],
+) {
+    let (mut a00, mut a01, mut a02, mut a03) = (s0[0], s0[1], s0[2], s0[3]);
+    let (mut a10, mut a11, mut a12, mut a13) = (s1[0], s1[1], s1[2], s1[3]);
+    let (mut a20, mut a21, mut a22, mut a23) = (s2[0], s2[1], s2[2], s2[3]);
+    let (mut a30, mut a31, mut a32, mut a33) = (s3[0], s3[1], s3[2], s3[3]);
+    let (mut ap0, mut ap1, mut ap2, mut ap3) = (sp[0], sp[1], sp[2], sp[3]);
+    let wp = w_shifted.as_ptr();
+    for t in t_range {
+        // SAFETY: caller guarantees `base + t * radix + a_off + 8` and `wp + t` are in bounds.
+        unsafe {
+            let row = base.add(t * radix + a_off);
+            let wv = vld1q_s32((*wp.add(t)).as_ptr());
+            let p0 = vld1q_s64(row);
+            let p1 = vld1q_s64(row.add(2));
+            let p2 = vld1q_s64(row.add(4));
+            let p3 = vld1q_s64(row.add(6));
+            ap0 = vaddq_s64(ap0, p0);
+            ap1 = vaddq_s64(ap1, p1);
+            ap2 = vaddq_s64(ap2, p2);
+            ap3 = vaddq_s64(ap3, p3);
+            let q01 = vuzp1q_s32(vreinterpretq_s32_s64(p0), vreinterpretq_s32_s64(p1));
+            let q23 = vuzp1q_s32(vreinterpretq_s32_s64(p2), vreinterpretq_s32_s64(p3));
+            let q0 = vget_low_s32(q01);
+            let q2 = vget_low_s32(q23);
+            a00 = vmlal_laneq_s32::<0>(a00, q0, wv);
+            a01 = vmlal_high_laneq_s32::<0>(a01, q01, wv);
+            a02 = vmlal_laneq_s32::<0>(a02, q2, wv);
+            a03 = vmlal_high_laneq_s32::<0>(a03, q23, wv);
+
+            a10 = vmlal_laneq_s32::<1>(a10, q0, wv);
+            a11 = vmlal_high_laneq_s32::<1>(a11, q01, wv);
+            a12 = vmlal_laneq_s32::<1>(a12, q2, wv);
+            a13 = vmlal_high_laneq_s32::<1>(a13, q23, wv);
+
+            a20 = vmlal_laneq_s32::<2>(a20, q0, wv);
+            a21 = vmlal_high_laneq_s32::<2>(a21, q01, wv);
+            a22 = vmlal_laneq_s32::<2>(a22, q2, wv);
+            a23 = vmlal_high_laneq_s32::<2>(a23, q23, wv);
+
+            a30 = vmlal_laneq_s32::<3>(a30, q0, wv);
+            a31 = vmlal_high_laneq_s32::<3>(a31, q01, wv);
+            a32 = vmlal_laneq_s32::<3>(a32, q2, wv);
+            a33 = vmlal_high_laneq_s32::<3>(a33, q23, wv);
+        }
+    }
+    *s0 = [a00, a01, a02, a03];
+    *s1 = [a10, a11, a12, a13];
+    *s2 = [a20, a21, a22, a23];
+    *s3 = [a30, a31, a32, a33];
+    *sp = [ap0, ap1, ap2, ap3];
+}
+
+/// NEON `smlal`/`smlal2` (`i32 x i32 -> i64`) path for [`crate::field::prefix_contract`],
+/// register-tiled by 8 `a`-lanes and cache-blocked over `t` to prevent register spills
+/// and cache-line re-reads at large `radix` (e.g., `radix = 64`).
+pub(crate) fn prefix_contract_signed_chunk<E: Field>(
+    prefix: &[i64],
+    radix: usize,
+    w_shifted: &[[i32; 4]],
+    ch_range: std::ops::Range<usize>,
+    h: &mut crate::par::Sink<'_, E>,
+) {
+    let tail = w_shifted.len();
+    // SAFETY: NEON is mandatory on AArch64; `prefix.len() == channels * tail * radix`.
+    unsafe {
+        if radix == 8 {
+            let zero = vdupq_n_s64(0);
+            for ch in ch_range {
+                let mut s0 = [zero; 4];
+                let mut s1 = [zero; 4];
+                let mut s2 = [zero; 4];
+                let mut s3 = [zero; 4];
+                let mut sp = [zero; 4];
+                let base = prefix.as_ptr().add(ch * tail * 8);
+                prefix_accum8(
+                    base, 8, 0, w_shifted, 0..tail, &mut s0, &mut s1, &mut s2, &mut s3, &mut sp,
+                );
+                for k in 0..4 {
+                    emit_signed_vec2(s0[k], s1[k], s2[k], s3[k], sp[k], h);
+                }
+            }
+            return;
+        }
+        const T_BLOCK: usize = 128;
+        let vecs8 = radix / 8;
+        let rem = radix % 8;
+        let zero = vdupq_n_s64(0);
+        let mut s0 = vec![[zero; 4]; vecs8];
+        let mut s1 = vec![[zero; 4]; vecs8];
+        let mut s2 = vec![[zero; 4]; vecs8];
+        let mut s3 = vec![[zero; 4]; vecs8];
+        let mut sp = vec![[zero; 4]; vecs8];
+        for ch in ch_range {
+            s0.fill([zero; 4]);
+            s1.fill([zero; 4]);
+            s2.fill([zero; 4]);
+            s3.fill([zero; 4]);
+            sp.fill([zero; 4]);
+            let mut rem_s0 = [0i64; 8];
+            let mut rem_s1 = [0i64; 8];
+            let mut rem_s2 = [0i64; 8];
+            let mut rem_s3 = [0i64; 8];
+            let mut rem_sp = [0i64; 8];
+            let base = prefix.as_ptr().add(ch * tail * radix);
+            let mut t0 = 0usize;
+            while t0 < tail {
+                let t1 = (t0 + T_BLOCK).min(tail);
+                for v in 0..vecs8 {
+                    prefix_accum8(
+                        base,
+                        radix,
+                        8 * v,
+                        w_shifted,
+                        t0..t1,
+                        &mut s0[v],
+                        &mut s1[v],
+                        &mut s2[v],
+                        &mut s3[v],
+                        &mut sp[v],
+                    );
+                }
+                if rem > 0 {
+                    for (t, &ws) in w_shifted[t0..t1].iter().enumerate() {
+                        let row = &prefix[(ch * tail + t0 + t) * radix + 8 * vecs8..][..rem];
+                        for r in 0..rem {
+                            let p = row[r];
+                            rem_sp[r] += p;
+                            rem_s0[r] += i64::from(ws[0]) * p;
+                            rem_s1[r] += i64::from(ws[1]) * p;
+                            rem_s2[r] += i64::from(ws[2]) * p;
+                            rem_s3[r] += i64::from(ws[3]) * p;
+                        }
+                    }
+                }
+                t0 = t1;
+            }
+            for v in 0..vecs8 {
+                for k in 0..4 {
+                    emit_signed_vec2(s0[v][k], s1[v][k], s2[v][k], s3[v][k], sp[v][k], h);
+                }
+            }
+            for r in 0..rem {
+                emit_signed_scalar(rem_s0[r], rem_s1[r], rem_s2[r], rem_s3[r], rem_sp[r], h);
+            }
+        }
+    }
 }

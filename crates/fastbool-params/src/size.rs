@@ -12,12 +12,13 @@
 //! | [`Infeasible::CanonicalDefectNoWrap`] | `n Q0 < (q - Q0)^2` |
 //! | [`Infeasible::NoOverflow`] | `c_{i-1} d_i (tau_i - 1) <= (q-1)/2` at every stage |
 //!
-//! The first five come from the paper's proof (Section 3). The last is the
-//! hypothesis of the Lean development's no-overflow lemma, with
-//! `tau_i = 2^(L-i) (2 isqrt(C) + 1)`; the paper's clipped-energy proof does
-//! not need it, so [`SizeOptions::enforce_overflow`] can turn it off. It is
-//! the only check that depends on the radices, so the radix search takes it
-//! as a per-stage upper bound on `e_i`.
+//! The first five checks come from the earlier clipped-energy certificate
+//! (`Scalar::PAPER`) used to size the shipped `params/` files. The last is the
+//! hypothesis of the Lean development's no-overflow lemma (and the paper's
+//! Section 3), with `tau_i = 2^(L-i) (2 isqrt(C) + 1)`; the clipped-energy
+//! proof does not need it, so [`SizeOptions::enforce_overflow`] can turn it
+//! off. It is the only check that depends on the radices, so the radix search
+//! takes it as a per-stage upper bound on `e_i`.
 use crate::cap::{honest_bound_holds, joint_energy_cap, Cap};
 use crate::certify::Certificate;
 use crate::fraction::{decimal, Fraction};
@@ -363,6 +364,12 @@ impl Parameters {
         let depth = top.widths.len();
         if top.groups == 0 || depth == 0 || top.widths.contains(&0) {
             return Err(Infeasible::Certificate("empty topology".into()));
+        }
+        if self.projection_bits < crate::model::SOUNDNESS_BITS {
+            return Err(Infeasible::Certificate("projection_bits below SOUNDNESS_BITS".into()));
+        }
+        if self.honest_abort_bits < HONEST_BITS {
+            return Err(Infeasible::HonestAbortMomentBound);
         }
         if self.rho != s.rho(depth, self.rho_grid_exponent) {
             return Err(Infeasible::Mismatch("rho"));

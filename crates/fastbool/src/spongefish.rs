@@ -128,11 +128,11 @@ impl<S: ::spongefish::Transcript + ?Sized> Transcript for SpongefishTranscript<'
         self.absorb(b"challenge", &request);
         // Squeezes continue one output stream, so 32-byte blocks and then
         // single bytes give the same bytes as one squeeze of `out.len()`.
-        let mut blocks = out.chunks_exact_mut(32);
-        for block in &mut blocks {
-            block.copy_from_slice(&self.state.verifier_message::<[u8; 32]>());
+        let (blocks, remainder) = out.as_chunks_mut::<32>();
+        for block in blocks {
+            *block = self.state.verifier_message::<[u8; 32]>();
         }
-        for byte in blocks.into_remainder() {
+        for byte in remainder {
             *byte = self.state.verifier_message::<u8>();
         }
     }

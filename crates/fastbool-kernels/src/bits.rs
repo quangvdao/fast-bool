@@ -227,25 +227,34 @@ pub fn byte_columns(rows: &[u64; 8]) -> [u8; 64] {
 /// into 8 slices of `n / 8`: bit `u` of `out[t]` is `bytes[u * n / 8 + t]`.
 /// Returns `None` if a byte is not 0 or 1. `n` must be a multiple of 64.
 pub fn gather_patterns(bytes: &[u8]) -> Option<Vec<u8>> {
+    assert!(bytes.len().is_multiple_of(64), "input length must be a multiple of 64");
     let tail = bytes.len() / 8;
-    assert_eq!(tail % 8, 0, "slices must hold whole 8-byte lanes");
     let mut out = vec![0u8; tail];
-    let mut bad = 0u64;
-    let lane = |slice: usize, t: usize| {
-        let at = slice * tail + t;
-        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
-    };
-    for (t, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let t = 8 * t;
-        let mut acc = 0u64;
-        for u in 0..8 {
-            let x = lane(u, t);
-            bad |= x;
-            // Bytes are 0 or 1, so shifts by at most 7 stay inside each byte.
-            acc |= x << u;
-        }
-        chunk.copy_from_slice(&acc.to_le_bytes());
-    }
+    let bad = par::chunks_mut(
+        &mut out,
+        par::chunk_len(tail, 1 << 14, 8),
+        || 0u64,
+        |start, out| {
+            let lane = |slice: usize, t: usize| {
+                let at = slice * tail + t;
+                u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+            };
+            let mut bad = 0u64;
+            for (i, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let t = start + 8 * i;
+                let mut acc = 0u64;
+                for u in 0..8 {
+                    let x = lane(u, t);
+                    bad |= x;
+                    // Bytes are 0 or 1, so shifts by at most 7 stay inside each byte.
+                    acc |= x << u;
+                }
+                chunk.copy_from_slice(&acc.to_le_bytes());
+            }
+            bad
+        },
+        |a, b| a | b,
+    );
     (bad & 0xFEFE_FEFE_FEFE_FEFE == 0).then_some(out)
 }
 
@@ -253,8 +262,8 @@ pub fn gather_patterns(bytes: &[u8]) -> Option<Vec<u8>> {
 /// `out[t]` is `bytes[u * n / 16 + t]`, for `u < 16`. `n` must be a
 /// multiple of 128.
 pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
+    assert!(bytes.len().is_multiple_of(128), "input length must be a multiple of 128");
     let tail = bytes.len() / 16;
-    assert_eq!(tail % 8, 0, "slices must hold whole 8-byte lanes");
     let mut out = vec![0u16; tail];
     let bad = par::chunks_mut(
         &mut out,

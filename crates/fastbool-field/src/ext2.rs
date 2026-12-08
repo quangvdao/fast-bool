@@ -63,6 +63,14 @@ impl Neg for Ext2 {
     }
 }
 
+/// Unreduced sum mod `p = 2^64 - 59` returning a 64-bit representative in `[0, 2^64)`.
+/// Safe when `a < 2^64` and `b < p` (so `a + b < 2^65 - 59`, hence wrap + 59 < 2^64).
+#[inline(always)]
+fn add_u64_mod(a: u64, b: u64) -> u64 {
+    let (s, carry) = a.overflowing_add(b);
+    s.wrapping_add(if carry { 59 } else { 0 })
+}
+
 impl Mul for Ext2 {
     type Output = Self;
     #[inline]
@@ -103,10 +111,13 @@ impl Field for Ext2 {
     /// `a^2 + 2 b^2 = (a + b)(a + 2 b) - 3 a b`: two base multiplications.
     #[inline]
     fn square(self) -> Self {
-        let (a, b) = (self.c0, self.c1);
-        let ab = a * b;
+        let (a, b) = (self.c0.value(), self.c1.value());
+        let ab = Fp64::reduce_u128(u128::from(a) * u128::from(b));
         let ab2 = ab + ab;
-        Self::new((a + b) * (a + b + b) - (ab2 + ab), ab2)
+        let apb = add_u64_mod(a, b);
+        let ap2b = add_u64_mod(apb, b);
+        let prod = Fp64::reduce_u128(u128::from(apb) * u128::from(ap2b));
+        Self::new(prod - (ab2 + ab), ab2)
     }
 
     type Wide = [u128; 2];
@@ -125,21 +136,23 @@ impl Field for Ext2 {
 
     #[inline(always)]
     fn acc_product(acc: &mut Ext2Acc, x: Self, y: Self) {
-        let wide = |a: Fp64, b: Fp64| u128::from(a.value()) * u128::from(b.value());
-        acc.one.add_wide(wide(x.c0, y.c0));
-        acc.two.add_wide(wide(x.c1, y.c1));
-        acc.u.add_wide(wide(x.c0, y.c1));
-        acc.u.add_wide(wide(x.c1, y.c0));
+        // Karatsuba: 3 base products and 3 192-bit accumulator updates.
+        let (x0, x1) = (x.c0.value(), x.c1.value());
+        let (y0, y1) = (y.c0.value(), y.c1.value());
+        let xs = add_u64_mod(x0, x1);
+        let ys = add_u64_mod(y0, y1);
+        acc.prod0.add_wide(u128::from(x0) * u128::from(y0));
+        acc.two.add_wide(u128::from(x1) * u128::from(y1));
+        acc.u.add_wide(u128::from(xs) * u128::from(ys));
     }
 
     #[inline(always)]
     fn acc_square(acc: &mut Ext2Acc, x: Self) {
-        let (a, b) = (x.c0, x.c1);
-        let s = a + b;
-        acc.one
-            .add_wide(u128::from(s.value()) * u128::from((s + b).value()));
-        acc.cross
-            .add_wide(u128::from(a.value()) * u128::from(b.value()));
+        let (a, b) = (x.c0.value(), x.c1.value());
+        let s = add_u64_mod(a, b);
+        let sb = add_u64_mod(s, b);
+        acc.one.add_wide(u128::from(s) * u128::from(sb));
+        acc.cross.add_wide(u128::from(a) * u128::from(b));
     }
 
     #[inline(always)]
@@ -151,6 +164,7 @@ impl Field for Ext2 {
     #[inline(always)]
     fn acc_merge(acc: &mut Ext2Acc, other: Ext2Acc) {
         Fp64::acc_merge(&mut acc.one, other.one);
+        Fp64::acc_merge(&mut acc.prod0, other.prod0);
         Fp64::acc_merge(&mut acc.two, other.two);
         Fp64::acc_merge(&mut acc.u, other.u);
         Fp64::acc_merge(&mut acc.cross, other.cross);
@@ -159,11 +173,15 @@ impl Field for Ext2 {
     #[inline]
     fn acc_value(acc: Ext2Acc) -> Self {
         let one = acc.one.value();
+        let prod0 = acc.prod0.value();
         let two = acc.two.value();
         let u = acc.u.value();
         let cross = acc.cross.value();
         let cross2 = cross + cross;
-        Self::new(one + two + two - (cross2 + cross), u + cross2)
+        Self::new(
+            one + prod0 + two + two - (cross2 + cross),
+            u - prod0 - two + cross2,
+        )
     }
 
     #[inline(always)]
@@ -206,15 +224,19 @@ impl Field for Ext2 {
 }
 
 /// An unreduced `Ext2` sum of products: the value is
-/// `one + 2 two - 3 cross + (u + 2 cross) u`. Squares add
-/// `(a + b)(a + 2 b)` to `one` and `a b` to `cross`.
+/// `one + prod0 + 2 two - 3 cross + (u - prod0 - two + 2 cross) u`.
+/// Karatsuba products add `a0 b0` to `prod0`, `a1 b1` to `two`, and
+/// `(a0 + a1)(b0 + b1)` to `u`. Squares add `(a + b)(a + 2 b)` to `one` and
+/// `a b` to `cross`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ext2Acc {
-    /// Terms of the coordinate of 1.
+    /// Direct terms of the coordinate of 1 (squares, scaled sums, IFMA flushes).
     pub one: Fp64Acc,
-    /// Terms of `u^2 = 2`.
+    /// `a0 b0` terms of Karatsuba products.
+    pub prod0: Fp64Acc,
+    /// `a1 b1` terms of Karatsuba products (weight `2 - u`).
     pub two: Fp64Acc,
-    /// Terms of the coordinate of `u`.
+    /// Terms of the coordinate of `u` (including Karatsuba `(a0 + a1)(b0 + b1)`).
     pub u: Fp64Acc,
     /// Cross terms `a b` of squares.
     pub cross: Fp64Acc,

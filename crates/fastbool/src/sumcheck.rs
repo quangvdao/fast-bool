@@ -68,11 +68,15 @@ pub fn fold_top<E: Field>(table: &mut Vec<E>, r: E) {
 fn fold_rows<E: Field>(table: &mut Vec<E>, radix: usize, r: E) {
     let half = radix / 2;
     let rows = table.len() / radix;
+    if rows == 1 {
+        field::fold(table, r);
+        return;
+    }
     for row in 0..rows {
         for a in 0..half {
             let lo = table[row * radix + a];
             let hi = table[row * radix + half + a];
-            table[row * half + a] = lo + r * (hi - lo);
+            table[row * half + a] = E::fold_pair(lo, hi, r);
         }
     }
     table.truncate(rows * half);
@@ -226,7 +230,9 @@ impl<'a, P: Prime> Prover<'a, P> {
                     "startup did not finish before the first core".into(),
                 ));
             };
-            return Ok(field::weighted_defect_coefficients(xs, &self.c));
+            return Ok(self
+                .cached
+                .unwrap_or_else(|| field::weighted_defect_coefficients(xs, &self.c)));
         }
         let (mut c0, mut c2) = self.defect_coefficients();
         let half = self.radix / 2;
@@ -262,17 +268,29 @@ impl<'a, P: Prime> Prover<'a, P> {
         if self.done {
             return Err(Error::Input("all rounds are bound".into()));
         }
-        if self.level > 0 {
+        let was_level0 = self.level == 0;
+        if !was_level0 {
             fold_rows(&mut self.h, self.radix, r);
+            fold_rows(&mut self.c, self.radix, r);
         }
-        fold_rows(&mut self.c, self.radix, r);
         self.point.push(r);
         self.radix /= 2;
         self.skip_empty_levels();
+        self.cached = None;
+        if was_level0 {
+            if let Source::Dense(xs) = &mut self.source {
+                if !self.done {
+                    self.cached = Some(field::fold_weighted_defect(xs, &mut self.c, r));
+                } else {
+                    field::fold(xs, r);
+                    field::fold(&mut self.c, r);
+                }
+            }
+            return Ok(());
+        }
         // The next round needs the plain defect coefficients only above the
         // first core; compute them while folding when it does.
         let want_defect = !self.done && self.level > 0;
-        self.cached = None;
         match &mut self.source {
             Source::Dense(xs) => {
                 if want_defect {

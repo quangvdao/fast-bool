@@ -94,7 +94,7 @@ fn ext2_matches_bigint() {
     let mut rng = Rng(2);
     let p = big(u128::from(P64));
     let xs = samples64(&mut rng, 200);
-    for w in xs.chunks_exact(4) {
+    for w in xs.as_chunks::<4>().0 {
         let a = Ext2::new(Fp64::new(w[0]).unwrap(), Fp64::new(w[1]).unwrap());
         let b = Ext2::new(Fp64::new(w[2]).unwrap(), Fp64::new(w[3]).unwrap());
         let (a0, a1, b0, b1) = (
@@ -164,7 +164,7 @@ fn fp64_and_ext2_match_jolt_field() {
     let xs = samples64(&mut rng, 200);
     let j = |x: Fp64| JoltFp64::from_u64(x.to_canonical_u128() as u64);
     let back = |x: JoltFp64| x.to_canonical_u64();
-    for w in xs.chunks_exact(4) {
+    for w in xs.as_chunks::<4>().0 {
         let f: Vec<Fp64> = w.iter().map(|&x| Fp64::new(x).unwrap()).collect();
         assert_eq!(back(j(f[0]) * j(f[1])), (f[0] * f[1]).value());
         assert_eq!(back(j(f[0]) + j(f[1])), (f[0] + f[1]).value());
@@ -231,6 +231,14 @@ fn lazy_matches_reduced<E: Field>(values: &[E]) {
     for w in values.windows(3) {
         assert_eq!(E::fold_pair(w[0], w[1], w[2]), w[0] + w[2] * (w[1] - w[0]));
     }
+    // 4-term sums and paired differences match plain ops.
+    for w in values.windows(4) {
+        assert_eq!(E::sum4(w[0], w[1], w[2], w[3]), (w[0] + w[1]) + (w[2] + w[3]));
+        assert_eq!(
+            E::sum2_sub2(w[0], w[1], w[2], w[3]),
+            (w[0] + w[1]) - (w[2] + w[3])
+        );
+    }
     // The largest sums allowed must not overflow.
     let _ = E::from_limb_sums([u64::MAX; 4]);
 
@@ -269,7 +277,12 @@ fn lazy_accumulators_match_reduced_arithmetic() {
         .collect();
     xs.extend(std::iter::repeat_n(max64, 500));
     lazy_matches_reduced(&xs);
-    let exts: Vec<Ext2> = xs.chunks_exact(2).map(|c| Ext2::new(c[0], c[1])).collect();
+    let exts: Vec<Ext2> = xs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| Ext2::new(c[0], c[1]))
+        .collect();
     lazy_matches_reduced(&exts);
     let mut ys: Vec<Fp128> = samples128(&mut rng, 2000)
         .into_iter()

@@ -161,6 +161,19 @@ pub fn pack_bytes(bytes: &[u8]) -> Option<Vec<u64>> {
     }
 }
 
+/// See [`bits::gather_patterns`].
+pub fn gather_patterns(bytes: &[u8]) -> Option<Vec<u8>> {
+    match backend() {
+        #[cfg(target_arch = "aarch64")]
+        Backend::Neon | Backend::Sme2 => crate::neon::gather_patterns(bytes),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx512 => crate::avx512::gather_patterns(bytes),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2 => crate::avx2::gather_patterns(bytes),
+        _ => bits::gather_patterns(bytes),
+    }
+}
+
 /// See [`bits::gather_patterns16`].
 pub fn gather_patterns16(bytes: &[u8]) -> Option<Vec<u16>> {
     match backend() {
@@ -192,16 +205,45 @@ pub fn first_layer_planes(planes: &TernaryPlanes, source: &[u64], out: &mut [i64
         #[cfg(target_arch = "aarch64")]
         Backend::Sme2 if crate::sme::supports_first_layer(planes.words * 64) => {
             let sme = crate::sme::FirstLayer::new(planes);
-            first_layer_chunks(planes, source, out, &|s, o| sme.run(s, o))
+            let words = planes.words;
+            assert!(words > 0 && source.len().is_multiple_of(words));
+            let blocks = source.len() / words;
+            #[cfg(all(target_os = "macos", feature = "parallel"))]
+            if par::threads() >= 6 && blocks >= 512 {
+                sme.run_hybrid(planes, source, out);
+                return;
+            }
+            let chunk = par::chunk_len(blocks, 32, 32);
+            if chunk >= blocks {
+                sme.run(source, out);
+            } else {
+                par::column_chunks(out, planes.rows, blocks, chunk, |range, columns| {
+                    sme.run_columns(&source[range.start * words..range.end * words], columns);
+                });
+            }
         }
         #[cfg(target_arch = "aarch64")]
         Backend::Neon | Backend::Sme2 => first_layer_chunks(planes, source, out, &|s, o| {
             crate::neon::first_layer_planes(planes, s, o)
         }),
         #[cfg(target_arch = "x86_64")]
-        Backend::Avx512 => first_layer_chunks(planes, source, out, &|s, o| {
-            crate::avx512::first_layer_planes(planes, s, o)
-        }),
+        Backend::Avx512 => {
+            let words = planes.words;
+            assert!(words > 0 && source.len().is_multiple_of(words));
+            let blocks = source.len() / words;
+            let chunk = par::chunk_len(blocks, 32, 32);
+            if chunk >= blocks {
+                crate::avx512::first_layer_planes(planes, source, out);
+            } else {
+                par::column_chunks(out, planes.rows, blocks, chunk, |range, columns| {
+                    crate::avx512::first_layer_planes_columns(
+                        planes,
+                        &source[range.start * words..range.end * words],
+                        columns,
+                    );
+                });
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         Backend::Avx2 => first_layer_chunks(planes, source, out, &|s, o| {
             crate::avx2::first_layer_planes(planes, s, o)
@@ -396,6 +438,10 @@ pub fn histogram_add_u16<E: Field>(patterns: &[u16], weights: &[E], bins: &mut [
     if matches!(backend(), Backend::Avx2 | Backend::Avx512) {
         return crate::x86::histogram_add_u16(patterns, weights, bins);
     }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(backend(), Backend::Neon | Backend::Sme2) {
+        return crate::neon::histogram_add_u16(patterns, weights, bins);
+    }
     assert_eq!(patterns.len(), weights.len());
     assert!(bins.len() >= 32768);
     for (&p, &w) in patterns.iter().zip(weights) {
@@ -409,6 +455,10 @@ pub fn histogram_add_u16_direct<E: Field>(patterns: &[u16], weights: &[E], bins:
     #[cfg(target_arch = "x86_64")]
     if matches!(backend(), Backend::Avx2 | Backend::Avx512) {
         return crate::x86::histogram_add_u16_direct(patterns, weights, bins);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(backend(), Backend::Neon | Backend::Sme2) {
+        return crate::neon::histogram_add_u16_direct(patterns, weights, bins);
     }
     assert_eq!(patterns.len(), weights.len());
     assert!(bins.len() >= 32768);
@@ -464,16 +514,35 @@ pub fn pair_fold_q2_u8_block<E: Field>(
             l0s, h0s, l1s, h1s, low, left, right, xlo, xhi,
         );
     }
-    let mut a2 = E::Acc::default();
-    for i in 0..low.len() {
+    let mut a0 = E::Acc::default();
+    let mut a1 = E::Acc::default();
+    let n = low.len();
+    let mut i = 0;
+    while i + 2 <= n {
+        let v0a = left[usize::from(l0s[i])] + right[usize::from(h0s[i])];
+        let v1a = left[usize::from(l1s[i])] + right[usize::from(h1s[i])];
+        let v0b = left[usize::from(l0s[i + 1])] + right[usize::from(h0s[i + 1])];
+        let v1b = left[usize::from(l1s[i + 1])] + right[usize::from(h1s[i + 1])];
+        xlo.push(v0a);
+        xlo.push(v0b);
+        xhi.push(v1a);
+        xhi.push(v1b);
+        let da = v1a - v0a;
+        let db = v1b - v0b;
+        E::acc_product(&mut a0, low[i], da.square());
+        E::acc_product(&mut a1, low[i + 1], db.square());
+        i += 2;
+    }
+    if i < n {
         let v0 = left[usize::from(l0s[i])] + right[usize::from(h0s[i])];
         let v1 = left[usize::from(l1s[i])] + right[usize::from(h1s[i])];
         xlo.push(v0);
         xhi.push(v1);
         let diff = v1 - v0;
-        E::acc_product(&mut a2, low[i], diff.square());
+        E::acc_product(&mut a0, low[i], diff.square());
     }
-    E::acc_value(a2)
+    E::acc_merge(&mut a0, a1);
+    E::acc_value(a0)
 }
 
 /// Baseline Round 4 `s_blocks` inner block using L1D-resident 8+8 split tables
@@ -489,13 +558,123 @@ pub fn pair_q2_split16_block<E: Field>(
     if crate::avx512_ifma::enabled_for::<E>() {
         return crate::avx512_ifma::pair_q2_split16_block(ls, hs, low, t_lo, t_hi);
     }
-    let mut a2 = E::Acc::default();
-    for ((&l, &h), &w) in ls.iter().zip(hs).zip(low) {
-        let (lu, hu) = (usize::from(l), usize::from(h));
-        let d = (t_lo[hu & 0xFF] - t_lo[lu & 0xFF]) + (t_hi[hu >> 8] - t_hi[lu >> 8]);
-        E::acc_product(&mut a2, w, d.square());
+    let mut a0 = E::Acc::default();
+    let mut a1 = E::Acc::default();
+    let n = low.len();
+    let mut i = 0;
+    while i + 2 <= n {
+        let (lu0, hu0) = (usize::from(ls[i]), usize::from(hs[i]));
+        let (lu1, hu1) = (usize::from(ls[i + 1]), usize::from(hs[i + 1]));
+        let d0 = E::sum2_sub2(
+            t_lo[hu0 & 0xFF],
+            t_hi[hu0 >> 8],
+            t_lo[lu0 & 0xFF],
+            t_hi[lu0 >> 8],
+        );
+        let d1 = E::sum2_sub2(
+            t_lo[hu1 & 0xFF],
+            t_hi[hu1 >> 8],
+            t_lo[lu1 & 0xFF],
+            t_hi[lu1 >> 8],
+        );
+        E::acc_product(&mut a0, low[i], d0.square());
+        E::acc_product(&mut a1, low[i + 1], d1.square());
+        i += 2;
     }
-    E::acc_value(a2)
+    if i < n {
+        let (lu, hu) = (usize::from(ls[i]), usize::from(hs[i]));
+        let d = E::sum2_sub2(
+            t_lo[hu & 0xFF],
+            t_hi[hu >> 8],
+            t_lo[lu & 0xFF],
+            t_hi[lu >> 8],
+        );
+        E::acc_product(&mut a0, low[i], d.square());
+    }
+    E::acc_merge(&mut a0, a1);
+    E::acc_value(a0)
+}
+
+/// Baseline Round 5 `s_blocks` inner block computed directly from four 16-bit
+/// pattern slices `(l0, h0, l1, h1)` using 8+8 split tables `(l_lo, l_hi, r_lo, r_hi)`
+/// without materializing the Round-4 dense table.
+#[allow(clippy::too_many_arguments)]
+pub fn pair2_q2_split16_block<E: Field>(
+    l0s: &[u16],
+    h0s: &[u16],
+    l1s: &[u16],
+    h1s: &[u16],
+    low: &[E],
+    l_lo: &[E; 256],
+    l_hi: &[E; 256],
+    r_lo: &[E; 256],
+    r_hi: &[E; 256],
+) -> E {
+    let mut a0 = E::Acc::default();
+    let mut a1 = E::Acc::default();
+    let n = low.len();
+    let mut i = 0;
+    while i + 2 <= n {
+        let (l0a, h0a, l1a, h1a) = (
+            usize::from(l0s[i]),
+            usize::from(h0s[i]),
+            usize::from(l1s[i]),
+            usize::from(h1s[i]),
+        );
+        let (l0b, h0b, l1b, h1b) = (
+            usize::from(l0s[i + 1]),
+            usize::from(h0s[i + 1]),
+            usize::from(l1s[i + 1]),
+            usize::from(h1s[i + 1]),
+        );
+        let da = E::sum2_sub2(
+            l_lo[l1a & 0xFF],
+            l_hi[l1a >> 8],
+            l_lo[l0a & 0xFF],
+            l_hi[l0a >> 8],
+        ) + E::sum2_sub2(
+            r_lo[h1a & 0xFF],
+            r_hi[h1a >> 8],
+            r_lo[h0a & 0xFF],
+            r_hi[h0a >> 8],
+        );
+        let db = E::sum2_sub2(
+            l_lo[l1b & 0xFF],
+            l_hi[l1b >> 8],
+            l_lo[l0b & 0xFF],
+            l_hi[l0b >> 8],
+        ) + E::sum2_sub2(
+            r_lo[h1b & 0xFF],
+            r_hi[h1b >> 8],
+            r_lo[h0b & 0xFF],
+            r_hi[h0b >> 8],
+        );
+        E::acc_product(&mut a0, low[i], da.square());
+        E::acc_product(&mut a1, low[i + 1], db.square());
+        i += 2;
+    }
+    if i < n {
+        let (l0, h0, l1, h1) = (
+            usize::from(l0s[i]),
+            usize::from(h0s[i]),
+            usize::from(l1s[i]),
+            usize::from(h1s[i]),
+        );
+        let d = E::sum2_sub2(
+            l_lo[l1 & 0xFF],
+            l_hi[l1 >> 8],
+            l_lo[l0 & 0xFF],
+            l_hi[l0 >> 8],
+        ) + E::sum2_sub2(
+            r_lo[h1 & 0xFF],
+            r_hi[h1 >> 8],
+            r_lo[h0 & 0xFF],
+            r_hi[h0 >> 8],
+        );
+        E::acc_product(&mut a0, low[i], d.square());
+    }
+    E::acc_merge(&mut a0, a1);
+    E::acc_value(a0)
 }
 
 /// Fused Baseline Round 4->5 `xs` materialization + Round 5 `eq_q2` inner
@@ -520,16 +699,59 @@ pub fn pair_fold_q2_split16_block<E: Field>(
             l0s, h0s, l1s, h1s, low, l_lo, l_hi, r_lo, r_hi, xlo, xhi,
         );
     }
-    let mut a2 = E::Acc::default();
-    for i in 0..low.len() {
+    let mut a0 = E::Acc::default();
+    let mut a1 = E::Acc::default();
+    let n = low.len();
+    let mut i = 0;
+    while i + 2 <= n {
+        let (l0a, h0a) = (usize::from(l0s[i]), usize::from(h0s[i]));
+        let (l1a, h1a) = (usize::from(l1s[i]), usize::from(h1s[i]));
+        let (l0b, h0b) = (usize::from(l0s[i + 1]), usize::from(h0s[i + 1]));
+        let (l1b, h1b) = (usize::from(l1s[i + 1]), usize::from(h1s[i + 1]));
+        let v0a = E::sum4(
+            l_lo[l0a & 0xFF],
+            l_hi[l0a >> 8],
+            r_lo[h0a & 0xFF],
+            r_hi[h0a >> 8],
+        );
+        let v1a = E::sum4(
+            l_lo[l1a & 0xFF],
+            l_hi[l1a >> 8],
+            r_lo[h1a & 0xFF],
+            r_hi[h1a >> 8],
+        );
+        let v0b = E::sum4(
+            l_lo[l0b & 0xFF],
+            l_hi[l0b >> 8],
+            r_lo[h0b & 0xFF],
+            r_hi[h0b >> 8],
+        );
+        let v1b = E::sum4(
+            l_lo[l1b & 0xFF],
+            l_hi[l1b >> 8],
+            r_lo[h1b & 0xFF],
+            r_hi[h1b >> 8],
+        );
+        xlo.push(v0a);
+        xlo.push(v0b);
+        xhi.push(v1a);
+        xhi.push(v1b);
+        let da = v1a - v0a;
+        let db = v1b - v0b;
+        E::acc_product(&mut a0, low[i], da.square());
+        E::acc_product(&mut a1, low[i + 1], db.square());
+        i += 2;
+    }
+    if i < n {
         let (l0, h0) = (usize::from(l0s[i]), usize::from(h0s[i]));
         let (l1, h1) = (usize::from(l1s[i]), usize::from(h1s[i]));
-        let v0 = (l_lo[l0 & 0xFF] + l_hi[l0 >> 8]) + (r_lo[h0 & 0xFF] + r_hi[h0 >> 8]);
-        let v1 = (l_lo[l1 & 0xFF] + l_hi[l1 >> 8]) + (r_lo[h1 & 0xFF] + r_hi[h1 >> 8]);
+        let v0 = E::sum4(l_lo[l0 & 0xFF], l_hi[l0 >> 8], r_lo[h0 & 0xFF], r_hi[h0 >> 8]);
+        let v1 = E::sum4(l_lo[l1 & 0xFF], l_hi[l1 >> 8], r_lo[h1 & 0xFF], r_hi[h1 >> 8]);
         xlo.push(v0);
         xhi.push(v1);
         let diff = v1 - v0;
-        E::acc_product(&mut a2, low[i], diff.square());
+        E::acc_product(&mut a0, low[i], diff.square());
     }
-    E::acc_value(a2)
+    E::acc_merge(&mut a0, a1);
+    E::acc_value(a0)
 }

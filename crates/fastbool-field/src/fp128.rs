@@ -242,6 +242,24 @@ impl Field for Fp128 {
         Self::reduce_u128(wide.lo) + Self::reduce_u128(u128::from(wide.carries) * u128::from(C))
     }
 
+    #[inline(always)]
+    fn sum4(a: Self, b: Self, c: Self, d: Self) -> Self {
+        let (s01, c01) = join(a.0).overflowing_add(join(b.0));
+        let (s23, c23) = join(c.0).overflowing_add(join(d.0));
+        let (s, c4) = s01.overflowing_add(s23);
+        let carry = u64::from(c01) + u64::from(c23) + u64::from(c4);
+        Self(Self::fold2_small(s as u64, (s >> 64) as u64, carry))
+    }
+
+    #[inline(always)]
+    fn sum2_sub2(a: Self, b: Self, c: Self, d: Self) -> Self {
+        let (s01, c01) = join(a.0).overflowing_add(join(b.0));
+        let (s23, c23) = (MODULUS - join(c.0)).overflowing_add(MODULUS - join(d.0));
+        let (s, c4) = s01.overflowing_add(s23);
+        let carry = u64::from(c01) + u64::from(c23) + u64::from(c4);
+        Self(Self::fold2_small(s as u64, (s >> 64) as u64, carry))
+    }
+
     #[inline]
     fn square(self) -> Self {
         let [r0, r1, r2, r3] = Self::square_wide(self.0);

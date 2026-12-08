@@ -391,14 +391,26 @@ impl Certificate {
         Scalar::from_record(&self.scalar)
     }
 
-    /// Recheck the stored integers without recomputing the CDF: the hash of
-    /// the inputs, `rho = a^L r^e`, the denominator `2^(mass_bits L)`,
-    /// `failure^g 2^bits <= den^g` and `next^g 2^bits > den^g`.
+    /// Recheck the stored inequalities without recomputing the CDF: the scalar
+    /// is [`Scalar::PAPER`], `projection_bits >= SOUNDNESS_BITS`, the hash
+    /// matches the inputs, `rho = a^L r^e`, the denominator is
+    /// `2^(mass_bits L)`, `failure^g 2^bits <= den^g` and
+    /// `next^g 2^bits > den^g`.
+    ///
+    /// Callers accepting untrusted certificates must call
+    /// [`Certificate::recompute_matches`] to verify that `failure_numerator`
+    /// actually equals the lower-tail CDF at `rho_grid_exponent`.
     pub fn check(&self) -> Result<(), CertifyError> {
         let bad = |m: &str| Err(CertifyError::Invalid(m.to_string()));
         let Some(s) = self.scalar() else { return bad("unknown scalar") };
+        if s != Scalar::PAPER {
+            return Err(CertifyError::UncertifiedScalar);
+        }
         if !self.certified || self.schema != CERTIFICATE_SCHEMA {
             return bad("schema");
+        }
+        if self.projection_bits < SOUNDNESS_BITS {
+            return bad("projection_bits below SOUNDNESS_BITS");
         }
         if self.hash != short_hash(&certificate_inputs(&self.topology, &s, self.projection_bits)) {
             return bad("hash does not match the inputs");
@@ -421,8 +433,10 @@ impl Certificate {
         Ok(())
     }
 
-    /// Recompute the certificate and compare every exact field.
+    /// Check the certificate metadata and inequalities, then recompute the
+    /// exact lower-tail CDF and compare every exact field.
     pub fn recompute_matches(&self) -> Result<(), CertifyError> {
+        self.check()?;
         let fresh = Certifier::paper().certify(&self.topology, self.projection_bits)?;
         let same = fresh.rho_grid_exponent == self.rho_grid_exponent
             && fresh.rho == self.rho

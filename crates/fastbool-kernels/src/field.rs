@@ -209,21 +209,43 @@ pub fn fold_defect<E: Field>(xs: &mut Vec<E>, r: E) -> (E, E) {
             if crate::avx512_ifma::enabled_for::<E>() {
                 return crate::avx512_ifma::fold_defect_chunk(a, b, c, d, r);
             }
-            let mut squares = E::Acc::default();
+            let mut sq0 = E::Acc::default();
+            let mut sq1 = E::Acc::default();
             let mut linear = E::Wide::default();
-            let mut deltas = E::Acc::default();
-            for i in 0..n {
+            let mut dl0 = E::Acc::default();
+            let mut dl1 = E::Acc::default();
+            let mut i = 0;
+            while i + 2 <= n {
+                let left0 = E::fold_pair(a[i], c[i], r);
+                let right0 = E::fold_pair(b[i], d[i], r);
+                let left1 = E::fold_pair(a[i + 1], c[i + 1], r);
+                let right1 = E::fold_pair(b[i + 1], d[i + 1], r);
+                a[i] = left0;
+                b[i] = right0;
+                a[i + 1] = left1;
+                b[i + 1] = right1;
+                E::acc_square(&mut sq0, left0);
+                E::acc_square(&mut sq1, left1);
+                E::wide_add(&mut linear, left0);
+                E::wide_add(&mut linear, left1);
+                E::acc_square(&mut dl0, right0 - left0);
+                E::acc_square(&mut dl1, right1 - left1);
+                i += 2;
+            }
+            if i < n {
                 let left = E::fold_pair(a[i], c[i], r);
                 let right = E::fold_pair(b[i], d[i], r);
                 a[i] = left;
                 b[i] = right;
-                E::acc_square(&mut squares, left);
+                E::acc_square(&mut sq0, left);
                 E::wide_add(&mut linear, left);
-                E::acc_square(&mut deltas, right - left);
+                E::acc_square(&mut dl0, right - left);
             }
+            E::acc_merge(&mut sq0, sq1);
+            E::acc_merge(&mut dl0, dl1);
             (
-                E::acc_value(squares) - E::wide_value(linear),
-                E::acc_value(deltas),
+                E::acc_value(sq0) - E::wide_value(linear),
+                E::acc_value(dl0),
             )
         },
         add_pair,
@@ -334,12 +356,22 @@ pub fn eq_weighted_q2_blocks<E: Field>(xs: &[E], high: &[E], low: &[E], blocks: 
                     sums[b] += high[u] * crate::avx512_ifma::eq_q2_block(xs_lo, xs_hi, low);
                     continue;
                 }
-                let mut a2 = E::Acc::default();
-                for ((&x, &y), &w) in xs_lo.iter().zip(xs_hi).zip(low) {
-                    let d = y - x;
-                    E::acc_product(&mut a2, w, d.square());
+                let mut a0 = E::Acc::default();
+                let mut a1 = E::Acc::default();
+                let mut i = 0;
+                while i + 2 <= block {
+                    let d0 = xs_hi[i] - xs_lo[i];
+                    let d1 = xs_hi[i + 1] - xs_lo[i + 1];
+                    E::acc_product(&mut a0, low[i], d0.square());
+                    E::acc_product(&mut a1, low[i + 1], d1.square());
+                    i += 2;
                 }
-                sums[b] += high[u] * E::acc_value(a2);
+                if i < block {
+                    let d = xs_hi[i] - xs_lo[i];
+                    E::acc_product(&mut a0, low[i], d.square());
+                }
+                E::acc_merge(&mut a0, a1);
+                sums[b] += high[u] * E::acc_value(a0);
             }
             sums
         },
@@ -404,16 +436,34 @@ pub fn fold_eq_weighted_q2_blocks<E: Field>(
                         * crate::avx512_ifma::fold_eq_q2_block(aa, bb, cc, dd, low, r);
                     continue;
                 }
-                let mut a2 = E::Acc::default();
-                for i in 0..block {
+                let mut a0 = E::Acc::default();
+                let mut a1 = E::Acc::default();
+                let mut i = 0;
+                while i + 2 <= block {
+                    let l0 = E::fold_pair(aa[i], cc[i], r);
+                    let r0 = E::fold_pair(bb[i], dd[i], r);
+                    let l1 = E::fold_pair(aa[i + 1], cc[i + 1], r);
+                    let r1 = E::fold_pair(bb[i + 1], dd[i + 1], r);
+                    aa[i] = l0;
+                    bb[i] = r0;
+                    aa[i + 1] = l1;
+                    bb[i + 1] = r1;
+                    let d0 = r0 - l0;
+                    let d1 = r1 - l1;
+                    E::acc_product(&mut a0, low[i], d0.square());
+                    E::acc_product(&mut a1, low[i + 1], d1.square());
+                    i += 2;
+                }
+                if i < block {
                     let left = E::fold_pair(aa[i], cc[i], r);
                     let right = E::fold_pair(bb[i], dd[i], r);
                     aa[i] = left;
                     bb[i] = right;
                     let diff = right - left;
-                    E::acc_product(&mut a2, low[i], diff.square());
+                    E::acc_product(&mut a0, low[i], diff.square());
                 }
-                sums[blk] += high[u] * E::acc_value(a2);
+                E::acc_merge(&mut a0, a1);
+                sums[blk] += high[u] * E::acc_value(a0);
             }
             sums
         },
@@ -474,20 +524,42 @@ pub fn fold_eq_weighted_defect<E: Field>(
                         q[2] += outer * s2;
                         continue;
                     }
-                    let mut a0 = E::Acc::default();
-                    let mut a2 = E::Acc::default();
-                    for i in 0..block {
+                    let mut a0a = E::Acc::default();
+                    let mut a0b = E::Acc::default();
+                    let mut a2a = E::Acc::default();
+                    let mut a2b = E::Acc::default();
+                    let mut i = 0;
+                    while i + 2 <= block {
+                        let l0 = E::fold_pair(aa[i], cc[i], r);
+                        let r0 = E::fold_pair(bb[i], dd[i], r);
+                        let l1 = E::fold_pair(aa[i + 1], cc[i + 1], r);
+                        let r1 = E::fold_pair(bb[i + 1], dd[i + 1], r);
+                        aa[i] = l0;
+                        bb[i] = r0;
+                        aa[i + 1] = l1;
+                        bb[i + 1] = r1;
+                        let d0 = r0 - l0;
+                        let d1 = r1 - l1;
+                        E::acc_product(&mut a0a, low[i], l0.square() - l0);
+                        E::acc_product(&mut a0b, low[i + 1], l1.square() - l1);
+                        E::acc_product(&mut a2a, low[i], d0.square());
+                        E::acc_product(&mut a2b, low[i + 1], d1.square());
+                        i += 2;
+                    }
+                    if i < block {
                         let left = E::fold_pair(aa[i], cc[i], r);
                         let right = E::fold_pair(bb[i], dd[i], r);
                         aa[i] = left;
                         bb[i] = right;
                         let diff = right - left;
-                        E::acc_product(&mut a0, low[i], left.square() - left);
-                        E::acc_product(&mut a2, low[i], diff.square());
+                        E::acc_product(&mut a0a, low[i], left.square() - left);
+                        E::acc_product(&mut a2a, low[i], diff.square());
                     }
+                    E::acc_merge(&mut a0a, a0b);
+                    E::acc_merge(&mut a2a, a2b);
                     let outer = high[u];
-                    q[0] += outer * E::acc_value(a0);
-                    q[2] += outer * E::acc_value(a2);
+                    q[0] += outer * E::acc_value(a0a);
+                    q[2] += outer * E::acc_value(a2a);
                 } else {
                     let mut a0 = E::Acc::default();
                     let mut a1 = E::Acc::default();
@@ -535,22 +607,171 @@ pub fn weighted_defect_coefficients<E: Field>(xs: &[E], c: &[E]) -> (E, E) {
                     &c[range.start + half..range.end + half],
                 );
             }
-            let mut c0 = E::Acc::default();
+            let mut c0_a = E::Acc::default();
+            let mut c0_b = E::Acc::default();
             let mut linear = E::Wide::default();
-            let mut c2 = E::Acc::default();
-            for a in range {
+            let mut c2_a = E::Acc::default();
+            let mut c2_b = E::Acc::default();
+            let mut a = range.start;
+            while a + 2 <= range.end {
+                let x0 = xs[a];
+                let x1 = xs[a + 1];
+                let dx0 = xs[a + half] - x0;
+                let dx1 = xs[a + 1 + half] - x1;
+                let ca0 = c[a];
+                let ca1 = c[a + 1];
+                let dc0 = c[a + half] - ca0;
+                let dc1 = c[a + 1 + half] - ca1;
+                E::acc_product(&mut c0_a, x0, x0 + ca0);
+                E::acc_product(&mut c0_b, x1, x1 + ca1);
+                E::wide_add(&mut linear, x0);
+                E::wide_add(&mut linear, x1);
+                E::acc_product(&mut c2_a, dx0, dx0 + dc0);
+                E::acc_product(&mut c2_b, dx1, dx1 + dc1);
+                a += 2;
+            }
+            if a < range.end {
                 let x = xs[a];
                 let dx = xs[a + half] - x;
                 let dc = c[a + half] - c[a];
-                E::acc_square(&mut c0, x);
-                E::acc_product(&mut c0, x, c[a]);
+                E::acc_product(&mut c0_a, x, x + c[a]);
                 E::wide_add(&mut linear, x);
-                E::acc_square(&mut c2, dx);
-                E::acc_product(&mut c2, dx, dc);
+                E::acc_product(&mut c2_a, dx, dx + dc);
             }
-            (E::acc_value(c0) - E::wide_value(linear), E::acc_value(c2))
+            E::acc_merge(&mut c0_a, c0_b);
+            E::acc_merge(&mut c2_a, c2_b);
+            (
+                E::acc_value(c0_a) - E::wide_value(linear),
+                E::acc_value(c2_a),
+            )
         },
         add_pair,
+    )
+}
+
+/// Fused [`fold`] of both `xs` and `c` followed by [`weighted_defect_coefficients`]
+/// of the folded tables, in one pass.
+pub fn fold_weighted_defect<E: Field>(xs: &mut Vec<E>, c: &mut Vec<E>, r: E) -> (E, E) {
+    assert_eq!(xs.len(), c.len());
+    if xs.len() < 4 || !xs.len().is_multiple_of(4) {
+        fold(xs, r);
+        fold(c, r);
+        return weighted_defect_coefficients(xs, c);
+    }
+    let quarter = xs.len() / 4;
+    let (x_low, x_high) = xs.split_at_mut(2 * quarter);
+    let (xa, xb) = x_low.split_at_mut(quarter);
+    let (xc, xd) = x_high.split_at(quarter);
+    let (c_low, c_high) = c.split_at_mut(2 * quarter);
+    let (ca, cb) = c_low.split_at_mut(quarter);
+    let (cc, cd) = c_high.split_at(quarter);
+    let chunk = par::chunk_len(quarter, MIN_CHUNK, 1);
+    let coeff = par::zip4_chunks_mut(
+        xa,
+        xb,
+        ca,
+        cb,
+        chunk,
+        || (E::ZERO, E::ZERO),
+        |start, xa_c, xb_c, ca_c, cb_c| {
+            let len = xa_c.len();
+            fold_weighted_defect_chunk(
+                xa_c,
+                xb_c,
+                &xc[start..start + len],
+                &xd[start..start + len],
+                ca_c,
+                cb_c,
+                &cc[start..start + len],
+                &cd[start..start + len],
+                r,
+            )
+        },
+        add_pair,
+    );
+    xs.truncate(2 * quarter);
+    c.truncate(2 * quarter);
+    coeff
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_weighted_defect_chunk<E: Field>(
+    xa: &mut [E],
+    xb: &mut [E],
+    xc: &[E],
+    xd: &[E],
+    ca: &mut [E],
+    cb: &mut [E],
+    cc: &[E],
+    cd: &[E],
+    r: E,
+) -> (E, E) {
+    let n = xa.len();
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx512_ifma::enabled_for::<E>() {
+        crate::avx512_ifma::fold_slice(xa, xc, r);
+        crate::avx512_ifma::fold_slice(xb, xd, r);
+        crate::avx512_ifma::fold_slice(ca, cc, r);
+        crate::avx512_ifma::fold_slice(cb, cd, r);
+        return crate::avx512_ifma::weighted_defect_chunk(xa, xb, ca, cb);
+    }
+    let mut c0_a = E::Acc::default();
+    let mut c0_b = E::Acc::default();
+    let mut linear = E::Wide::default();
+    let mut c2_a = E::Acc::default();
+    let mut c2_b = E::Acc::default();
+    let mut i = 0;
+    while i + 2 <= n {
+        let xl0 = E::fold_pair(xa[i], xc[i], r);
+        let xr0 = E::fold_pair(xb[i], xd[i], r);
+        let cl0 = E::fold_pair(ca[i], cc[i], r);
+        let cr0 = E::fold_pair(cb[i], cd[i], r);
+        xa[i] = xl0;
+        xb[i] = xr0;
+        ca[i] = cl0;
+        cb[i] = cr0;
+
+        let xl1 = E::fold_pair(xa[i + 1], xc[i + 1], r);
+        let xr1 = E::fold_pair(xb[i + 1], xd[i + 1], r);
+        let cl1 = E::fold_pair(ca[i + 1], cc[i + 1], r);
+        let cr1 = E::fold_pair(cb[i + 1], cd[i + 1], r);
+        xa[i + 1] = xl1;
+        xb[i + 1] = xr1;
+        ca[i + 1] = cl1;
+        cb[i + 1] = cr1;
+
+        let dx0 = xr0 - xl0;
+        let dc0 = cr0 - cl0;
+        let dx1 = xr1 - xl1;
+        let dc1 = cr1 - cl1;
+        E::acc_product(&mut c0_a, xl0, xl0 + cl0);
+        E::acc_product(&mut c0_b, xl1, xl1 + cl1);
+        E::wide_add(&mut linear, xl0);
+        E::wide_add(&mut linear, xl1);
+        E::acc_product(&mut c2_a, dx0, dx0 + dc0);
+        E::acc_product(&mut c2_b, dx1, dx1 + dc1);
+        i += 2;
+    }
+    if i < n {
+        let xl = E::fold_pair(xa[i], xc[i], r);
+        let xr = E::fold_pair(xb[i], xd[i], r);
+        let cl = E::fold_pair(ca[i], cc[i], r);
+        let cr = E::fold_pair(cb[i], cd[i], r);
+        xa[i] = xl;
+        xb[i] = xr;
+        ca[i] = cl;
+        cb[i] = cr;
+        let dx = xr - xl;
+        let dc = cr - cl;
+        E::acc_product(&mut c0_a, xl, xl + cl);
+        E::wide_add(&mut linear, xl);
+        E::acc_product(&mut c2_a, dx, dx + dc);
+    }
+    E::acc_merge(&mut c0_a, c0_b);
+    E::acc_merge(&mut c2_a, c2_b);
+    (
+        E::acc_value(c0_a) - E::wide_value(linear),
+        E::acc_value(c2_a),
     )
 }
 
@@ -583,29 +804,15 @@ const SELECTOR_DECODE: [u8; 256] = {
     t
 };
 
-/// Contract a boundary through a core given by its selector bytes.
-///
-/// `bytes` is laid out `[group][block][input][address]` (see
-/// [`crate::planes`]) and `boundary` `[group][output]`. Returns
-/// `v[(g * c_in + i) * radix + a] = sum_o boundary[g][o] coeff(g, o, i,
-/// a)`, or, with `sum_groups`, `v[i * radix + a]` summed over groups.
-///
-/// Each block of four outputs gets an 81-entry table of the signed sums of
-/// its four boundary values, indexed by the base-3 digits of a selector,
-/// so each byte costs one lookup and one unreduced addition.
-pub fn contract_selectors<E: Field>(
-    bytes: &[u8],
+/// Build direct 256-entry `[u32; 4]` selector LUTs (4 KiB per block) from `boundary`.
+fn selector_limb_luts<E: Field>(
     groups: usize,
     c_out: usize,
-    c_in: usize,
-    radix: usize,
     boundary: &[E],
-    sum_groups: bool,
-) -> Vec<E> {
+) -> Vec<[[u32; 4]; 256]> {
     let blocks = c_out.div_ceil(4);
-    assert_eq!(bytes.len(), groups * blocks * c_in * radix);
     assert_eq!(boundary.len(), groups * c_out);
-    let luts: Vec<[E; 81]> = (0..groups * blocks)
+    (0..groups * blocks)
         .map(|gb| {
             let (g, block) = (gb / blocks, gb % blocks);
             let b: [E; 4] = std::array::from_fn(|j| {
@@ -617,49 +824,159 @@ pub fn contract_selectors<E: Field>(
                 }
             });
             // Incremental base-3 table: 80 additions/subtractions, zero divisions.
-            let mut lut = [E::ZERO; 81];
+            let mut lut81 = [E::ZERO; 81];
             let mut stride = 1usize;
             for &bj in &b {
                 for k in 0..stride {
-                    let v = lut[k];
-                    lut[stride + k] = v;
-                    lut[2 * stride + k] = v + bj;
-                    lut[k] = v - bj;
+                    let v = lut81[k];
+                    lut81[stride + k] = v;
+                    lut81[2 * stride + k] = v + bj;
+                    lut81[k] = v - bj;
                 }
                 stride *= 3;
             }
-            lut
+            let limbs81: [[u32; 4]; 81] = lut81.map(E::to_limbs);
+            std::array::from_fn(|byte| limbs81[usize::from(SELECTOR_DECODE[byte])])
         })
-        .collect();
+        .collect()
+}
+
+/// Accumulate `lut[row[k]]` limbs into `acc[k]` (`k < len`).
+#[inline]
+fn accum_selector_limb_tile(acc: &mut [[u64; 4]], row: &[u8], lut: &[[u32; 4]; 256]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::neon::accum_selector_limb_tile(acc, row, lut);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(
+        crate::dispatch::backend(),
+        crate::Backend::Avx2 | crate::Backend::Avx512
+    ) {
+        crate::avx2::accum_selector_limb_tile(acc, row, lut);
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (w, &byte) in acc.iter_mut().zip(row) {
+        let l = lut[usize::from(byte)];
+        w[0] += u64::from(l[0]);
+        w[1] += u64::from(l[1]);
+        w[2] += u64::from(l[2]);
+        w[3] += u64::from(l[3]);
+    }
+}
+
+/// Contract a boundary through a core given by its selector bytes.
+///
+/// `bytes` is laid out `[group][block][input][address]` (see
+/// [`crate::planes`]) and `boundary` `[group][output]`. Returns
+/// `v[(g * c_in + i) * radix + a] = sum_o boundary[g][o] coeff(g, o, i,
+/// a)`, or, with `sum_groups`, `v[i * radix + a]` summed over groups.
+///
+/// Each block of four outputs gets a direct 256-entry `[u32; 4]` table of
+/// the signed sums of its four boundary values, so each selector byte costs
+/// one L1D lookup and four 64-bit limb additions with no decode indirection.
+pub fn contract_selectors<E: Field>(
+    bytes: &[u8],
+    groups: usize,
+    c_out: usize,
+    c_in: usize,
+    radix: usize,
+    boundary: &[E],
+    sum_groups: bool,
+) -> Vec<E> {
+    let blocks = c_out.div_ceil(4);
+    assert_eq!(bytes.len(), groups * blocks * c_in * radix);
+    let luts = selector_limb_luts(groups, c_out, boundary);
     let out_groups = if sum_groups { 1 } else { groups };
-    // Input channel and address are consecutive axes in both layouts.
-    // Tile their product so small-radix cores also get long inner loops.
     let width = c_in * radix;
+    const TILE: usize = 256;
+    if sum_groups && width >= 4096 && par::threads() > 1 {
+        let chunk = par::chunk_len(width, 2048, TILE);
+        return par::collect(width, chunk, |range, sink| {
+            let mut acc = vec![[0u64; 4]; TILE];
+            let mut pos = range.start;
+            while pos < range.end {
+                let len = TILE.min(range.end - pos);
+                let slice = &mut acc[..len];
+                slice.fill([0u64; 4]);
+                for gb in 0..groups * blocks {
+                    let row = &bytes[gb * width + pos..][..len];
+                    accum_selector_limb_tile(slice, row, &luts[gb]);
+                }
+                for &limbs in slice.iter() {
+                    sink.push(E::from_limb_sums(limbs));
+                }
+                pos += len;
+            }
+        });
+    }
     let mut out = vec![E::ZERO; out_groups * width];
-    const TILE: usize = 512;
-    let mut wide = vec![E::Wide::default(); TILE.min(width)];
+    let mut acc = vec![[0u64; 4]; TILE.min(width)];
     for og in 0..out_groups {
-        let group_range = if sum_groups { 0..groups } else { og..og + 1 };
+        let gb_range = if sum_groups {
+            0..groups * blocks
+        } else {
+            og * blocks..(og + 1) * blocks
+        };
         for start in (0..width).step_by(TILE) {
             let len = TILE.min(width - start);
-            let acc = &mut wide[..len];
-            acc.fill(E::Wide::default());
-            for g in group_range.clone() {
-                for block in 0..blocks {
-                    let lut = &luts[g * blocks + block];
-                    let row = &bytes[(g * blocks + block) * width + start..][..len];
-                    for (w, &byte) in acc.iter_mut().zip(row) {
-                        E::wide_add(w, lut[SELECTOR_DECODE[byte as usize] as usize]);
-                    }
-                }
+            let slice = &mut acc[..len];
+            slice.fill([0u64; 4]);
+            for gb in gb_range.clone() {
+                let row = &bytes[gb * width + start..][..len];
+                accum_selector_limb_tile(slice, row, &luts[gb]);
             }
             let dst = &mut out[og * width + start..][..len];
-            for (d, &w) in dst.iter_mut().zip(acc.iter()) {
-                *d = E::wide_value(w);
+            for (d, &limbs) in dst.iter_mut().zip(slice.iter()) {
+                *d = E::from_limb_sums(limbs);
             }
         }
     }
     out
+}
+
+/// Contract a first core (`c_in = 1`, `sum_groups = true`) and immediately
+/// evaluate its inner product with split equality weights `eq_hi * eq_lo`,
+/// avoiding allocation of the `radix`-length vector and sequential `fold_all`.
+pub fn contract_selectors_dot<E: Field>(
+    bytes: &[u8],
+    groups: usize,
+    c_out: usize,
+    radix: usize,
+    boundary: &[E],
+    eq_hi: &[E],
+    eq_lo: &[E],
+) -> E {
+    let blocks = c_out.div_ceil(4);
+    assert_eq!(bytes.len(), groups * blocks * radix);
+    assert_eq!(eq_hi.len() * eq_lo.len(), radix);
+    let luts = selector_limb_luts(groups, c_out, boundary);
+    let tile = eq_lo.len();
+    let run_range = |range: Range<usize>| {
+        let mut acc = vec![[0u64; 4]; tile];
+        let mut total = E::ZERO;
+        for hi_idx in range {
+            let start = hi_idx * tile;
+            acc.fill([0u64; 4]);
+            for gb in 0..groups * blocks {
+                let row = &bytes[gb * radix + start..][..tile];
+                accum_selector_limb_tile(&mut acc, row, &luts[gb]);
+            }
+            let mut dot_acc = E::Acc::default();
+            for (&limbs, &wlo) in acc.iter().zip(eq_lo) {
+                E::acc_product(&mut dot_acc, wlo, E::from_limb_sums(limbs));
+            }
+            total += eq_hi[hi_idx] * E::acc_value(dot_acc);
+        }
+        total
+    };
+    if radix >= 4096 && eq_hi.len() > 1 && par::threads() > 1 {
+        let chunk = par::chunk_len(eq_hi.len(), 2048usize.div_ceil(tile).max(1), 1);
+        par::map_reduce(eq_hi.len(), chunk, || E::ZERO, run_range, |a, b| a + b)
+    } else {
+        run_range(0..eq_hi.len())
+    }
 }
 
 /// Contract an integer prefix laid out `[channel][tail][a]` with weights
@@ -713,6 +1030,21 @@ pub fn prefix_contract<F: PrimeField, E: ExtensionField<F>>(
         if crate::dispatch::backend() == crate::Backend::Avx2 {
             return par::collect(channels * radix, chunk, |range, h| {
                 crate::avx2::prefix_contract_signed_chunk(
+                    prefix,
+                    radix,
+                    &w_shifted,
+                    range.start / radix..range.end / radix,
+                    h,
+                );
+            });
+        }
+        #[cfg(target_arch = "aarch64")]
+        if matches!(
+            crate::dispatch::backend(),
+            crate::Backend::Neon | crate::Backend::Sme2
+        ) {
+            return par::collect(channels * radix, chunk, |range, h| {
+                crate::neon::prefix_contract_signed_chunk(
                     prefix,
                     radix,
                     &w_shifted,
@@ -901,12 +1233,12 @@ fn dense_layer_i16_tiled(
                 let c_group = &c_mat[g * c_out * k..];
                 let mut rem = range.start;
                 while rem + 4 <= range.end {
-                    for r in 0..4 {
-                        let dst_row = &mut x_tile[r * k..][..k];
-                        for i in 0..c_in {
-                            let src =
-                                &input[(g * c_in + i) * remaining + (rem + r) * radix..][..radix];
-                            for (d, &x) in dst_row[i * radix..][..radix].iter_mut().zip(src) {
+                    for i in 0..c_in {
+                        let base = (g * c_in + i) * remaining + rem * radix;
+                        for r in 0..4 {
+                            let src = &input[base + r * radix..][..radix];
+                            let dst = &mut x_tile[r * k + i * radix..][..radix];
+                            for (d, &x) in dst.iter_mut().zip(src) {
                                 *d = x as i16;
                             }
                         }

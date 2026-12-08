@@ -236,18 +236,28 @@ pub fn hamming_round<F: PrimeField, E: ExtensionField<F>>(table: &[u64], weights
     let b = weights.len();
     let slices = 2 * b;
     assert_eq!(table.len(), slices * slices);
-    let d = |u: usize, v: usize| F::from_u64(table[u * slices + v]);
-    let (mut c0, mut c2) = (E::ZERO, E::ZERO);
+    let mut c0 = E::ZERO;
+    let mut c2 = E::ZERO;
+    // Factor `weights[u]` out of the inner `v` loop so the quadratic term uses
+    // O(b) full field multiplications instead of O(b^2), and accumulate the
+    // small-integer distance weights lazily via `acc_scaled`.
     for u in 0..b {
-        c2 += weights[u].square().mul_base(d(2 * u, 2 * u + 1));
-        for v in u + 1..b {
-            let w = weights[u] * weights[v];
-            c0 -= w.mul_base(d(2 * u, 2 * v));
-            let cross = d(2 * u + 1, 2 * v) + d(2 * u, 2 * v + 1)
-                - d(2 * u + 1, 2 * v + 1)
-                - d(2 * u, 2 * v);
-            c2 += w.mul_base(cross);
+        let wu = weights[u];
+        let row0 = &table[(2 * u) * slices..][..slices];
+        let row1 = &table[(2 * u + 1) * slices..][..slices];
+        let mut s0 = E::Acc::default();
+        let mut s2 = E::Acc::default();
+        for (v, &wv) in weights.iter().enumerate().skip(u + 1) {
+            let d00 = row0[2 * v] as i64;
+            let d10 = row1[2 * v] as i64;
+            let d01 = row0[2 * v + 1] as i64;
+            let d11 = row1[2 * v + 1] as i64;
+            E::acc_scaled(&mut s0, wv, d00);
+            E::acc_scaled(&mut s2, wv, d10 + d01 - d11 - d00);
         }
+        c0 -= wu * E::acc_value(s0);
+        let diag = wu.mul_base(F::from_u64(row0[2 * u + 1]));
+        c2 += wu * (diag + E::acc_value(s2));
     }
     (c0, c2)
 }

@@ -25,7 +25,6 @@
 //! probability 1/4 and `0` with probability 1/2. A partial last block
 //! ignores its unused digits.
 use crate::params::{Parameters, SAMPLER_VERSION};
-#[cfg(test)]
 use crate::sumcheck::eq_table;
 use crate::Error;
 use aes::cipher::{KeyIvInit, StreamCipher};
@@ -204,12 +203,27 @@ impl Projection {
             let block = &point[offset..offset + bits];
             offset += bits;
             if level == 0 {
-                return Ok(fold_all(core.contract(&boundary, true), block));
+                // Split `eq(block)` into `eq_hi * eq_lo` (<= 256 low entries) and
+                // contract + dot tile by tile without allocating the `radix`-length vector
+                // or running `radix - 1` sequential `fold_pair` reductions.
+                let low_bits = bits.min(8);
+                let eq_hi = eq_table(&block[..bits - low_bits]);
+                let eq_lo = eq_table(&block[bits - low_bits..]);
+                return Ok(field::contract_selectors_dot(
+                    &core.bytes,
+                    core.groups,
+                    core.c_out,
+                    core.radix,
+                    &boundary,
+                    &eq_hi,
+                    &eq_lo,
+                ));
             }
             let values = core.contract(&boundary, false);
+            let eq = eq_table(block);
             boundary = values
-                .chunks(core.radix)
-                .map(|channel| fold_all(channel.to_vec(), block))
+                .chunks_exact(core.radix)
+                .map(|channel| field::dot(channel, &eq))
                 .collect();
         }
         unreachable!("the loop returns at the first core")
@@ -247,14 +261,6 @@ impl Projection {
         }
         values
     }
-}
-
-/// Fold a full table over every coordinate of `point`.
-fn fold_all<E: Field>(mut table: Vec<E>, point: &[E]) -> E {
-    for &r in point {
-        field::fold(&mut table, r);
-    }
-    table[0]
 }
 
 /// `sum_i weights[i] * table[i]` for the equality weights of `point`. A

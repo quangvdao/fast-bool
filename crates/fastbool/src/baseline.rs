@@ -753,19 +753,110 @@ where
         *w -= right;
     }
 
+    // On x86-64 without AVX-512 IFMA (AVX2 and portable), answering Round 5
+    // directly from four pattern quarters using 16 KiB split tables and
+    // deferring dense materialization to Round 6 (length `n / 64`, half the
+    // memory and zero Round-5 fold multiplications) is ~20% faster. On M4 Max
+    // and AVX-512 IFMA, materializing at Round 4->5 (fused on IFMA) is faster.
+    let j5 = state.point.len();
+    let inv5 = (state.prefix * state.tau[j5]).inverse();
+    let defer_r5_enabled =
+        cfg!(target_arch = "x86_64") && !dispatch::has_pair_u8_simd::<E>();
+    let can_defer_r5 = defer_r5_enabled
+        && pairs16.is_some()
+        && defects.len() >= 2
+        && lo.len() >= 4
+        && lo.len().is_multiple_of(2)
+        && inv5.is_some();
+
+    if let (Some((lo16, hi16)), Some(inverse5)) = (pairs16.filter(|_| can_defer_r5), inv5) {
+        let (l_lo, l_hi) = split_pattern_tables(&weights);
+        let (r_lo, r_hi) = split_pattern_tables(&right_weights);
+        let half = lo16.len() / 2;
+        let (l0s, l1s) = lo16.split_at(half);
+        let (h0s, h1s) = hi16.split_at(half);
+        let half_blocks = defects.len() / 2;
+        let rem_bits = half_blocks.trailing_zeros() as usize;
+        let top_w = eq_table(&state.tau[j5 + 1..j5 + 1 + rem_bits]);
+        let (high_sub, low5) = split_eq(&state.tau[j5 + 1 + rem_bits..], LOW_BITS);
+        let sub_high = high_sub.len();
+        let block = low5.len();
+        let total_outer = half_blocks * sub_high;
+        let s5_blocks = par::map_reduce(
+            total_outer,
+            par::chunk_len(total_outer, (1usize << 14).div_ceil(block), 1),
+            || vec![E::ZERO; half_blocks],
+            |range| {
+                let mut sums = vec![E::ZERO; half_blocks];
+                for idx in range {
+                    let b = idx / sub_high;
+                    let u = idx % sub_high;
+                    let base = idx * block;
+                    let s2 = dispatch::pair2_q2_split16_block(
+                        &l0s[base..][..block],
+                        &h0s[base..][..block],
+                        &l1s[base..][..block],
+                        &h1s[base..][..block],
+                        &low5,
+                        &l_lo,
+                        &l_hi,
+                        &r_lo,
+                        &r_hi,
+                    );
+                    sums[b] += high_sub[u] * s2;
+                }
+                sums
+            },
+            add_vectors,
+        );
+        let q0 = field::dot(&top_w, &defects[..half_blocks]);
+        let q2 = field::dot(&top_w, &s5_blocks);
+        let q1 = (state.claim - state.prefix * q0) * inverse5 - q2;
+        let r5 = state.send::<F>([q0, q1, q2]);
+        let defects = advance_defects(&defects, &s5_blocks, r5);
+        let one_minus_r5 = E::ONE - r5;
+        let w00: Vec<E> = weights.iter().map(|&w| one_minus_r5 * w).collect();
+        let w01: Vec<E> = right_weights.iter().map(|&w| one_minus_r5 * w).collect();
+        let w10: Vec<E> = weights.iter().map(|&w| r5 * w).collect();
+        let w11: Vec<E> = right_weights.iter().map(|&w| r5 * w).collect();
+        let (t00_lo, t00_hi) = split_pattern_tables(&w00);
+        let (t01_lo, t01_hi) = split_pattern_tables(&w01);
+        let (t10_lo, t10_hi) = split_pattern_tables(&w10);
+        let (t11_lo, t11_hi) = split_pattern_tables(&w11);
+        let xs = par::collect(half, par::chunk_len(half, 1 << 14, 1), |range, xs| {
+            for i in range {
+                let (l0, h0) = (usize::from(l0s[i]), usize::from(h0s[i]));
+                let (l1, h1) = (usize::from(l1s[i]), usize::from(h1s[i]));
+                let v0 = E::sum4(
+                    t00_lo[l0 & 0xFF],
+                    t00_hi[l0 >> 8],
+                    t01_lo[h0 & 0xFF],
+                    t01_hi[h0 >> 8],
+                );
+                let v1 = E::sum4(
+                    t10_lo[l1 & 0xFF],
+                    t10_hi[l1 >> 8],
+                    t11_lo[h1 & 0xFF],
+                    t11_hi[h1 >> 8],
+                );
+                xs.push(v0 + v1);
+            }
+        });
+        drop(patterns);
+        return state.dense::<F>(xs, defects, None);
+    }
+
     // Fuse `xs` materialization with Round 5's `eq_weighted_q2_blocks` when
     // Round 5 is telescoped, avoiding a full read pass over `xs`.
-    let j5 = state.point.len();
     let can_fuse_r5 = defects.len() >= 2
         && lo.len() >= 2
         && lo.len().is_multiple_of(2)
-        && !state.prefix.is_zero()
-        && !state.tau[j5].is_zero();
+        && inv5.is_some();
 
-    let (xs, cached_s5) = if let Some((lo16, hi16)) = pairs16.filter(|_| FUSE_DENSE_ROUNDS) {
+    let (xs, cached_s5) = if let Some((lo16, hi16)) = pairs16 {
         let (l_lo, l_hi) = split_pattern_tables(&weights);
         let (r_lo, r_hi) = split_pattern_tables(&right_weights);
-        if can_fuse_r5 {
+        if FUSE_DENSE_ROUNDS && can_fuse_r5 {
             let half = lo.len() / 2;
             let half_blocks = defects.len() / 2;
             let rem_bits = half_blocks.trailing_zeros() as usize;
@@ -816,7 +907,12 @@ where
                     let pairs = lo[range.clone()].iter().zip(&hi[range]);
                     xs.extend(pairs.map(|(&l, &h)| {
                         let (lu, hu) = (l.into(), h.into());
-                        (l_lo[lu & 0xFF] + l_hi[lu >> 8]) + (r_lo[hu & 0xFF] + r_hi[hu >> 8])
+                        E::sum4(
+                            l_lo[lu & 0xFF],
+                            l_hi[lu >> 8],
+                            r_lo[hu & 0xFF],
+                            r_hi[hu >> 8],
+                        )
                     }));
                 },
             );
@@ -1037,7 +1133,7 @@ fn check_length(n: usize, rounds: usize) -> Result<(), Error> {
 /// startup (see [`fastbool_kernels::bits::gather_patterns`]).
 pub fn patterns_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     check_length(bytes.len(), 3)?;
-    bits::gather_patterns(bytes).ok_or_else(|| Error::Input("an entry is not a bit".into()))
+    dispatch::gather_patterns(bytes).ok_or_else(|| Error::Input("an entry is not a bit".into()))
 }
 
 /// Gather the 16-bit patterns of a byte-per-bit source for the 4-round

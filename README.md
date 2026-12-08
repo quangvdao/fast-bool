@@ -4,16 +4,17 @@ Optimized kernels for FastBool, a Booleanity check for sumcheck-based proof
 systems that uses an integer lift and structured ternary projections in place
 of the eq-weighted check.
 
-This repository is private and under construction. It will hold:
+This repository holds:
 
 - a portable reference implementation and per-architecture kernels
-  (NEON, SME, AVX2, AVX-512);
-- the benchmark harness behind the paper's tables;
-- Lean certificates for the soundness and completeness of the structured
-  projections.
+  (NEON, SME2, AVX2, AVX-512);
+- the exact parameter certification and sizing tool (`fastbool-params`);
+- the benchmark harness behind the paper's tables (`fastbool-bench` and
+  `tools/bench`).
 
-The paper lives in the separate `fast-bool-paper` repository. Both will be made
-public together when ready.
+The Lean soundness and completeness proofs live in the separate
+[`projection-certificates`](https://github.com/quangvdao/projection-certificates)
+repository.
 
 ## Using FastBool inside another proof system
 

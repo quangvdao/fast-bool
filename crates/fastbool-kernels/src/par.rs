@@ -117,6 +117,42 @@ pub fn zip_chunks_mut<T: Send, R: Send>(
         .fold(identity(), reduce)
 }
 
+/// [`chunks_mut`] over four slices of equal length in step.
+#[allow(clippy::too_many_arguments)]
+pub fn zip4_chunks_mut<T: Send, R: Send>(
+    a: &mut [T],
+    b: &mut [T],
+    c: &mut [T],
+    d: &mut [T],
+    chunk: usize,
+    identity: impl Fn() -> R + Sync + Send,
+    f: impl Fn(usize, &mut [T], &mut [T], &mut [T], &mut [T]) -> R + Sync + Send,
+    reduce: impl Fn(R, R) -> R + Sync + Send,
+) -> R {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), c.len());
+    assert_eq!(a.len(), d.len());
+    let chunk = chunk.max(1);
+    #[cfg(feature = "parallel")]
+    if a.len() > chunk {
+        return a
+            .par_chunks_mut(chunk)
+            .zip(b.par_chunks_mut(chunk))
+            .zip(c.par_chunks_mut(chunk))
+            .zip(d.par_chunks_mut(chunk))
+            .enumerate()
+            .map(|(i, (((x, y), z), w))| f(i * chunk, x, y, z, w))
+            .reduce(identity, reduce);
+    }
+    a.chunks_mut(chunk)
+        .zip(b.chunks_mut(chunk))
+        .zip(c.chunks_mut(chunk))
+        .zip(d.chunks_mut(chunk))
+        .enumerate()
+        .map(|(i, (((x, y), z), w))| f(i * chunk, x, y, z, w))
+        .fold(identity(), reduce)
+}
+
 /// The output of one chunk of [`collect`]: room for exactly the chunk's
 /// items, filled in order with [`Sink::push`].
 pub struct Sink<'a, T> {
@@ -153,7 +189,6 @@ impl<T> Sink<'_, T> {
     /// # Panics
     ///
     /// Panics if fewer than `n` slots remain.
-    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub(crate) fn spare_ptr_mut(&mut self, n: usize) -> *mut T {
         assert!(n <= self.slots.len() - self.len, "a chunk overflowed its sink");
@@ -168,7 +203,6 @@ impl<T> Sink<'_, T> {
     ///
     /// The caller must have initialized all `n` slots starting at
     /// `spare_ptr_mut(n)`.
-    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub(crate) unsafe fn advance(&mut self, n: usize) {
         debug_assert!(n <= self.slots.len() - self.len);
@@ -288,6 +322,32 @@ impl<T> Columns<'_, T> {
                 self.range.len(),
             )
         }
+    }
+
+    /// Pointer to column `range.start` of row `row`.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) fn row_ptr_mut(&mut self, row: usize) -> *mut T {
+        assert!(row < self.rows);
+        // SAFETY: `row < self.rows` and `self.range.start <= self.cols`.
+        unsafe { self.base.add(row * self.cols + self.range.start) }
+    }
+
+    /// Full row stride in elements (`cols`).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) fn row_stride(&self) -> usize {
+        self.cols
+    }
+
+    /// Number of columns owned by this chunk.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    /// Number of rows in the matrix.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
     }
 }
 
